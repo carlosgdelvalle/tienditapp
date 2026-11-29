@@ -50,15 +50,17 @@ def test_today_report_totals_by_method_employee_and_product(client, fake_pey):
     body = report.json()
 
     assert body["totalCents"] == 3600 + 2200 + 3100
-    assert body["collectedCents"] == 3600 + 2200
+    assert body["commercialTotalCents"] == body["totalCents"]
+    # Demo PEY collected $0.01, while its commercial sale remains $22.00.
+    assert body["collectedCents"] == 3600 + 1
     assert body["cashCents"] == 3600
-    assert body["peyCents"] == 2200
+    assert body["peyCents"] == 1
     assert body["fiadoCents"] == 3100
     assert body["salesCount"] == 3
     assert body["pending"] == 0
     assert body["fiadoOutstandingCents"] == 3100
     assert body["demoMode"] is True
-    assert body["cashCents"] + body["peyCents"] + body["fiadoCents"] == body["totalCents"]
+    assert body["cashCents"] + 2200 + body["fiadoCents"] == body["totalCents"]
 
     by_employee = {row["employeeId"]: row for row in body["byEmployee"]}
     assert by_employee[2]["salesCount"] == 2

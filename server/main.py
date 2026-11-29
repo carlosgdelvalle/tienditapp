@@ -77,6 +77,7 @@ from .routes_platform import register as register_platform_routes
 from .routes_purchasing import register as register_purchasing_routes
 from .routes_landing import register as register_landing_routes, landing_page_response
 from .routes_fiado import register as register_fiado_routes
+from .fiado import ensure_fiado_schema
 from .routes_aggregate import register as register_aggregate_routes
 from .routes_analytics import register as register_analytics_routes
 
@@ -108,6 +109,8 @@ REPORTS_OWNER_ONLY_DETAIL = "Solo el dueño ve reportes"
 INVENTORY_FORBIDDEN_DETAIL = "No tienes permiso para inventario"
 INVALID_EMPLOYEE_DETAIL = "Empleado no válido o inactivo"
 FIADO_FORBIDDEN_DETAIL = "Tu perfil no puede registrar abonos"
+SALE_FORBIDDEN_DETAIL = "Tu perfil no puede vender"
+FIADO_SALE_FORBIDDEN_DETAIL = "Tu perfil no puede vender fiado"
 
 ANDROID_PACKAGE_NAME = "mx.abarpay.mobile"
 ANDROID_SHA256_CERT_FINGERPRINT = (
@@ -129,6 +132,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Iterator[None]:
         initialize_db(app.state.settings.db_path, seed_catalog=app.state.settings.seed_catalog)
+        # Prepare fiado's additive eligibility columns once, before concurrent
+        # sale requests can attempt the same ALTER TABLE.
+        conn = connect(app.state.settings.db_path)
+        try:
+            ensure_fiado_schema(conn)
+        finally:
+            conn.close()
         yield
         client = app.state.pey
         if client is not None and hasattr(client, "close"):
@@ -1349,15 +1359,23 @@ def _install_routes(app: FastAPI) -> None:
         body: InviteAcceptIn,
         conn: sqlite3.Connection = Depends(get_db),
     ):
-        invite, employee = _require_invite(conn, token)
         nickname = body.nickname.strip() if body.nickname else ""
         with write_transaction(conn):
+            # Revalidate under the write lock: two devices may have previewed
+            # the same token, but only the first conditional claim can succeed.
+            invite, employee = _require_invite(conn, token)
+            claimed = conn.execute(
+                "UPDATE invites SET accepted = 1 "
+                "WHERE token = ? AND accepted = 0 AND expires_at >= ?",
+                (token, _now()),
+            )
+            if claimed.rowcount != 1:
+                raise HTTPException(
+                    status_code=410, detail="La invitación ya fue aceptada"
+                )
             conn.execute(
                 "UPDATE employees SET active = 1, nickname = ? WHERE id = ? AND store_id = ?",
                 (nickname or None, employee["id"], STORE_ID),
-            )
-            conn.execute(
-                "UPDATE invites SET accepted = 1 WHERE token = ?", (token,)
             )
         accepted = _employee_row(conn, int(employee["id"]))
         assert accepted is not None
@@ -1580,10 +1598,24 @@ def _install_routes(app: FastAPI) -> None:
                 "SELECT COUNT(*) AS n FROM inventory_movements WHERE product_id = ?",
                 (product_id,),
             ).fetchone()["n"]
-            if sales_count or movements:
+            purchasing_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'po_lines'"
+            ).fetchone()
+            purchase_references = (
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM po_lines WHERE product_id = ?",
+                    (product_id,),
+                ).fetchone()["n"]
+                if purchasing_table is not None
+                else 0
+            )
+            if sales_count or movements or purchase_references:
                 raise HTTPException(
                     status_code=409,
-                    detail="No se puede borrar: el producto tiene ventas o movimientos",
+                    detail=(
+                        "No se puede borrar: el producto tiene ventas, movimientos "
+                        "u órdenes de compra"
+                    ),
                 )
             # A barcode only points at the product; drop it with the product.
             conn.execute("DELETE FROM barcodes WHERE product_id = ?", (product_id,))
@@ -1834,47 +1866,29 @@ def _install_routes(app: FastAPI) -> None:
         if not merged:
             raise HTTPException(status_code=400, detail="La venta no tiene productos")
 
-        # Multi-tenant collection routing: a PEY/CoDi charge must resolve the
-        # tenant's ACTIVE bank account (SIMULADO tenant identity via X-Tenant-Id,
-        # mirroring routes_onboarding). Without the header the legacy
-        # single-tenant demo path is used and no bankAccountId is sent.
-        bank_account_id: str | None = None
-        if body.paymentMethod == "pey" and x_tenant_id:
-            service = getattr(request.app.state, "onboarding_service", None)
-            active = (
-                service.resolve_active_bank_account(x_tenant_id)
-                if service is not None
-                else None
-            )
-            if active is None:
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "code": "NO_ACTIVE_BANK_ACCOUNT",
-                        "message": "No hay cuenta bancaria activa para cobrar",
-                    },
-                )
-            bank_account_id = active.id
-
-        idempotent_cash = (
-            body.paymentMethod == "cash"
-            and bool(idempotency_key)
-            and bool(idempotency_key.strip())
+        # One non-empty operation key protects every payment method. The sale
+        # id is deterministic, so a lost response or concurrent retry finds the
+        # original row instead of repeating money, debt, QR or stock effects.
+        operation_key = (
+            idempotency_key.strip()
+            if idempotency_key is not None and idempotency_key.strip()
+            else None
         )
         sale_id = (
-            sale_id_from_event(idempotency_key)
-            if idempotent_cash
+            sale_id_from_event(operation_key)
+            if operation_key is not None
             else "sale_" + uuid.uuid4().hex[:20]
         )
         now = _now()
         cash_received: int | None = None
         change_cents: int | None = None
-        if idempotent_cash and body.catalogVersion is not None:
+        bank_account_id: str | None = None
+        if operation_key is not None and body.catalogVersion is not None:
             ensure_outbox_schema(conn)
 
         try:
             with write_transaction(conn):
-                if idempotent_cash:
+                if operation_key is not None:
                     existing = conn.execute(
                         "SELECT * FROM sales WHERE id = ?", (sale_id,)
                     ).fetchone()
@@ -1889,19 +1903,80 @@ def _install_routes(app: FastAPI) -> None:
                             payment_method=body.paymentMethod,
                             merged_items=merged,
                             cash_received_cents=body.cashReceivedCents,
+                            customer_id=body.customerId,
                         ):
                             raise HTTPException(
                                 status_code=409,
                                 detail="Idempotency-Key reusada con contenido distinto",
                             )
+                        # In particular, an existing PEY sale returns here and
+                        # never crosses create_qr again, even after a timeout.
                         return _serialize_sale(conn, sale_id)
                 employee = _require_employee(conn, body.employeeId)
+                if employee["role"] != "owner" and not employee["can_sell"]:
+                    raise HTTPException(status_code=403, detail=SALE_FORBIDDEN_DETAIL)
+                if (
+                    body.paymentMethod == "fiado"
+                    and employee["role"] != "owner"
+                    and not employee["can_fiado"]
+                ):
+                    raise HTTPException(
+                        status_code=403, detail=FIADO_SALE_FORBIDDEN_DETAIL
+                    )
+
+                # Multi-tenant collection routing uses PEY's account id, never
+                # our local/simulated id on a real provider. Resolve only for a
+                # new sale; idempotent retries returned above remain available
+                # even if account configuration changed after the first call.
+                if body.paymentMethod == "pey" and x_tenant_id:
+                    service = getattr(request.app.state, "onboarding_service", None)
+                    active = (
+                        service.resolve_active_bank_account(x_tenant_id)
+                        if service is not None
+                        else None
+                    )
+                    if active is None:
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "code": "NO_ACTIVE_BANK_ACCOUNT",
+                                "message": "No hay cuenta bancaria activa para cobrar",
+                            },
+                        )
+                    account_simulated = getattr(active, "simulated", None) is not False
+                    provider_simulated = getattr(pey_client, "simulated", False) is True
+                    provider_account_id = getattr(active, "pey_account_id", None)
+                    if account_simulated and not provider_simulated:
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "code": "NO_ACTIVE_BANK_ACCOUNT",
+                                "message": "La cuenta activa no está vinculada a PEY",
+                            },
+                        )
+                    if provider_account_id is not None and str(provider_account_id).strip():
+                        bank_account_id = str(provider_account_id).strip()
+                    elif account_simulated and provider_simulated:
+                        # Explicitly SIMULADO end-to-end fixture: no real
+                        # provider boundary is crossed by the local fixture id.
+                        local_account_id = getattr(active, "id", None)
+                        if local_account_id:
+                            bank_account_id = str(local_account_id)
+                    if bank_account_id is None:
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "code": "NO_ACTIVE_BANK_ACCOUNT",
+                                "message": "La cuenta activa no tiene identificador PEY",
+                            },
+                        )
+
                 products: list[sqlite3.Row] = []
                 for product_id in merged:
                     products.append(_require_product(conn, product_id))
 
                 issued_prices = None
-                if idempotent_cash and body.catalogVersion is not None:
+                if operation_key is not None and body.catalogVersion is not None:
                     issued_prices = catalog_unit_prices(
                         conn, STORE_ID, body.catalogVersion, current_at=now,
                     )
@@ -1935,6 +2010,33 @@ def _install_routes(app: FastAPI) -> None:
                             detail="customerId es obligatorio para fiado",
                         )
                     customer = _require_customer(conn, body.customerId)
+                    if not customer["active"]:
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "CUSTOMER_INACTIVE",
+                                "message": "El cliente de fiado está inactivo",
+                            },
+                        )
+                    balance = customer_balance_cents(conn, customer["id"])
+                    credit_limit = customer["credit_limit_cents"]
+                    if (
+                        credit_limit is not None
+                        and balance + total_cents > int(credit_limit)
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "CREDIT_LIMIT_EXCEEDED",
+                                "message": "El cargo supera el límite de crédito del cliente",
+                                "availableCreditCents": max(
+                                    0, int(credit_limit) - balance
+                                ),
+                                "requestedCents": total_cents,
+                                "balanceCents": balance,
+                                "creditLimitCents": int(credit_limit),
+                            },
+                        )
 
                 if body.paymentMethod == "cash":
                     if body.expectedTotalCents is not None and body.expectedTotalCents != total_cents:
@@ -2250,6 +2352,17 @@ def _install_routes(app: FastAPI) -> None:
             _require_customer(conn, customer_id)
             _require_fiado_employee(conn, x_employee_id)
             _require_employee(conn, body.employeeId)
+            balance = customer_balance_cents(conn, customer_id)
+            if body.amountCents > balance:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "OVERPAYMENT",
+                        "message": "El abono supera el saldo pendiente",
+                        "balanceCents": balance,
+                        "requestedCents": body.amountCents,
+                    },
+                )
             conn.execute(
                 """INSERT INTO fiado_entries
                    (customer_id, sale_id, kind, amount_cents, note,

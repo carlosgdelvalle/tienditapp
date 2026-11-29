@@ -342,6 +342,7 @@ internal fun readSale(j: JSONObject, fallbackTotal: Long = 0): Sale {
         txId = j.nullableString("txId") ?: j.nullableString("peyTxId"),
         note = j.nullableString("note"),
         createdAt = j.optDouble("createdAt", 0.0),
+        offlineEventId = j.nullableString("offlineEventId"),
     )
 }
 
@@ -386,6 +387,7 @@ internal fun saleJson(s: Sale) = JSONObject()
     .put("txId", s.txId ?: JSONObject.NULL)
     .put("note", s.note ?: JSONObject.NULL)
     .put("createdAt", s.createdAt)
+    .put("offlineEventId", s.offlineEventId ?: JSONObject.NULL)
 
 internal fun saleItemsJson(cart: List<CartLine>): JSONArray = JSONArray(cart.map {
     JSONObject().put("productId", it.productId).put("qtyMilli", it.qtyMilli)

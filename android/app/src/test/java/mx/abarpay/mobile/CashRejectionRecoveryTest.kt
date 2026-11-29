@@ -8,6 +8,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -18,6 +19,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
@@ -73,6 +75,57 @@ class CashRejectionRecoveryTest {
             assertTrue(coordinator.outbox().pending().isEmpty())
             assertNull(readPendingCashCheckout(session))
             assertFalse(session.getBoolean("creating", false))
+        }
+    }
+
+    @Test fun stockConflict409CannotBecomeAnOfflineSaleAfterRestart() {
+        val session = app.getSharedPreferences("development_session", 0)
+        val owner = app.getSharedPreferences("abarpay_owner", 0)
+        assertTrue(owner.edit().putBoolean("onboarded_owner", true).putInt("employee_id", 1).commit())
+        val keys = keyProvider()
+        val syncRequests = AtomicInteger()
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val response = MockResponse().setHeader("Content-Type", "application/json")
+                    return when (request.path) {
+                        "/api/bootstrap" -> response.setBody(bootstrapBody())
+                        "/api/sync/lease" -> response.setBody(leaseBody(request))
+                        "/api/sales" -> response.setResponseCode(409).setBody(
+                            """{"code":"stock_conflict","message":"Inventario insuficiente: otra caja vendió la última pieza"}"""
+                        )
+                        "/api/sync/events" -> {
+                            syncRequests.incrementAndGet()
+                            response.setBody("""{"acks":[{"sequence":1,"applied":true,"duplicate":false}]}""")
+                        }
+                        else -> response.setResponseCode(404).setBody("""{"detail":"Sin datos de prueba"}""")
+                    }
+                }
+            }
+            val base = server.url("/").toString().trimEnd('/')
+            assertTrue(session.edit().putString("server", base).commit())
+            val firstCoordinator = SaleCoordinator(app, keys)
+            val first = ShopViewModel(app, firstCoordinator)
+            idleUntil { first.ui.value.employee != null && !first.ui.value.busy }
+            first.quantity(1, 1000)
+            first.payCash(2000)
+            idleUntil { !first.ui.value.busy && first.ui.value.message != null }
+
+            assertFalse(first.ui.value.uncertain)
+            assertTrue(firstCoordinator.outbox().pending().isEmpty())
+            assertNull(readPendingCashCheckout(session))
+            assertFalse(session.getBoolean("creating", false))
+            firstCoordinator.close()
+
+            // Recrear ViewModel y coordinador no debe rescatar el 409 en el outbox.
+            val restartedCoordinator = SaleCoordinator(app, keys)
+            val restarted = ShopViewModel(app, restartedCoordinator)
+            idleUntil { restarted.ui.value.employee != null && !restarted.ui.value.busy }
+            assertTrue(restartedCoordinator.outbox().pending().isEmpty())
+            assertNull(restarted.ui.value.sale)
+            assertFalse(restarted.ui.value.uncertain)
+            assertEquals("El servidor no debe aceptar una venta offline tras un 409", 0, syncRequests.get())
+            restartedCoordinator.close()
         }
     }
 

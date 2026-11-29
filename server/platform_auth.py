@@ -548,22 +548,35 @@ class PlatformAuth:
         display_name = name.strip() or preview["name"]
         conn = connect(self.db_path)
         try:
-            row = conn.execute(
-                "SELECT staff_id FROM platform_invites WHERE token_hash = ?",
-                (_hash_token(token),),
-            ).fetchone()
-            if row is None:
-                raise PlatformAuthError("La invitación ya no es válida.", status_code=410)
-            staff_id = row["staff_id"]
             with write_transaction(conn):
+                # The optimistic preview only supplies the default display name.
+                # Revalidate and claim the invite inside BEGIN IMMEDIATE so a
+                # concurrent acceptance cannot activate the staff row twice.
+                row = conn.execute(
+                    "SELECT staff_id FROM platform_invites "
+                    "WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                    (_hash_token(token), _iso(_now())),
+                ).fetchone()
+                if row is None:
+                    raise PlatformAuthError(
+                        "La invitación venció o ya se usó. Pide una nueva.",
+                        status_code=410,
+                    )
+                staff_id = row["staff_id"]
+                claimed = conn.execute(
+                    "UPDATE platform_invites SET used_at = ? "
+                    "WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                    (_iso(_now()), _hash_token(token), _iso(_now())),
+                )
+                if claimed.rowcount != 1:
+                    raise PlatformAuthError(
+                        "La invitación venció o ya se usó. Pide una nueva.",
+                        status_code=410,
+                    )
                 conn.execute(
                     "UPDATE platform_staff SET password_hash = ?, name = ?, "
                     "active = 1, must_change_password = 0 WHERE id = ?",
                     (hash_password(password), display_name, staff_id),
-                )
-                conn.execute(
-                    "UPDATE platform_invites SET used_at = ? WHERE token_hash = ?",
-                    (_iso(_now()), _hash_token(token)),
                 )
             staff_row = conn.execute(
                 "SELECT * FROM platform_staff WHERE id = ?", (staff_id,)

@@ -47,10 +47,10 @@ INVITE_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://abarpay-api.onrender.com
 @dataclass(frozen=True)
 class IdentityContext:
     user: User
-    token: ValidatedToken | MobileIdentity
+    token: ValidatedToken | MobileIdentity | SessionRecord
 
     def require_external_identity(self) -> None:
-        if isinstance(self.token, MobileIdentity):
+        if not isinstance(self.token, ValidatedToken):
             raise HTTPException(403, "Abre la consola con el código QR.")
 
 
@@ -59,6 +59,12 @@ class SessionContext:
     user_id: str
     tenant_id: str
     role: str
+    session: SessionRecord
+    from_cookie: bool
+
+
+@dataclass(frozen=True)
+class VerifiedSessionContext:
     session: SessionRecord
     from_cookie: bool
 
@@ -136,11 +142,11 @@ def _verified_phone(request: Request, user_id: str) -> str | None:
     return phone.phone_for_user(user_id)
 
 
-def require_identity(
+def _bearer_identity(
     request: Request,
-    authorization: Annotated[str | None, Header()] = None,
-    service: IdentityService = Depends(_service),
-    validator: TokenValidator | None = Depends(_validator),
+    authorization: str | None,
+    service: IdentityService,
+    validator: TokenValidator | None,
 ) -> IdentityContext:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Token de acceso requerido")
@@ -164,16 +170,67 @@ def require_identity(
     return IdentityContext(user=user, token=validated)
 
 
-def require_session(
+def require_identity(
     request: Request,
+    authorization: Annotated[str | None, Header()] = None,
     service: IdentityService = Depends(_service),
-) -> SessionContext:
+    validator: TokenValidator | None = Depends(_validator),
+) -> IdentityContext:
+    return _bearer_identity(request, authorization, service, validator)
+
+
+def _verify_cookie_csrf(
+    request: Request,
+    session: SessionRecord,
+    from_cookie: bool,
+    csrf_token: str | None,
+) -> None:
+    # Opaque session headers are explicit credentials; ambient cookies are not.
+    if from_cookie and request.method in {"POST", "PATCH", "DELETE", "PUT"}:
+        if not csrf_token or not hmac.compare_digest(
+            csrf_token.encode("utf-8"), session.csrf_token.encode("utf-8")
+        ):
+            raise HTTPException(status_code=403, detail="Token CSRF inválido")
+
+
+def require_identity_or_cookie_session(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+    csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
+    service: IdentityService = Depends(_service),
+    validator: TokenValidator | None = Depends(_validator),
+) -> IdentityContext:
+    # A supplied Authorization header never falls back to ambient cookie auth.
+    if authorization is not None:
+        return _bearer_identity(request, authorization, service, validator)
+
+    session = service.verify_session(request.cookies.get(SESSION_COOKIE_NAME))
+    if session is None:
+        raise HTTPException(status_code=401, detail="Sesión inválida o vencida")
+    user = service.get_user(session.user_id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sesión inválida o vencida")
+    _verify_cookie_csrf(request, session, True, csrf_token)
+    return IdentityContext(user=user, token=session)
+
+
+def _verified_request_session(
+    request: Request, service: IdentityService
+) -> tuple[SessionRecord, bool]:
     token = request.cookies.get(SESSION_COOKIE_NAME) or request.headers.get(
         SESSION_HEADER_NAME
     )
     session = service.verify_session(token)
     if session is None:
         raise HTTPException(status_code=401, detail="Sesión inválida o vencida")
+    return session, SESSION_COOKIE_NAME in request.cookies
+
+
+def require_session(
+    request: Request,
+    service: IdentityService = Depends(_service),
+) -> SessionContext:
+    session, from_cookie = _verified_request_session(request, service)
     if session.tenant_id is None:
         raise HTTPException(status_code=400, detail="No has seleccionado una tienda")
     try:
@@ -185,8 +242,19 @@ def require_session(
         tenant_id=session.tenant_id,
         role=membership.role,
         session=session,
-        from_cookie=SESSION_COOKIE_NAME in request.cookies,
+        from_cookie=from_cookie,
     )
+
+
+def require_logout_session(
+    request: Request,
+    csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
+    service: IdentityService = Depends(_service),
+) -> VerifiedSessionContext:
+    # Logging out must remain possible after membership or tenant suspension.
+    session, from_cookie = _verified_request_session(request, service)
+    _verify_cookie_csrf(request, session, from_cookie, csrf_token)
+    return VerifiedSessionContext(session=session, from_cookie=from_cookie)
 
 
 def require_owner(
@@ -196,12 +264,7 @@ def require_owner(
 ) -> SessionContext:
     if ctx.role != "owner":
         raise HTTPException(status_code=403, detail="Solo el dueño puede hacer esto")
-    # Web mutations authenticated by an ambient cookie need CSRF protection.
-    if ctx.from_cookie and request.method in {"POST", "PATCH", "DELETE", "PUT"}:
-        if not csrf_token or not hmac.compare_digest(
-            csrf_token.encode("utf-8"), ctx.session.csrf_token.encode("utf-8")
-        ):
-            raise HTTPException(status_code=403, detail="Token CSRF inválido")
+    _verify_cookie_csrf(request, ctx.session, ctx.from_cookie, csrf_token)
     return ctx
 
 
@@ -405,7 +468,7 @@ def revoke_device(
 
 @router.get("/me/memberships")
 def my_memberships(
-    ctx: IdentityContext = Depends(require_identity),
+    ctx: IdentityContext = Depends(require_identity_or_cookie_session),
     service: IdentityService = Depends(_service),
 ):
     return {"items": service.memberships_payload(ctx.user.id)}
@@ -416,16 +479,21 @@ def session_store(
     body: SessionStoreIn,
     request: Request,
     response: Response,
-    ctx: IdentityContext = Depends(require_identity),
+    ctx: IdentityContext = Depends(require_identity_or_cookie_session),
     service: IdentityService = Depends(_service),
     config: AuthConfig = Depends(_config),
 ):
-    ctx.require_external_identity()
+    # Verified OIDC and existing browser sessions may switch; phone bearer
+    # sessions retain the existing QR-only restriction.
+    if not isinstance(ctx.token, (ValidatedToken, SessionRecord)):
+        raise HTTPException(403, "Abre la consola con el código QR.")
     try:
         old_token = request.cookies.get(SESSION_COOKIE_NAME)
         session = service.create_session(
             ctx.user.id, body.tenantId, rotate_from=old_token
         )
+        assert session.tenant_id is not None
+        tenant = service.tenant_payload(session.tenant_id)
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     _set_session_cookie(response, session.token, config)
@@ -433,6 +501,7 @@ def session_store(
         "sessionToken": session.token,
         "expiresAt": session.expires_at,
         "csrfToken": session.csrf_token,
+        "tenant": tenant,
     }
 
 
@@ -449,7 +518,7 @@ def get_tenant(
 
 @router.post("/session/logout", status_code=204)
 def logout(
-    ctx: SessionContext = Depends(require_owner),
+    ctx: VerifiedSessionContext = Depends(require_logout_session),
     service: IdentityService = Depends(_service),
     config: AuthConfig = Depends(_config),
 ) -> Response:

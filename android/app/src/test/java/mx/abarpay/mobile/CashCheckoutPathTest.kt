@@ -36,6 +36,11 @@ class CashCheckoutPathTest {
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val response = MockResponse().setHeader("Content-Type", "application/json")
+                    if (request.method == "GET" && request.path?.startsWith("/api/sales/") == true) {
+                        val saleId = request.path!!.substringAfterLast('/')
+                        return response.setBody("""{"saleId":"$saleId","totalCents":1800,"chargedCents":1800,
+                        "status":"paid_cash","paymentMethod":"cash","cashReceivedCents":2000,"changeCents":200}""")
+                    }
                     return when (request.path) {
                         "/api/bootstrap" -> response.setBody(
                             """{"store":{"id":"tiendita-esquina","name":"SIMULADO"},
@@ -77,6 +82,11 @@ class CashCheckoutPathTest {
             idleUntil { !first.ui.value.busy && posted.get() != null && first.ui.value.sale != null }
             assertEquals(posted.get(), firstCoordinator.outbox().pending().single().eventId)
             assertEquals(saleIdFromEventId(posted.get()), first.ui.value.sale?.id)
+            val localSale = requireNotNull(first.ui.value.sale)
+            assertTrue(localSale.pendingServerSync)
+            assertEquals(posted.get(), localSale.offlineEventId)
+            assertEquals("Efectivo · pendiente de sincronizar", saleStatusLabel(localSale))
+            assertTrue("El comprobante local sigue disponible", canShareReceipt(localSale))
             val body = JSONObject(postedBody.get())
             assertEquals(1800L, body.getLong("expectedTotalCents"))
             assertEquals(42L, body.getLong("catalogVersion"))
@@ -84,10 +94,15 @@ class CashCheckoutPathTest {
 
             val restoredCoordinator = SaleCoordinator(app, keys)
             val restarted = ShopViewModel(app, restoredCoordinator)
-            idleUntil { !restarted.ui.value.busy && synced.get() != null }
+            idleUntil {
+                !restarted.ui.value.busy && synced.get() != null &&
+                    restarted.ui.value.sale?.pendingServerSync == false
+            }
             assertEquals(posted.get(), synced.get())
             assertTrue(restoredCoordinator.outbox().pending().isEmpty())
             assertEquals(saleIdFromEventId(posted.get()), restarted.ui.value.sale?.id)
+            assertNull(restarted.ui.value.sale?.offlineEventId)
+            assertEquals("Pagada en efectivo", saleStatusLabel(requireNotNull(restarted.ui.value.sale)))
             restoredCoordinator.close()
         }
     }

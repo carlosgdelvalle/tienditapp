@@ -16,7 +16,7 @@ The phone launcher calls the app **Abarpay QA** and its package is `mx.abarpay.m
 
 ## Owner phone sign-in and QR
 
-1. Apply migrations 001–004 to the isolated PostgreSQL lab as the migrator. Grant `abarpay_app` to a restricted login for the API. Run `server.runtime:create_production_app` on Mac loopback port 8011 with `ABARPAY_RUNTIME=production`, `MODO_DEMO=false`, and `ABARPAY_PG_DSN`. For this HTTP lab only, set `SECURE_COOKIES=false`. Inject a `PhoneSettings` sender that captures generated codes in a private, in-memory test inbox. Use a synthetic Mexican number and enter the code on the Samsung. Keep the inbox out of HTTP routes, logs and source control.
+1. Apply migrations 001–006 in numeric order to the isolated PostgreSQL lab as the migrator. Grant `abarpay_app` to a restricted login for the API. Run `server.runtime:create_production_app` on Mac loopback port 8011 with `ABARPAY_RUNTIME=production`, `MODO_DEMO=false`, and `ABARPAY_PG_DSN`. For this HTTP lab only, set `SECURE_COOKIES=false`. Inject a `PhoneSettings` sender that captures generated codes in a private, in-memory test inbox. Use a synthetic Mexican number and enter the code on the Samsung. Keep the inbox out of HTTP routes, logs and source control.
 2. Configure the QA APK with the loopback owner API and install it over the existing QA package.
 
    ```bash

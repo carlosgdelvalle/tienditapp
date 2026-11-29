@@ -24,7 +24,6 @@ import hashlib
 import json
 import sqlite3
 import time
-import uuid
 from typing import Any
 
 from .db import write_transaction
@@ -217,6 +216,7 @@ def apply_event(
                     payment_method=payment_method,
                     merged_items=merged_items,
                     cash_received_cents=payload.get("cashReceivedCents"),
+                    customer_id=payload.get("customerId"),
                 ):
                     return {
                         "applied": False,
@@ -469,15 +469,22 @@ def _decode_receipt(raw: str | None) -> dict[str, Any] | None:
 
 
 def sale_id_from_event(event_id: str) -> str:
-    """Stable central folio derived from the idempotency key.
+    """Return a deterministic, non-lossy central folio for an event key.
 
-    Deriving it deterministically means the folio is never reused and stays
-    identical across retries and across entrypoints (offline sync and
-    POST /api/sales with an Idempotency-Key), even if the receipt were lost.
+    Canonical ULID-like keys keep their historical ``sale_<lowercase ulid>``
+    representation so existing offline/online retries still find their sale.
+    Every other key is hashed verbatim: punctuation-only keys are stable and
+    distinct keys such as ``a-b`` and ``ab`` no longer collapse to one folio.
     """
 
-    slug = "".join(ch for ch in str(event_id) if ch.isalnum()).lower()
-    return "sale_" + (slug or uuid.uuid4().hex[:20])
+    text = str(event_id)
+    ulid = text.upper()
+    if len(ulid) == 26 and all(
+        ch in "0123456789ABCDEFGHJKMNPQRSTVWXYZ" for ch in ulid
+    ):
+        return "sale_" + ulid.lower()
+    digest = hashlib.sha256(b"abarpay-event-id\0" + text.encode("utf-8")).hexdigest()
+    return "sale_evt_" + digest
 
 
 def catalog_unit_prices(
@@ -533,12 +540,13 @@ def cash_intent_matches(
     payment_method: str,
     merged_items: dict[int, int],
     cash_received_cents: Any,
+    customer_id: Any = None,
 ) -> bool:
-    """True when an incoming cash intent equals the stored sale.
+    """True when an incoming sale intent equals the stored operation.
 
-    The same idempotency key must map to the same logical operation. A
-    different employee, payment method, item set or cash received is a content
-    conflict, not a duplicate, so it is routed to review without mutation.
+    The historical function name remains for offline-cash compatibility, but
+    the common employee/method/item/customer comparison also protects online
+    PEY and fiado retries. Cash received only applies to cash sales.
     """
 
     if int(sale["employee_id"]) != int(employee_id):
@@ -554,6 +562,17 @@ def cash_intent_matches(
         merged_items.items()
     ):
         return False
+    try:
+        stored_customer = sale["customer_id"]
+        if customer_id is None:
+            if stored_customer is not None:
+                return False
+        elif stored_customer is None or int(stored_customer) != int(customer_id):
+            return False
+    except (TypeError, ValueError):
+        return False
+    if payment_method != "cash":
+        return True
     if cash_received_cents is None:
         # Exact change: the sale stored the total as the cash received.
         return int(sale["cash_received_cents"]) == int(sale["total_cents"])

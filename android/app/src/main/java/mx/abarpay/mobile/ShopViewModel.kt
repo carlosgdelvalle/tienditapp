@@ -800,6 +800,9 @@ class ShopViewModel @JvmOverloads constructor(
                 "Tu perfil no tiene permiso para este tipo de cobro"
             }
             val employee = checkNotNull(snapshot.employee) { "Elige quién cobra" }
+            check(snapshot.simulated || method == PAYMENT_CASH || snapshot.online) {
+                "Recupera la conexión para este cobro. No se envió."
+            }
             val estimate = runCatching { cartEstimate(snapshot.cart, snapshot.bootstrap?.products.orEmpty()) }.getOrDefault(0)
             val cashEventId = if (method == PAYMENT_CASH && !snapshot.simulated) newUlid() else null
             val cashVersion = if (method == PAYMENT_CASH) cashQuote(snapshot, estimate) else null
@@ -827,14 +830,10 @@ class ShopViewModel @JvmOverloads constructor(
             state.update { it.copy(uncertain = true, message = null) }
             var committed: Sale? = null
             try {
-                val created = repo.create(
+                val sale = repo.create(
                     employee.id, snapshot.cart, method, cashReceivedCents, customerId, cashEventId,
                     expectedTotalCents = if (method == PAYMENT_CASH) estimate else null,
                     catalogVersion = cashVersion,
-                )
-                val sale = if (created.totalCents > 0) created else created.copy(
-                    totalCents = estimate,
-                    chargedCents = if (created.chargedCents > 0) created.chargedCents else estimate,
                 )
                 if (!snapshot.simulated && !persistSale(sale)) {
                     state.update { it.copy(sale = sale, uncertain = false, qrHidden = false) }
@@ -914,6 +913,7 @@ class ShopViewModel @JvmOverloads constructor(
             changeCents = received - result.totalCents,
             note = "Guardada en el teléfono. Se sincronizará al reconectar.",
             createdAt = System.currentTimeMillis() / 1000.0,
+            offlineEventId = result.eventId,
         )
         if (!persistSale(sale)) {
             state.update { it.copy(uncertain = false) }
@@ -1154,14 +1154,22 @@ class ShopViewModel @JvmOverloads constructor(
     }
 
     private suspend fun resolveRecoveredSale() {
-        val saleId = recoveredSaleId ?: return
+        val pendingSale = state.value.sale?.takeIf { it.pendingServerSync }
+        val saleId = recoveredSaleId ?: pendingSale?.id ?: return
+        // Un cobro local solo cambia a reconocido cuando SU evento tiene ACK.
+        // El folio recuperado tras un cierre conserva la conciliación anterior.
+        if (recoveredSaleId == null) {
+            val eventId = pendingSale?.offlineEventId ?: return
+            if (!coordinator.outbox().isAckedByEventId(eventId)) return
+        }
         val fetched = runCatching { repo.status(saleId) }.getOrNull() ?: return
-        state.update { it.copy(sale = fetched, uncertain = false, qrHidden = false) }
+        val acknowledged = fetched.copy(offlineEventId = null)
+        state.update { it.copy(sale = acknowledged, uncertain = false, qrHidden = false) }
         if (state.value.simulated) {
             recoveredSaleId = null
             return
         }
-        if (persistSale(fetched)) {
+        if (persistSale(acknowledged)) {
             recoveredSaleId = null
         }
     }

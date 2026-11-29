@@ -434,10 +434,14 @@ def test_event_claiming_another_tenant_is_rejected(sync_client, db):
 
 
 def test_lease_expiry_keeps_pre_expiry_events_and_blocks_post_expiry(
-    sync_client, db
+    sync_client, db, monkeypatch
 ):
+    now = int(time.time())
+    issued_at = now - 12 * 60 * 60 - 100
+    monkeypatch.setattr("server.sync_routes.time.time", lambda: issued_at)
     seed_store(db, STORE_A, OWNER_A, "Doña Aurora", PRODUCT_A)
     lease = get_lease(sync_client, TENANT_A, STORE_A, "device-a")
+    monkeypatch.setattr("server.sync_routes.time.time", lambda: now)
 
     pre_expiry = sale_event(
         "device-a", TENANT_A, STORE_A, 1, evtid(1), lease["expiresAt"] - 10,

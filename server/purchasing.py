@@ -439,6 +439,7 @@ def create_receipt(
     }
     seen: set[int] = set()
     discrepancies: list[tuple[sqlite3.Row, int, int]] = []
+    discrepancy_by_product: dict[int, int] = {}
     for line in lines:
         product_id = int(line["productId"])
         qty = int(line["qtyMilli"])
@@ -452,9 +453,15 @@ def create_receipt(
             raise PurchasingError(
                 "product_not_ordered", "El producto no está en la orden de compra"
             )
-        discrepancy = qty - int(po_line["qty_milli"])
+        ordered = int(po_line["qty_milli"])
+        # received_milli advances only on approval. Awaiting receipts must not
+        # consume the remaining quantity before their stock effect is accepted.
+        approved_received = int(po_line["received_milli"])
+        remaining = ordered - approved_received
+        discrepancy = qty - remaining
+        discrepancy_by_product[product_id] = discrepancy
         if discrepancy != 0:
-            discrepancies.append((po_line, qty, discrepancy))
+            discrepancies.append((po_line, approved_received + qty, discrepancy))
 
     cursor = conn.execute(
         """INSERT INTO receipts
@@ -475,7 +482,7 @@ def create_receipt(
     for line in lines:
         po_line = po_lines[int(line["productId"])]
         qty = int(line["qtyMilli"])
-        discrepancy = qty - int(po_line["qty_milli"])
+        discrepancy = discrepancy_by_product[int(line["productId"])]
         conn.execute(
             """INSERT INTO receipt_lines
                    (receipt_id, product_id, ordered_milli, qty_milli,
@@ -516,10 +523,21 @@ def approve_receipt(
     writes no movement twice (S-08). Cost is snapshotted in cents per line from
     the purchase order at approval time; a later cost change cannot alter a
     closed receipt. Unknown cost stays NULL (never a synthetic zero).
+    Discrepancies are recalculated against the latest approved cumulative
+    quantities so receipts queued while awaiting approval reconcile correctly.
     """
 
     now = time.time() if now is None else now
     receipt = _require_receipt(conn, store_id, receipt_id)
+    # Re-read the parent inside the same BEGIN IMMEDIATE transaction as the
+    # approval. Cancellation therefore either wins before this check or waits
+    # until every approval write has committed.
+    po = _require_purchase_order(conn, store_id, int(receipt["purchase_order_id"]))
+    if po["status"] == PO_CANCELED:
+        raise PurchasingError(
+            "purchase_order_not_receivable",
+            "No se puede aprobar una recepción de una orden cancelada",
+        )
     if receipt["status"] == RECEIPT_APPROVED:
         return {"receipt": _receipt_payload(conn, store_id, receipt_id), "duplicate": True}
     if receipt["status"] != RECEIPT_AWAITING:
@@ -528,18 +546,27 @@ def approve_receipt(
     lines = conn.execute(
         "SELECT * FROM receipt_lines WHERE receipt_id = ? ORDER BY id", (receipt_id,)
     ).fetchall()
+    reconciled_lines: list[tuple[sqlite3.Row, int, int]] = []
     for line in lines:
         po_line = conn.execute(
             "SELECT * FROM po_lines WHERE purchase_order_id = ? AND product_id = ?",
             (receipt["purchase_order_id"], line["product_id"]),
         ).fetchone()
+        discrepancy = int(line["discrepancy_milli"])
+        if po_line is not None:
+            # Other awaiting receipts have no effect until their own approval.
+            # Earlier approvals are already included in received_milli.
+            approved_received = int(po_line["received_milli"])
+            cumulative_received = approved_received + int(line["qty_milli"])
+            discrepancy = cumulative_received - int(po_line["qty_milli"])
+            reconciled_lines.append((po_line, cumulative_received, discrepancy))
         unit_cost = po_line["unit_cost_cents"] if po_line is not None else None
         cost = _line_cost_cents(unit_cost, int(line["qty_milli"]))
         conn.execute(
             """UPDATE receipt_lines
-               SET unit_cost_cents = ?, purchase_cost_cents = ?
+               SET discrepancy_milli = ?, unit_cost_cents = ?, purchase_cost_cents = ?
                WHERE id = ?""",
-            (unit_cost, cost, line["id"]),
+            (discrepancy, unit_cost, cost, line["id"]),
         )
 
         product = conn.execute(
@@ -566,6 +593,13 @@ def approve_receipt(
             (line["qty_milli"], receipt["purchase_order_id"], line["product_id"]),
         )
 
+    _reconcile_discrepancy_case(
+        conn,
+        store_id=store_id,
+        receipt_id=receipt_id,
+        lines=reconciled_lines,
+        now=now,
+    )
     conn.execute(
         "UPDATE receipts SET status = ?, approved_at = ?, approved_by = ? WHERE id = ?",
         (RECEIPT_APPROVED, now, approved_by, receipt_id),
@@ -619,6 +653,55 @@ def _advance_purchase_order_status(
     )
 
 
+def _reconcile_discrepancy_case(
+    conn: sqlite3.Connection,
+    *,
+    store_id: str,
+    receipt_id: int,
+    lines: list[tuple[sqlite3.Row, int, int]],
+    now: float,
+) -> None:
+    """Persist the approval-time discrepancy without duplicating its case."""
+
+    discrepancies = [line for line in lines if line[2] != 0]
+    existing = conn.execute(
+        """SELECT * FROM receipt_cases
+           WHERE receipt_id = ? AND store_id = ? AND kind = ?
+           ORDER BY id LIMIT 1""",
+        (receipt_id, store_id, CASE_DISCREPANCY),
+    ).fetchone()
+    if existing is None:
+        if discrepancies:
+            _open_case(
+                conn,
+                store_id,
+                receipt_id,
+                CASE_DISCREPANCY,
+                _discrepancy_detail(conn, discrepancies),
+                now,
+            )
+        return
+
+    # A receipt created without a shortfall/surplus can acquire one while
+    # awaiting earlier approvals, and vice versa. Keep the original case but
+    # make its detail and status reflect the quantities actually approved.
+    detail = (
+        _discrepancy_detail(conn, discrepancies or lines)
+        if lines
+        else existing["detail"]
+    )
+    conn.execute(
+        """UPDATE receipt_cases
+           SET detail = ?, status = ?, resolved_at = ? WHERE id = ?""",
+        (
+            detail,
+            "open" if discrepancies else "resolved",
+            None if discrepancies else now,
+            existing["id"],
+        ),
+    )
+
+
 def _open_case(
     conn: sqlite3.Connection,
     store_id: str,
@@ -642,13 +725,13 @@ def _discrepancy_detail(
     conn: sqlite3.Connection, discrepancies: list[tuple[sqlite3.Row, int, int]]
 ) -> str:
     parts: list[str] = []
-    for po_line, qty, discrepancy in discrepancies:
+    for po_line, cumulative_received, discrepancy in discrepancies:
         product = conn.execute(
             "SELECT name FROM products WHERE id = ?", (po_line["product_id"],)
         ).fetchone()
         name = product["name"] if product is not None else f"producto {po_line['product_id']}"
         parts.append(
-            f"{name}: recibidas {qty}, ordenadas {po_line['qty_milli']} "
+            f"{name}: recibidas {cumulative_received}, ordenadas {po_line['qty_milli']} "
             f"({'+' if discrepancy > 0 else ''}{discrepancy})"
         )
     return "Diferencias contra la orden: " + "; ".join(parts) + "."

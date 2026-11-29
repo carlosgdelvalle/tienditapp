@@ -120,7 +120,10 @@ def build_today_report(
         if row["status"] == "paid_cash":
             cash_cents += row["total_cents"]
         elif row["status"] == "paid_pey":
-            pey_cents += row["total_cents"]
+            # Money collected is the actual PEY charge (one cent in demo),
+            # not the sale's commercial value. apply_payment only marks paid
+            # after receiving exactly charged_cents.
+            pey_cents += row["charged_cents"]
         elif row["status"] == "credit":
             fiado_cents += row["total_cents"]
         if row["status"] in {"pending", "por_conciliar"}:
@@ -174,7 +177,9 @@ def build_today_report(
     ]
 
     return {
+        # Commercial sales value stays separate from money actually collected.
         "totalCents": total_cents,
+        "commercialTotalCents": total_cents,
         "collectedCents": cash_cents + pey_cents,
         "cashCents": cash_cents,
         "peyCents": pey_cents,

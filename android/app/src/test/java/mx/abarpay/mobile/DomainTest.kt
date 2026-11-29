@@ -96,8 +96,29 @@ class DomainTest {
     }
 
     @Test fun transportAndServerErrorsCannotUnlockRetry() {
-        listOf(408, 409, 429, 500, 501, 502, 503, 504).forEach { assertFalse(it.toString(), definitelyRejected(it)) }
-        listOf(400, 401, 403, 404, 422).forEach { assertTrue(it.toString(), definitelyRejected(it)) }
+        listOf(408, 429, 500, 501, 502, 503, 504).forEach { assertFalse(it.toString(), definitelyRejected(it)) }
+        listOf(400, 401, 403, 404, 409, 422).forEach { assertTrue(it.toString(), definitelyRejected(it)) }
+    }
+
+    @Test fun offlineCashKeepsLocalReceiptWithoutClaimingServerAck() {
+        val pending = Sale(
+            "sale_offline", 1800, 2000, status = "paid_cash", paymentMethod = PAYMENT_CASH,
+            cashReceivedCents = 2000, changeCents = 200, offlineEventId = "01HXOFFLINE0000000000000001",
+        )
+        assertTrue(pending.settled)
+        assertTrue(pending.pendingServerSync)
+        assertTrue(canShareReceipt(pending))
+        assertEquals("Efectivo · pendiente de sincronizar", saleStatusLabel(pending))
+        assertEquals(
+            "Efectivo · pendiente de sincronizar",
+            receiptRows("Mi negocio", pending).first { it.label == "Estado" }.value,
+        )
+        assertEquals(pending, readSale(saleJson(pending)))
+
+        val acknowledged = pending.copy(offlineEventId = null)
+        assertFalse(acknowledged.pendingServerSync)
+        assertEquals("Pagada en efectivo", saleStatusLabel(acknowledged))
+        assertFalse(readSale(saleJson(acknowledged)).pendingServerSync)
     }
 
     @Test fun expiryOnlyHidesQrAndNeverConfirmsPayment() {

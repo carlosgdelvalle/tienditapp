@@ -36,6 +36,7 @@ from .outbox import (
 )
 
 LEASE_TTL_SECONDS = 12 * 60 * 60  # 12 hours: offline authorization only.
+OCCURRED_AT_FUTURE_SKEW_SECONDS = 30
 LEASE_VERSION = 1
 SNAPSHOT_VERSION = 1
 
@@ -287,12 +288,22 @@ def register(app) -> None:
         conn=Depends(get_sync_db),
         settings=Depends(get_settings),
     ):
-        tenant_id, store_id, device_id, expires_at = _verify_lease(
+        tenant_id, store_id, device_id, issued_at, expires_at = _verify_lease(
             settings, body.lease, conn
         )
 
+        server_now = int(time.time())
         acks = [
-            _apply_one(conn, tenant_id, store_id, device_id, expires_at, event)
+            _apply_one(
+                conn,
+                tenant_id,
+                store_id,
+                device_id,
+                issued_at,
+                expires_at,
+                event,
+                server_now,
+            )
             for event in body.events
         ]
         next_sequence = last_applied_sequence(conn, tenant_id, device_id) + 1
@@ -320,13 +331,13 @@ def _require_id(value: str, field: str) -> str:
 
 def _verify_lease(
     settings: Any, lease: dict[str, Any], conn
-) -> tuple[str, str, str, int]:
-    """Verify a lease signature and binding; return the trusted identity.
+) -> tuple[str, str, str, int, int]:
+    """Verify a lease signature/binding and return its trusted identity/times.
 
-    The expiry is NOT rejected here: a legitimate operation finished just
-    before expiry is still synchronized afterwards (the arrival time is never
-    used to discard it). Per-event, only events recorded *after* expiry are
-    rejected (see `_apply_one`).
+    The expiry is NOT rejected here: a legitimate operation finished during
+    the lease is still synchronized afterwards (the arrival time is never used
+    by itself to discard it). `_apply_one` validates each event against both
+    signed timestamps and a small allowance for device clock skew.
     """
 
     if not isinstance(lease, dict):
@@ -338,8 +349,10 @@ def _verify_lease(
         raise HTTPException(status_code=401, detail="Firma del arrendamiento inválida")
 
     try:
+        issued_at = int(lease.get("issuedAt") or 0)
         expires_at = int(lease.get("expiresAt") or 0)
     except (TypeError, ValueError):
+        issued_at = 0
         expires_at = 0
     device_id = _require_id(lease.get("deviceId") or "", "deviceId")
     tenant_id = _require_id(lease.get("tenantId") or "", "tenantId")
@@ -351,7 +364,7 @@ def _verify_lease(
         raise HTTPException(
             status_code=409, detail="Dispositivo no vinculado a este negocio"
         )
-    return tenant_id, binding["store_id"], device_id, expires_at
+    return tenant_id, binding["store_id"], device_id, issued_at, expires_at
 
 
 def _apply_one(
@@ -359,8 +372,10 @@ def _apply_one(
     tenant_id: str,
     store_id: str,
     device_id: str,
+    issued_at: int,
     expires_at: int,
     event: dict[str, Any],
+    server_now: int,
 ) -> dict[str, Any]:
     """Apply one event and produce its ack (receipt or rejection)."""
 
@@ -393,12 +408,29 @@ def _apply_one(
         return _ack_error(
             sequence, event_id, "invalid_occurred_at", "occurredAt inválido"
         )
+    # Match the PostgreSQL invariant:
+    # issued_at <= occurred_at <= min(expires_at, server_now + 30 seconds).
+    # Arrival after expiry is allowed; recording outside the lease is not.
+    if occurred_at < issued_at:
+        return _ack_error(
+            sequence,
+            event_id,
+            "occurred_before_lease",
+            "El evento es anterior a la autorización sin conexión",
+        )
     if occurred_at > expires_at:
         return _ack_error(
             sequence,
             event_id,
             "lease_expired",
             "Vuelve a autorizar en línea para registrar más ventas",
+        )
+    if occurred_at > server_now + OCCURRED_AT_FUTURE_SKEW_SECONDS:
+        return _ack_error(
+            sequence,
+            event_id,
+            "occurred_at_in_future",
+            "occurredAt no puede estar más de 30 segundos en el futuro",
         )
 
     payload = event.get("payload")

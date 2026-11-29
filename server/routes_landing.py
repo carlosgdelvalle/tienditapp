@@ -23,24 +23,28 @@ Truthfulness rules (06 / d3-comercial) are honored exactly:
   yet, so /apk-piloto returns only the "unavailable" state and an interest
   CTA. No temporary URL, debug file, or unsigned/hash-less binary is ever
   returned from this module.
-* /empezar does not present self-service sign-up as available; it shows an
-  honest waiting list and records interest (in memory, SIMULADO) using only
-  permitted attribution fields. No email, name, phone, CLABE or token is
-  collected.
-* /entrar starts the QR access challenge (F-11) but labels the approval flow
-  as "in preparation" and points to the working owner console (/console, PIN
-  today) rather than simulating a QR session that does not exist yet.
+* /empezar does not present self-service sign-up as available; it records
+  anonymous interest (SIMULADO) using only permitted attribution fields. The
+  record is durable in SQLite, but no email, name, phone, CLABE or token is
+  collected and no follow-up is promised.
+* /entrar labels QR approval as "in preparation" and points to the working
+  owner console (/console, PIN today). It does not display a decorative code
+  or simulate a challenge that does not exist yet.
 """
 
 from __future__ import annotations
 
+import json
+import re
 import secrets
 import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
+
+from .db import connect, write_transaction
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -72,9 +76,24 @@ APK_PILOT: dict[str, Any] = {
     "notes": None,
 }
 
-# In-memory interest ledger (SIMULADO). Persisted nowhere and never used to
-# compute revenue. Only permitted attribution fields are stored.
-_INTEREST_LEDGER: list[dict[str, Any]] = []
+# Anonymous interest is durable in the demo SQLite database, but remains
+# SIMULADO commercial intent: it is not a signup, consent, contact request or
+# revenue. No name, email, phone, CLABE or free-form note is accepted.
+MAX_INTEREST_BODY_BYTES = 16 * 1024
+MAX_UTM_LENGTH = 200
+INTEREST_RATE_LIMIT = 10
+INTEREST_RATE_WINDOW_SECONDS = 60.0
+_INTEREST_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
+_INTEREST_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS landing_interest (
+    id TEXT PRIMARY KEY,
+    interest TEXT NOT NULL,
+    utms_json TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    simulated INTEGER NOT NULL DEFAULT 1
+)
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -209,13 +228,13 @@ def _empezar_page(interest: str, request: Request) -> HTMLResponse:
         body = (
             "<h1>Me interesa el piloto de reposición</h1>"
             "<p class='lede'>La función de pedido y recepción de mercancía está en preparación. "
-            "Registra tu interés y te avisaremos cuando esté disponible.</p>"
+            "Puedes registrar interés anónimo para medir su demanda.</p>"
         )
     elif interest == "apk":
         body = (
             "<h1>Solicitar el APK piloto</h1>"
-            "<p class='lede'>El APK piloto aún no está publicado. Déjanos tu interés y te avisaremos "
-            "cuando exista una versión firmada y verificada, con su versión, SHA-256 y notas.</p>"
+            "<p class='lede'>El APK piloto aún no está publicado. Puedes registrar interés anónimo; "
+            "la publicación exigirá una versión firmada y verificada, con su versión, SHA-256 y notas.</p>"
         )
     else:
         body = (
@@ -224,9 +243,13 @@ def _empezar_page(interest: str, request: Request) -> HTMLResponse:
             "inventario básico, registro de ventas, CoDi sin recargo de Abarpay, historial y exportación.</p>"
         )
 
-    # Preserve permitted campaign/UTM attribution as hidden fields so the
-    # interest POST carries them along (rule: store campaign/UTM on events).
-    hidden = f"<input type='hidden' name='interest' value='{interest}'>"
+    # Preserve permitted campaign/UTM attribution and a stable retry ID. The
+    # ID prevents a retried form submission from counting the same intent twice.
+    interest_id = secrets.token_urlsafe(18)
+    hidden = (
+        f"<input type='hidden' name='interest' value='{interest}'>"
+        f"<input type='hidden' name='interestId' value='{interest_id}'>"
+    )
     for key in PERMITTED_UTMS:
         value = request.query_params.get(key)
         if value:
@@ -234,15 +257,16 @@ def _empezar_page(interest: str, request: Request) -> HTMLResponse:
 
     body += (
         "<div class='box'><p class='muted' style='margin:0'><strong>Estado:</strong> el alta "
-        "autoservicio todavía no está abierto. Estamos en lista de espera. Al abrir, podrás "
-        "crear tu tienda.</p></div>"
+        "autoservicio todavía no está abierto. Este formulario sólo mide interés de forma "
+        "anónima; no crea una cuenta ni una lista de contactos.</p></div>"
         "<form method='post' action='/api/landing/interest'>"
         f"{hidden}"
         "<button type='submit' class='btn btn-primary' data-cta='registrar-interes'>Registrar interés</button>"
         "</form>"
-        "<p class='note'>La web no procesa cargos automáticos. Un clic en «Me interesa» no genera un cobro "
-        "ni cuenta como ingreso. No te pedimos correo, teléfono ni datos bancarios; sólo registramos tu "
-        "interés y la campaña de origen, en memoria y marcado como SIMULADO.</p>"
+        "<p class='note'>La web no procesa cargos automáticos. Registrar interés no genera un cobro, "
+        "consentimiento ni ingreso. Guardamos únicamente el tipo de interés y la campaña de origen en la "
+        "base de demostración, marcados como SIMULADO. No pedimos correo, teléfono ni datos bancarios; "
+        "por eso este registro no permite contactarte después.</p>"
     )
     return _page(f"{label} · Abarpay", body, route="/empezar")
 
@@ -254,22 +278,16 @@ def _escape_attr(value: str) -> str:
 
 
 def _entrar_page() -> HTMLResponse:
-    code = secrets.token_hex(3).upper()[:6]
     body = (
         "<h1>Entrar a mi tienda</h1>"
-        "<p class='lede'>Escanea el QR con la app del dueño, revisa la tienda y el navegador, y aprueba o "
-        "rechaza el acceso. Si la cámara no funciona, usa el código manual.</p>"
-        "<div class='box'><p class='muted' style='margin:0'><strong>Estado:</strong> la aprobación por QR "
-        "desde la app del dueño está en preparación. Hoy la consola del dueño usa un PIN.</p></div>"
-        "<div class='box'>"
-        "<p><span class='tag'>En preparación</span></p>"
-        "<p style='margin:.5rem 0 .25rem'><strong>Código manual</strong> (vence en 5 minutos)</p>"
-        f"<span class='code'>{code}</span>"
-        "<p class='muted'>El código vence y no se reutiliza; si caduca, se genera otro.</p>"
-        "</div>"
-        "<p><a class='btn btn-secondary' href='/console' data-cta='entrar-consola-pin'>Entrar a la consola con PIN</a></p>"
-        "<p class='note note-warn'>Un código expirado, reutilizado o aprobado desde otra cuenta se rechaza con "
-        "un mensaje claro. La cámara necesita permiso; el código manual es la alternativa sin cámara.</p>"
+        "<p class='lede'>El acceso con aprobación desde el teléfono del dueño está en preparación "
+        "para el piloto.</p>"
+        "<div class='box'><p><span class='tag'>En preparación</span></p>"
+        "<p class='muted'>Esta portada todavía no genera códigos QR ni códigos manuales. "
+        "No pedimos un número ni mostramos un código decorativo como si pudiera abrir una sesión.</p></div>"
+        "<p><a class='btn btn-secondary' href='/console' data-cta='entrar-consola-pin'>Abrir la consola demo con PIN</a></p>"
+        "<p class='note note-warn'>La consola enlazada pertenece a la demostración SQLite y usa un PIN "
+        "compartido. No es el acceso de producción ni debe contener datos reales.</p>"
     )
     return _page("Entrar a mi tienda · Abarpay", body, route="/entrar")
 
@@ -292,8 +310,8 @@ def _apk_page() -> HTMLResponse:
         "<h1>APK piloto</h1>"
         "<p class='lede'>El piloto se instala con un APK firmado. Antes de descargar, revisa la versión, "
         "el SHA-256 y las notas. La actualización conserva los datos locales autorizados.</p>"
-        "<div class='box unavailable'>El APK piloto aún no está publicado. Déjanos tu interés y te "
-        "avisaremos cuando exista una versión firmada y verificada.</div>"
+        "<div class='box unavailable'>El APK piloto aún no está publicado. Puedes registrar interés "
+        "anónimo; este registro no permite contactarte después.</div>"
         f"<ul class='ul'>{rows}</ul>"
         "<p><a class='btn btn-primary' href='/empezar?interes=apk' data-cta='solicitar-apk'>Solicitar el APK piloto</a></p>"
         "<p class='note note-warn'>Nunca distribuimos un archivo sin firma ni hash. Un enlace temporal, un "
@@ -308,45 +326,139 @@ def _apk_page() -> HTMLResponse:
 # ---------------------------------------------------------------------------
 
 
+async def _read_interest_form(request: Request) -> dict[str, list[str]]:
+    """Read a small urlencoded form without python-multipart or unbounded RAM."""
+
+    from urllib.parse import parse_qs
+
+    raw_length = request.headers.get("content-length")
+    if raw_length and raw_length.isdigit() and int(raw_length) > MAX_INTEREST_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Solicitud demasiado grande")
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_INTEREST_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Solicitud demasiado grande")
+        chunks.append(chunk)
+    return parse_qs(b"".join(chunks).decode("utf-8", "replace"))
+
+
+def _check_interest_rate(request: Request) -> None:
+    """Small per-process guard; a production edge still needs distributed limits."""
+
+    attempts: dict[str, list[float]] = request.app.state.landing_interest_attempts
+    now = time.monotonic()
+    key = request.client.host if request.client is not None else "unknown"
+    recent = [at for at in attempts.get(key, []) if now - at < INTEREST_RATE_WINDOW_SECONDS]
+    if len(recent) >= INTEREST_RATE_LIMIT:
+        attempts[key] = recent
+        raise HTTPException(
+            status_code=429,
+            detail="Demasiados registros. Intenta de nuevo en un minuto.",
+            headers={"Retry-After": "60"},
+        )
+    recent.append(now)
+    attempts[key] = recent
+    if len(attempts) > 2048:
+        for other, values in list(attempts.items()):
+            if not values:
+                attempts.pop(other, None)
+        if len(attempts) > 2048:
+            oldest = sorted(attempts, key=lambda item: attempts[item][-1])[: len(attempts) - 2048]
+            for other in oldest:
+                attempts.pop(other, None)
+
+
+def _save_interest(
+    request: Request,
+    *,
+    interest_id: str,
+    interest: str,
+    utms: dict[str, str],
+) -> bool:
+    """Persist anonymous intent and return False for an exact duplicate retry."""
+
+    utms_json = json.dumps(utms, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    conn = connect(request.app.state.settings.db_path)
+    try:
+        with write_transaction(conn):
+            conn.execute(_INTEREST_TABLE_SQL)
+            existing = conn.execute(
+                "SELECT * FROM landing_interest WHERE id = ?", (interest_id,)
+            ).fetchone()
+            if existing is not None:
+                same = (
+                    existing["interest"] == interest
+                    and existing["utms_json"] == utms_json
+                    and existing["variant"] == "full"
+                )
+                if not same:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="El identificador ya se usó para otro registro",
+                    )
+                return False
+            conn.execute(
+                """INSERT INTO landing_interest
+                       (id, interest, utms_json, variant, created_at, simulated)
+                   VALUES (?, ?, ?, 'full', ?, 1)""",
+                (interest_id, interest, utms_json, time.time()),
+            )
+            return True
+    finally:
+        conn.close()
+
+
 def register(app: Any) -> None:
     api = APIRouter(prefix="/api/landing")
+    app.state.landing_interest_attempts = {}
 
     @api.post("/interest")
     async def record_interest(request: Request) -> Any:
-        """Record a commercial interest in memory (SIMULADO).
+        """Record durable anonymous commercial intent, never contact or consent."""
 
-        Reads the urlencoded body without python-multipart. Only permitted
-        fields are stored: interest type and permitted UTMs, plus variant and
-        timestamp. The optional note field is never read, to keep the ledger
-        free of personal data.
-        """
-
-        from urllib.parse import parse_qs
-
-        raw = await request.body()
-        form = parse_qs(raw.decode("utf-8", "replace"))
+        _check_interest_rate(request)
+        form = await _read_interest_form(request)
         first = lambda key: (form.get(key) or [""])[0]
         interest = first("interest").strip()[:40]
         if interest not in INTEREST_LABELS:
             interest = ""
+        interest = interest or "empezar"
+        interest_id = first("interestId").strip()
+        if not _INTEREST_ID.fullmatch(interest_id):
+            interest_id = secrets.token_urlsafe(18)
         utms = {
-            key: first(key)
+            key: first(key).strip()[:MAX_UTM_LENGTH]
             for key in PERMITTED_UTMS
-            if first(key)
+            if first(key).strip()
         }
-        entry = {
-            "interest": interest or "empezar",
-            "utms": utms,
-            "variant": "full",
-            "at": time.time(),
-            "simulado": True,
-        }
-        _INTEREST_LEDGER.append(entry)
+        created = _save_interest(
+            request,
+            interest_id=interest_id,
+            interest=interest,
+            utms=utms,
+        )
+        message = (
+            "Interés registrado (SIMULADO). No creaste una cuenta y este registro "
+            "anónimo no permite contactarte después."
+        )
+        if "text/html" in request.headers.get("accept", ""):
+            body = (
+                "<h1>Interés registrado</h1>"
+                f"<p class='lede'>{message}</p>"
+                "<div class='box'><strong>Estado:</strong> "
+                + ("Registro nuevo guardado." if created else "Este registro ya estaba guardado; no se duplicó.")
+                + "</div><p><a class='btn btn-primary' href='/'>Volver a Abarpay</a></p>"
+            )
+            return _page("Interés registrado · Abarpay", body, route="/empezar")
         return {
             "ok": True,
             "simulado": True,
             "state": "waiting-list",
-            "message": "Interés registrado (SIMULADO, en memoria). Te avisaremos cuando el alta esté disponible.",
+            "duplicate": not created,
+            "interestId": interest_id,
+            "message": message,
         }
 
     @app.get("/empezar", include_in_schema=False)

@@ -49,6 +49,7 @@ class RefundIn(BaseModel):
     chargeId: int
     amountCents: int | None = None
     reason: str | None = None
+    operationKey: str | None = None
 
 
 def _role(x_platform_role: str | None) -> str:
@@ -177,19 +178,38 @@ def register(app) -> None:
         store_id: str = STORE_ID,
         conn: sqlite3.Connection = Depends(get_analytics_db),
         x_platform_role: Annotated[str | None, Header(alias="X-Platform-Role")] = None,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> dict:
         _require_role(x_platform_role, analytics.ROLE_FINANCE)
+        if (
+            body.operationKey is not None
+            and idempotency_key is not None
+            and body.operationKey.strip() != idempotency_key.strip()
+        ):
+            raise HTTPException(status_code=400, detail="Las claves de idempotencia no coinciden")
+        operation_key = body.operationKey if body.operationKey is not None else idempotency_key
         with write_transaction(conn):
             try:
                 return analytics.refund_subscription_charge(
                     conn,
                     subscription_id=subscription_id,
                     charge_id=body.chargeId,
-                    amount_cents=body.amountCents or analytics.CONTROL_PRICE_CENTS,
+                    amount_cents=body.amountCents,
                     store_id=store_id,
                     reason=body.reason,
+                    operation_key=operation_key,
                 )
             except analytics.AnalyticsError as exc:
-                raise HTTPException(status_code=404, detail=exc.detail)
+                if exc.code in {"subscription_not_found", "charge_not_found"}:
+                    status = 404
+                elif exc.code in {
+                    "idempotency_conflict",
+                    "refund_exceeds_charge",
+                    "charge_fully_refunded",
+                }:
+                    status = 409
+                else:
+                    status = 400
+                raise HTTPException(status_code=status, detail=exc.detail)
 
     app.include_router(router)

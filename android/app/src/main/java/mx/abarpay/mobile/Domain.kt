@@ -122,11 +122,14 @@ data class Sale(
     val txId: String? = null,
     val note: String? = null,
     val createdAt: Double = 0.0,
+    // Solo local: vincula el cobro sin conexión con el evento cuyo ACK falta.
+    val offlineEventId: String? = null,
 ) {
     val paid get() = status == "paid_pey" || status == "paid_cash"
     val settled get() = paid || status == "credit"
     val failed get() = status == "failed"
     val unresolved get() = !settled
+    val pendingServerSync get() = paymentMethod == PAYMENT_CASH && !offlineEventId.isNullOrBlank()
     val canCancelPey get() = paymentMethod == PAYMENT_PEY && status in setOf("pending", "por_conciliar", "expired")
 }
 
@@ -173,6 +176,9 @@ fun fiadoDateText(seconds: Double): String {
 
 fun money(cents: Long): String = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-MX"))
     .format(BigDecimal.valueOf(cents, 2))
+
+/** Un total ausente en la respuesta no es un cobro de $0 ni una estimación local. */
+fun moneyOrUnavailable(cents: Long): String = if (cents > 0) money(cents) else "No disponible"
 
 /** 1000 milli = one piece or one kilogram. 500 milli prints as 0.5 kg. */
 fun qtyText(qtyMilli: Int, unit: String): String = qtyNumber(qtyMilli) + " " + unitLabel(unit)
@@ -253,7 +259,7 @@ fun normalizeServer(input: String, debug: Boolean): String {
 }
 
 /** Unknown HTTP/transport results MUST NOT automatically create another sale. */
-fun definitelyRejected(code: Int) = code in setOf(400, 401, 403, 404, 422)
+fun definitelyRejected(code: Int) = code in setOf(400, 401, 403, 404, 409, 422)
 
 /** The QR only makes sense while a PEY sale is pending and has not expired. */
 fun canDisplayQr(sale: Sale, nowSeconds: Double, hidden: Boolean): Boolean =
@@ -276,6 +282,9 @@ fun statusLabel(status: String): String = when (status) {
     "expired" -> "Vencida"
     else -> status
 }
+
+fun saleStatusLabel(sale: Sale): String =
+    if (sale.pendingServerSync) "Efectivo · pendiente de sincronizar" else statusLabel(sale.status)
 
 // ---------------------------------------------------------------------------
 // Offline demo parser (simulation mode only; the real parser lives on the server)
@@ -833,9 +842,9 @@ fun receiptRows(storeName: String, sale: Sale): List<ReceiptLine> = buildList {
     add(ReceiptLine("Negocio", storeName.ifBlank { "Mi negocio" }))
     add(ReceiptLine("Venta", sale.id))
     add(ReceiptLine("Forma de pago", methodLabel(sale.paymentMethod)))
-    add(ReceiptLine("Estado", statusLabel(sale.status)))
-    add(ReceiptLine("Total", money(sale.totalCents)))
-    if (sale.paymentMethod == PAYMENT_PEY && sale.chargedCents != sale.totalCents) {
+    add(ReceiptLine("Estado", saleStatusLabel(sale)))
+    add(ReceiptLine("Total", moneyOrUnavailable(sale.totalCents)))
+    if (sale.paymentMethod == PAYMENT_PEY && sale.chargedCents > 0 && sale.chargedCents != sale.totalCents) {
         add(ReceiptLine("Monto cobrado", money(sale.chargedCents)))
     }
     if (sale.paymentMethod == PAYMENT_CASH) {

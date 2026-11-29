@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Registra efectivo, cobra con CoDi sin comisión por transacción y lleva el fiado con sus abonos. Abarpay es la caja de tu negocio en el teléfono.">
+  <meta name="description" content="Registra efectivo, cobra con CoDi sin recargo de Abarpay por transacción y lleva el fiado con sus abonos. Abarpay es la caja de tu negocio en el teléfono.">
   <title>Abarpay · Que sí cuadre la caja</title>
   <style>
     :root {
@@ -529,7 +529,7 @@
       <div class="wrap hero-grid">
         <div>
           <h1 id="h1-hero">Que sí <br>cuadre <br>la caja.</h1>
-          <p class="lede">Registra ventas en <strong>efectivo</strong>, cobra con <strong>CoDi sin comisión por transacción</strong> y lleva el <strong>fiado</strong> con sus abonos.</p>
+          <p class="lede">Registra ventas en <strong>efectivo</strong>, cobra con <strong>CoDi sin recargo de Abarpay por transacción</strong> y lleva el <strong>fiado</strong> con sus abonos.</p>
           <p class="hero-pitch">Tu equipo cobra. Los pagos con CoDi llegan a una sola cuenta, la de tu negocio.</p>
           <p class="microcopy">El cobro en equipo con CoDi está en validación para el piloto.</p>
           <div class="cta-row">
@@ -600,7 +600,7 @@
           </div>
           <div class="card">
             <h3>CoDi</h3>
-            <p>Muestra el QR de la venta y espera la confirmación del pago. Sin comisión por transacción.</p>
+            <p>Muestra el QR de la venta y espera la confirmación del pago. Abarpay no agrega un recargo por transacción; las condiciones del proveedor se confirman antes del piloto.</p>
           </div>
           <div class="card">
             <h3>Fiado</h3>
@@ -779,7 +779,7 @@
         <h2 id="apk-title" class="section-title">Prueba Abarpay en el teléfono de tu tienda.</h2>
         <p class="section-lede">El piloto se instala con un APK firmado. Antes de descargar, revisa la versión, el SHA-256 y las notas. La actualización conserva los datos locales autorizados.</p>
         <div class="apk-box">
-          <p class="unavailable">El APK piloto aún no está publicado. Déjanos tu interés y te avisaremos cuando exista una versión firmada y verificada.</p>
+          <p class="unavailable">El APK piloto aún no está publicado. Puedes registrar interés anónimo; este registro no permite contactarte después.</p>
           <ul class="apk-field-list">
             <li><span class="f">Versión</span><span class="v">No publicado</span></li>
             <li><span class="f">Fecha</span><span class="v">No publicado</span></li>
@@ -801,20 +801,11 @@
       <div class="wrap">
         <h2 id="com-title" class="section-title">Tú decides si compartes. Gratis sigue teniendo historial y exportación.</h2>
         <p class="section-lede">Podemos pedir tu permiso para usar información agregada de tienda en un piloto con un socio de abasto. La participación empieza apagada. Antes de activarla verás qué campos se usan, para qué decisión, qué recibe el socio, cuánto se conserva y cómo salir. La salida detiene contribuciones futuras y conserva las reglas de los reportes ya entregados. Tus datos de clientes y tu cuenta bancaria no forman parte del reporte agregado.</p>
-        <div class="toggle-row">
-          <button type="button" class="toggle" id="data-toggle" aria-pressed="false" aria-label="Participar en el piloto de datos" data-consent="participacion">
-            <span class="knob" aria-hidden="true"></span>
-          </button>
-          <label for="data-toggle" style="font-weight:700;">Participar en el piloto de datos</label>
-        </div>
-        <p class="consent-state" id="consent-state" aria-live="polite">Estado: apagado (por defecto).</p>
-        <p class="consent-version">Versión de consentimiento: v1.0 · 21-nov-2026.</p>
-        <p>
-          <a href="#aviso-privacidad" data-cta="ver-aviso">Aviso de privacidad y propósito actual</a>
-          <span aria-hidden="true"> · </span>
-          <a href="#" data-cta="descargar-historial" onclick="return false;">Descargar mi historial</a>
-        </p>
-        <button type="button" class="btn btn-secondary" id="leave-pilot" data-cta="dejar-de-participar" hidden>Dejar de participar</button>
+        <p><span class="status-draft">Participación no abierta · apagada por defecto</span></p>
+        <p class="consent-state">Esta página no recaba consentimiento ni inscribe tiendas. Un registro anónimo de interés tampoco es consentimiento para compartir datos.</p>
+        <p class="consent-version">Versión del propósito: v1.0 · 21-nov-2026.</p>
+        <p><a href="#aviso-privacidad" data-cta="ver-aviso">Aviso de privacidad y propósito actual</a></p>
+        <p class="consent-state">La exportación se hará desde el acceso autorizado de cada tienda. Esta página pública no ofrece descargas de historial.</p>
       </div>
     </section>
 
@@ -954,25 +945,7 @@
         track("cta_click", { cta: el.getAttribute("data-cta"), destination: el.getAttribute("href") || null });
       }, true);
 
-      // Community consent toggle (off by default)
-      var toggle = document.getElementById("data-toggle");
-      var stateEl = document.getElementById("consent-state");
-      var leaveBtn = document.getElementById("leave-pilot");
-      var consentVersion = "v1.0";
-
-      function setConsent(on) {
-        toggle.setAttribute("aria-pressed", on ? "true" : "false");
-        stateEl.textContent = "Estado: " + (on ? "participando" : "apagado (por defecto)") + ".";
-        leaveBtn.hidden = !on;
-        track("consent_changed", { version: consentVersion, state: on ? "participando" : "apagado", date: new Date().toISOString().slice(0, 10) });
-      }
-
-      toggle.addEventListener("click", function () {
-        setConsent(toggle.getAttribute("aria-pressed") !== "true");
-      });
-      leaveBtn.addEventListener("click", function () {
-        setConsent(false);
-      });
+      // No consent control is rendered until a durable, authorized consent flow exists.
     })();
   </script>
 </body>

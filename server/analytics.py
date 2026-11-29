@@ -65,6 +65,7 @@ ALL_ROLES = (ROLE_ANALYTICS, ROLE_FINANCE, ROLE_SUPPORT)
 # server/payments.apply_payment and the cash/fiado sale flows; kept local so
 # this module stays independent of the router wiring.
 FINAL_PAID_STATUSES = frozenset({"paid_cash", "paid_pey", "credit"})
+_FINAL_PAID_STATUS_SQL = ",".join(f"'{status}'" for status in sorted(FINAL_PAID_STATUSES))
 
 COST_KNOWN = "known"
 COST_UNKNOWN = "unknown"
@@ -144,12 +145,24 @@ CREATE TABLE IF NOT EXISTS subscription_charges (
     owner TEXT,
     charged_at REAL NOT NULL,
     receipt_ref TEXT,
-    note TEXT
+    note TEXT,
+    charge_id INTEGER REFERENCES subscription_charges(id),
+    operation_key TEXT,
+    operation_fingerprint TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_subscription_charges_sub
     ON subscription_charges(subscription_id);
 """
+
+# Existing installations predate per-charge refund links and idempotency keys.
+# Add them before creating the unique index below; CREATE TABLE IF NOT EXISTS
+# does not evolve an already-existing table.
+_SUBSCRIPTION_CHARGE_MIGRATIONS = (
+    ("charge_id", "INTEGER REFERENCES subscription_charges(id)"),
+    ("operation_key", "TEXT"),
+    ("operation_fingerprint", "TEXT"),
+)
 
 
 class AnalyticsError(Exception):
@@ -171,9 +184,20 @@ class CrossComparisonError(AnalyticsError):
 
 
 def ensure_analytics_schema(conn: sqlite3.Connection) -> None:
-    """Create the analytics tables if missing (idempotent, safe on every start)."""
+    """Create or additively migrate analytics tables (safe on every start)."""
 
     conn.executescript(ANALYTICS_TABLES_SQL)
+    charge_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(subscription_charges)")
+    }
+    for column, ddl in _SUBSCRIPTION_CHARGE_MIGRATIONS:
+        if column not in charge_columns:
+            conn.execute(f"ALTER TABLE subscription_charges ADD COLUMN {column} {ddl}")
+    conn.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_subscription_refund_operation
+           ON subscription_charges(subscription_id, operation_key)
+           WHERE kind = 'refund' AND operation_key IS NOT NULL"""
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -294,10 +318,11 @@ def _cumulative_sold(
     conn: sqlite3.Connection, store_id: str, product_id: int, as_of: float
 ) -> int:
     row = conn.execute(
-        """SELECT COALESCE(SUM(si.qty_milli), 0) AS sold
-           FROM sale_items si
-           JOIN sales s ON s.id = si.sale_id
-           WHERE s.store_id = ? AND si.product_id = ? AND s.created_at <= ?""",
+        f"""SELECT COALESCE(SUM(si.qty_milli), 0) AS sold
+            FROM sale_items si
+            JOIN sales s ON s.id = si.sale_id
+            WHERE s.store_id = ? AND si.product_id = ? AND s.created_at <= ?
+              AND s.status IN ({_FINAL_PAID_STATUS_SQL})""",
         (store_id, product_id, as_of),
     ).fetchone()
     return int(row["sold"] or 0)
@@ -338,13 +363,14 @@ def snapshot_sale_costs(conn: sqlite3.Connection, store_id: str) -> None:
     """
 
     rows = conn.execute(
-        """SELECT si.id AS item_id, si.sale_id, si.product_id, si.qty_milli,
-                  s.created_at AS sale_ts
-           FROM sale_items si
-           JOIN sales s ON s.id = si.sale_id
-           WHERE s.store_id = ?
-             AND si.id NOT IN (SELECT sale_item_id FROM sale_cost_snapshots)
-           ORDER BY s.created_at, si.id""",
+        f"""SELECT si.id AS item_id, si.sale_id, si.product_id, si.qty_milli,
+                   s.created_at AS sale_ts
+            FROM sale_items si
+            JOIN sales s ON s.id = si.sale_id
+            WHERE s.store_id = ?
+              AND s.status IN ({_FINAL_PAID_STATUS_SQL})
+              AND si.id NOT IN (SELECT sale_item_id FROM sale_cost_snapshots)
+            ORDER BY s.created_at, si.id""",
         (store_id,),
     ).fetchall()
 
@@ -399,17 +425,17 @@ def gross_margin_report(
     snapshot_sale_costs(conn, store_id)
 
     rows = conn.execute(
-        """SELECT si.line_total_cents AS line_total,
-                  sc.cost_status AS cost_status,
-                  sc.line_cost_cents AS line_cost
-           FROM sale_items si
-           JOIN sales s ON s.id = si.sale_id
-           LEFT JOIN sale_cost_snapshots sc ON sc.sale_item_id = si.id
-           WHERE s.store_id = ?
-             AND s.status IN ('paid_cash','paid_pey','credit')
-             AND (? IS NULL OR s.created_at >= ?)
-             AND (? IS NULL OR s.created_at <= ?)
-           ORDER BY s.created_at, si.id""",
+        f"""SELECT si.line_total_cents AS line_total,
+                   sc.cost_status AS cost_status,
+                   sc.line_cost_cents AS line_cost
+            FROM sale_items si
+            JOIN sales s ON s.id = si.sale_id
+            LEFT JOIN sale_cost_snapshots sc ON sc.sale_item_id = si.id
+            WHERE s.store_id = ?
+              AND s.status IN ({_FINAL_PAID_STATUS_SQL})
+              AND (? IS NULL OR s.created_at >= ?)
+              AND (? IS NULL OR s.created_at <= ?)
+            ORDER BY s.created_at, si.id""",
         (store_id, from_ts, from_ts, to_ts, to_ts),
     ).fetchall()
 
@@ -594,35 +620,90 @@ def refund_subscription_charge(
     *,
     subscription_id: str,
     charge_id: int,
-    amount_cents: int,
+    amount_cents: int | None = None,
     store_id: str,
     reason: str | None = None,
     now: float | None = None,
+    operation_key: str | None = None,
 ) -> dict[str, Any]:
-    """Record a settled refund against a manual charge (a refund does not cancel)."""
+    """Record a settled, capped refund; an operation key makes retries safe.
 
-    now = time.time() if now is None else now
+    Omitting the amount refunds whatever remains on the original charge. A key
+    replays only the identical request; reusing it for another charge, amount or
+    reason is rejected instead of silently returning an unrelated refund.
+    """
+
+    normalized_amount = None if amount_cents is None else int(amount_cents)
+    if operation_key is not None:
+        operation_key = operation_key.strip()
+        if not operation_key:
+            raise AnalyticsError("invalid_operation_key", "La clave de idempotencia es obligatoria")
+    fingerprint = json.dumps(
+        {"chargeId": int(charge_id), "amountCents": normalized_amount, "reason": reason},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
     _require_subscription(conn, store_id, subscription_id)
+    if operation_key is not None:
+        existing = conn.execute(
+            """SELECT * FROM subscription_charges
+               WHERE subscription_id = ? AND kind = 'refund' AND operation_key = ?""",
+            (subscription_id, operation_key),
+        ).fetchone()
+        if existing is not None:
+            if existing["operation_fingerprint"] != fingerprint:
+                raise AnalyticsError(
+                    "idempotency_conflict",
+                    "La clave de idempotencia ya se usó con otros datos",
+                )
+            return {"refund": _charge_payload(existing)}
+
+    if normalized_amount is not None and normalized_amount <= 0:
+        raise AnalyticsError("invalid_amount", "El reembolso debe ser mayor que cero")
     charge = conn.execute(
         "SELECT * FROM subscription_charges WHERE id = ? AND subscription_id = ? AND kind = 'charge'",
         (charge_id, subscription_id),
     ).fetchone()
     if charge is None:
         raise AnalyticsError("charge_not_found", "Cargo no encontrado")
+    refunded = conn.execute(
+        """SELECT COALESCE(SUM(amount_cents), 0) AS refunded
+           FROM subscription_charges
+           WHERE subscription_id = ? AND kind = 'refund'
+             AND (charge_id = ? OR charge_id IS NULL)""",
+        (subscription_id, charge_id),
+    ).fetchone()["refunded"]
+    remaining = int(charge["amount_cents"]) - int(refunded or 0)
+    requested = remaining if normalized_amount is None else normalized_amount
+    if remaining <= 0:
+        raise AnalyticsError("charge_fully_refunded", "El cargo ya fue reembolsado por completo")
+    if requested > remaining:
+        raise AnalyticsError(
+            "refund_exceeds_charge",
+            "El reembolso acumulado no puede exceder el cargo original",
+        )
+
+    now = time.time() if now is None else now
     cursor = conn.execute(
         """INSERT INTO subscription_charges
                (subscription_id, kind, amount_cents, currency, campaign, owner,
-                charged_at, receipt_ref, note)
-           VALUES (?, 'refund', ?, ?, ?, ?, ?, ?, ?)""",
+                charged_at, receipt_ref, note, charge_id, operation_key,
+                operation_fingerprint)
+           VALUES (?, 'refund', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             subscription_id,
-            int(amount_cents),
+            requested,
             CURRENCY,
             charge["campaign"],
             charge["owner"],
             now,
             charge["receipt_ref"],
             reason,
+            charge_id,
+            operation_key,
+            fingerprint,
         ),
     )
     refund_id = int(cursor.lastrowid)
@@ -636,7 +717,7 @@ def refund_subscription_charge(
         subject=store_id,
         payload={
             "plan": CONTROL_PLAN,
-            "amountCents": int(amount_cents),
+            "amountCents": requested,
             "subscriptionId": subscription_id,
             "chargeId": charge_id,
             "refundId": refund_id,
@@ -758,21 +839,44 @@ def simulado_reconciliation() -> dict[str, Any]:
 
 
 def sales_reconciliation(conn: sqlite3.Connection, store_id: str) -> dict[str, Any]:
-    """Live reconciliation derived from durable sales (recorded = all channels,
-    codi = payment_method 'pey', confirmed = status 'paid_pey')."""
+    """Reconcile commercial sale amounts separately from verified charged funds.
+
+    Sale totals drive the recorded/tagged/pending/confirmation-rate series.
+    ``confirmedCents`` (and its explicit aliases) is the amount actually charged
+    on verified paid PEY sales, which differs from the sale total in demo mode.
+    """
 
     row = conn.execute(
         """SELECT
              COALESCE(SUM(s.total_cents), 0) AS recorded,
              COALESCE(SUM(CASE WHEN s.payment_method = 'pey' THEN s.total_cents ELSE 0 END), 0) AS codi,
              COALESCE(SUM(CASE WHEN s.payment_method = 'pey' AND s.status = 'paid_pey'
-                               THEN s.total_cents ELSE 0 END), 0) AS confirmed
+                               THEN s.total_cents ELSE 0 END), 0) AS confirmed_sale_total,
+             COALESCE(SUM(CASE WHEN s.payment_method = 'pey' AND s.status = 'paid_pey'
+                               THEN s.charged_cents ELSE 0 END), 0) AS confirmed_funds
            FROM sales s
            WHERE s.store_id = ?""",
         (store_id,),
     ).fetchone()
-    return reconcile_codi(
-        recorded_cents=int(row["recorded"] or 0),
-        codi_cents=int(row["codi"] or 0),
-        confirmed_cents=int(row["confirmed"] or 0),
+    recorded = int(row["recorded"] or 0)
+    codi = int(row["codi"] or 0)
+    confirmed_sale_total = int(row["confirmed_sale_total"] or 0)
+    confirmed_funds = int(row["confirmed_funds"] or 0)
+    result = reconcile_codi(
+        recorded_cents=recorded,
+        codi_cents=codi,
+        confirmed_cents=confirmed_sale_total,
     )
+    result.update(
+        {
+            "recordedSaleTotalCents": recorded,
+            "codiSaleTotalCents": codi,
+            "confirmedSaleTotalCents": confirmed_sale_total,
+            "confirmedCents": confirmed_funds,
+            "confirmedFundsCents": confirmed_funds,
+            "collectedCents": confirmed_funds,
+            "saleAmountBasis": "saleTotalCents",
+            "fundsBasis": "chargedCentsForVerifiedPaidPeySales",
+        }
+    )
+    return result

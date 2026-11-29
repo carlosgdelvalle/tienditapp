@@ -156,14 +156,18 @@ class RepositoryTest {
         }
     }
 
-    @Test fun peyRejection502KeepsFailedReference() = runBlocking {
+    @Test fun peyRejection502KeepsFailedReferenceWithoutInventingAmounts() = runBlocking {
         val server = MockWebServer()
         server.start()
         try {
-            server.enqueue(MockResponse().setResponseCode(502).setBody("""{"saleId":"s4","status":"failed","note":"rechazado por pey"}"""))
+            // Forma real de pey_not_configured: no incluye totalCents ni chargedCents.
+            server.enqueue(MockResponse().setResponseCode(502).setBody("""{"saleId":"s4","status":"failed","error":"pey_not_configured"}"""))
             val sale = repo(server).create(1, listOf(CartLine(1, 1000)), PAYMENT_PEY, null, null)
             assertEquals("s4", sale.id)
             assertEquals("failed", sale.status)
+            assertEquals(0L, sale.totalCents)
+            assertEquals(0L, sale.chargedCents)
+            assertEquals("No disponible", moneyOrUnavailable(sale.chargedCents))
             assertFalse(sale.settled)
         } finally {
             server.shutdown()

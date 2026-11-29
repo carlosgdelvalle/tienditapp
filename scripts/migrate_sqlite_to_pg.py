@@ -19,6 +19,12 @@ business row gets a deterministic UUID (UUIDv5 of the source primary key), so
 re-running never duplicates rows. The migrator runs as the superuser principal;
 the service role abarpay_app is never used here.
 
+SCOPE LIMIT: this is a legacy-core migrator, not a lossless migration of the
+current demo. It applies only 001_schema.sql and omits newer fiado fields and
+purchasing, till, outbox, support and other newer state. Do not use it for a
+production cutover without extending it, applying 002-006 as required and
+rehearsing row/amount/inventory reconciliation on an isolated copy.
+
 Usage:
     python scripts/migrate_sqlite_to_pg.py --dry-run
     python scripts/migrate_sqlite_to_pg.py --apply

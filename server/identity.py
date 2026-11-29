@@ -735,18 +735,31 @@ class IdentityService:
     def get_user(self, user_id: str) -> User | None:
         return self._store.get_user(user_id)
 
+    def _active_tenant(self, tenant_id: str) -> TenantRecord | None:
+        tenant = self._store.get_tenant(tenant_id)
+        return tenant if tenant is not None and tenant.status == "active" else None
+
     def active_memberships(self, user_id: str) -> list[Membership]:
-        return [m for m in self._store.list_memberships(user_id) if m.active]
+        return [
+            membership
+            for membership in self._store.list_memberships(user_id)
+            if membership.active and self._active_tenant(membership.tenant_id) is not None
+        ]
 
     def select_tenant(self, user_id: str, tenant_id: str) -> Membership:
         membership = self._store.get_membership(user_id, tenant_id)
-        if membership is None or not membership.active:
+        if (
+            membership is None
+            or not membership.active
+            or self._active_tenant(tenant_id) is None
+        ):
+            # Missing, suspended and closed tenants are deliberately indistinct.
             raise ForbiddenError("No tienes acceso a esa tienda")
         return membership
 
     def _require_owner(self, user_id: str, tenant_id: str) -> Membership:
-        membership = self._store.get_membership(user_id, tenant_id)
-        if membership is None or not membership.active or membership.role != "owner":
+        membership = self.select_tenant(user_id, tenant_id)
+        if membership.role != "owner":
             raise ForbiddenError("Solo el dueño puede hacer esto")
         return membership
 
@@ -927,9 +940,7 @@ class IdentityService:
             raise ForbiddenError("El reto no seleccionó una tienda")
         if not device_id or self._store.get_device(user_id, device_id) is None:
             raise ForbiddenError("Este dispositivo ya no está vinculado")
-        membership = self._store.get_membership(user_id, tenant_id)
-        if membership is None or not membership.active:
-            raise ForbiddenError("La membresía ya no está activa")
+        membership = self.select_tenant(user_id, tenant_id)
         if membership.role != "owner":
             raise ForbiddenError("Solo el dueño puede abrir la consola")
 

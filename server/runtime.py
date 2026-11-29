@@ -1,8 +1,8 @@
 """Production runtime factory for Abarpay (PostgreSQL + verified identity).
 
 This module is the production entry point for the tenancy/identity vertical
-slice. It is intentionally separate from server/main.py (the SQLite demo
-factory), which stays untouched.
+slice. It is intentionally separate from server/main.py, which remains the
+deployed SQLite demo factory.
 
 Normal isolated production entry command (not deployed yet; render.yaml still
 points at the demo):
@@ -10,10 +10,15 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql, 002_seed.sql and
-003_onboarding.sql and 004_owner_phone.sql before starting the app (CI already does
-this with psql). The app itself only verifies the migrated schema and the
-service role and then fails closed.
+runtime concern: apply migrations/001_schema.sql through 006_offline_cash.sql,
+in numeric order, before starting the app (CI does this with psql). The app
+itself verifies the migrated schema and service role and then fails closed.
+
+This is a vertical slice, not feature parity with the SQLite demo. It currently
+exposes identity/team, signup, catalog, cash, inventory/fiado/expenses and the
+owner console. It does not wire PEY sales/webhooks, purchasing, analytics,
+platform, landing or the legacy sync routes; switching Render to this factory
+requires an explicit migration and feature-parity plan.
 """
 
 from __future__ import annotations

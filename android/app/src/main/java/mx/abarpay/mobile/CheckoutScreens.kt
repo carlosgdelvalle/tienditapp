@@ -383,6 +383,7 @@ private fun PaymentSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val canPay = s.cart.isNotEmpty() && !s.busy && s.sale == null &&
+        (s.simulated || s.online || s.paymentMethod == PAYMENT_CASH) &&
         (s.paymentMethod != PAYMENT_FIADO || s.customer != null)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -419,7 +420,7 @@ private fun PaymentSheet(
                 FilterChip(
                     selected = s.paymentMethod == PAYMENT_FIADO,
                     onClick = { vm.setPaymentMethod(PAYMENT_FIADO) },
-                    enabled = !s.busy && canChoosePaymentMethod(s.employee, PAYMENT_FIADO),
+                    enabled = !s.busy && (s.simulated || s.online) && canChoosePaymentMethod(s.employee, PAYMENT_FIADO),
                     modifier = Modifier.testTag("pago-fiado"),
                     label = { Text("Fiado") },
                     leadingIcon = { Icon(Icons.Outlined.AccountBalanceWallet, null, Modifier.size(16.dp)) },
@@ -724,7 +725,7 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                     Icon(
                         Icons.Outlined.CheckCircle, null,
                         Modifier.size(84.dp).align(Alignment.CenterHorizontally),
-                        tint = Green,
+                        tint = if (sale.pendingServerSync) Amber else Green,
                     )
                 }
                 val displayCents = if (sale.paymentMethod == PAYMENT_PEY) sale.chargedCents else sale.totalCents
@@ -739,7 +740,7 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    money(displayCents),
+                    moneyOrUnavailable(displayCents),
                     Modifier.fillMaxWidth(),
                     fontSize = 40.sp,
                     fontWeight = FontWeight.Bold,
@@ -747,8 +748,8 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                 )
                 HorizontalDivider()
                 InfoRow("Forma de pago", methodLabel(sale.paymentMethod))
-                InfoRow("Estado", statusLabel(sale.status))
-                if (sale.paymentMethod == PAYMENT_PEY && sale.chargedCents != sale.totalCents) {
+                InfoRow("Estado", saleStatusLabel(sale))
+                if (sale.paymentMethod == PAYMENT_PEY && sale.chargedCents > 0 && sale.chargedCents != sale.totalCents) {
                     Text(
                         "Modo demo: se cobra ${money(sale.chargedCents)} MXN",
                         fontWeight = FontWeight.Bold,
@@ -776,7 +777,14 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                         fontWeight = FontWeight.Bold,
                         color = Green,
                     )
-                    MutedText("Cobro final registrado por el servidor. No se consultó PEY.", 12)
+                    MutedText(
+                        if (sale.pendingServerSync) {
+                            "Cobro registrado en este teléfono. Pendiente de sincronizar con el servidor. No se consultó PEY."
+                        } else {
+                            "Cobro final registrado por el servidor. No se consultó PEY."
+                        },
+                        12,
+                    )
                 }
             }
         }
@@ -819,7 +827,7 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                         }
                         Text("Monto a cobrar", Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                         Text(
-                            money(sale.chargedCents),
+                            moneyOrUnavailable(sale.chargedCents),
                             Modifier.fillMaxWidth(),
                             fontSize = 40.sp,
                             fontWeight = FontWeight.Bold,
@@ -912,7 +920,7 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
 }
 
 private fun saleHeadline(sale: Sale): String = when (sale.status) {
-    "paid_cash" -> "Cobro en efectivo registrado"
+    "paid_cash" -> if (sale.pendingServerSync) "Venta guardada en el teléfono" else "Cobro en efectivo registrado"
     "paid_pey" -> "¡Pago PEY confirmado!"
     "credit" -> "Fiado registrado"
     "failed" -> "El pago no se completó"

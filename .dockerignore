@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+.venv
+venv
+.local
+.pytest_cache
+**/__pycache__
+**/*.pyc
+**/*.db
+android/.gradle
+android/.kotlin
+android/app/build
+dist
+.DS_Store

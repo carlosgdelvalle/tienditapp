@@ -20,6 +20,8 @@ Abarpay: cobros CoDi verificados, ventas e inventario para la tiendita de barrio
 | Onboarding, equipo e invitaciones | `docs/v2-contract.md` | Dueño: metas/nombre/negocio/foto; empleados por enlace o QR con permisos; identidad simulada `X-Employee-Id` |
 | Inventario v2 | `docs/v2-contract.md` → `GET /api/inventory`, `POST /set`, `POST /voice` | Valor = precio × existencias; último en actualizar sale de movimientos; conteo por voz fija stock absoluto |
 | Despliegue público | `docs/despliegue-render.md` | Render `abarpay-api`, disco persistente `/var/data`, `autoDeploy` apagado |
+| QA local con Apple Containers | `docs/despliegue-apple-containers.md` y `scripts/staging-apple-containers.sh` | PostgreSQL desde cero, SMS SIMULADO privado; sin datos productivos ni PEY |
+| Staging PostgreSQL en Render | `docs/render-staging.md` | Runtime separado, migraciones 001–006, rol restringido; sin paridad PEY/compras/landing |
 | Qué se decidió | `docs/decisiones/` | Solo se agrega. Cambiar una decisión = PR con OK de la mesa |
 | Estado del equipo | `HANDOFF.md` | Lo actualiza el integrador en cada hito; es un reclamo, verifícalo contra git |
 | Horarios y recortes | `docs/plan-entrega.md` | El pago real y la confirmación verificada no se recortan |
@@ -58,6 +60,7 @@ ABARPAY_LOAD_DOTENV=1 ABARPAY_DB=server/data/abarpay.db MODO_DEMO=true \
   uvicorn server.main:app --host 0.0.0.0 --port 8000
 python -m pytest -q server/tests
 ./scripts/verificar.sh
+./scripts/staging-apple-containers.sh up  # QA aislada; PostgreSQL + SMS SIMULADO
 
 # Android: JDK 17/21, Android SDK 35, Gradle 8.13
 cd android && ./gradlew testDebugUnitTest assembleRelease
