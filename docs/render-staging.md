@@ -2,6 +2,8 @@
 
 Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `abarpay-api` ni su disco SQLite de demostración. El runtime PostgreSQL aún no incluye PEY, compras, analítica ni landing.
 
+Hay dos consolas independientes: `/console` para la administración de cada comercio y `/platform` para el equipo interno de Abarpay. Las cuentas, sesiones, roles y cookies del staff son separados; cada integrante recibe una invitación individual, no una contraseña maestra compartida.
+
 ## Servicio web
 
 | Ajuste | Valor |
@@ -13,7 +15,7 @@ Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `ab
 | Start | `python -m uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port "$PORT" --workers 1 --no-access-log` |
 | Health check | `/api/health` |
 | Auto deploy | Desactivado hasta completar aceptación |
-| Disco SQLite | No aplica; usar PostgreSQL separado |
+| Disco persistente | `/var/data` para credenciales del staff; los datos de comercios viven en PostgreSQL separado |
 
 ## Variables obligatorias
 
@@ -29,6 +31,17 @@ Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `ab
 | `PUBLIC_BASE_URL` | `https://<servicio-staging>.onrender.com` |
 
 No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` a `006_offline_cash.sql`, en orden, con el principal migrador. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+
+## Acceso inicial del equipo Abarpay
+
+| Variable | Valor/contenido |
+| --- | --- |
+| `ABARPAY_PLATFORM_DB` | `/var/data/platform-auth/platform.db` |
+| `ABARPAY_PLATFORM_ADMIN_EMAIL` | Correo individual del propietario inicial de la consola interna |
+| `ABARPAY_PLATFORM_ADMIN_PASSWORD` | Contraseña aleatoria temporal, guardada sólo en el gestor de secretos |
+| `ABARPAY_PLATFORM_ADMIN_NAME` | Nombre visible del propietario inicial |
+
+El primer inicio crea esa única cuenta con cambio de contraseña obligatorio. Después, el propietario invita al resto del equipo con roles `operations`, `marketing`, `finance` o `analyst`. `ABARPAY_PLATFORM_SETUP_OPEN` debe permanecer ausente: el alta pública inicial no debe abrirse en Render.
 
 ## Identidad: elegir una opción para dueños
 

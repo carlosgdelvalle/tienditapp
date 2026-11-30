@@ -7,6 +7,7 @@ Entorno local desde cero para probar el runtime PostgreSQL y Android sin datos d
 - Apple Containers CLI 1.1+ (`container`), probado con 1.1.0.
 - PostgreSQL 17 en el contenedor `abarpay-staging-db`, volumen `abarpay-staging-pgdata` y puerto host `127.0.0.1:55432`.
 - API `abarpay-staging-api` en `http://127.0.0.1:8011`, con `server.runtime:create_production_app` y las migraciones 001–006.
+- Consola del comercio en `/console` y consola interna del equipo Abarpay en `/platform`, con cuentas, cookies y base de credenciales separadas. El staff usa cuentas individuales, scrypt y sesiones opacas; no hay una contraseña maestra compartida. Las credenciales QA iniciales sólo están en `.env.staging` y su base local es `.local/staging/platform-auth.db`.
 - `server.staging:create_staging_app` añade únicamente un emisor SMS **SIMULADO** con opt-in explícito. El OTP se escribe en `.local/staging/sms-inbox.json` en el Mac, con permisos 600; nunca se expone por HTTP ni se registra en logs.
 - `.env.staging` contiene secretos QA generados localmente, está ignorado por Git y tiene permisos 600. No contiene credenciales de producción.
 

@@ -423,6 +423,7 @@ def register(app: Any) -> None:
     db_path = Path(
         getattr(settings, "db_path", None) or Path("server") / "data" / "abarpay.db"
     )
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     store = PlatformAuth(db_path)
     store.ensure_schema()
     store.bootstrap(os.environ)

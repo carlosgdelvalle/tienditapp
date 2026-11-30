@@ -15,10 +15,11 @@ in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
 This is a vertical slice, not feature parity with the SQLite demo. It currently
-exposes identity/team, signup, catalog, cash, inventory/fiado/expenses and the
-owner console. It does not wire PEY sales/webhooks, purchasing, analytics,
-platform, landing or the legacy sync routes; switching Render to this factory
-requires an explicit migration and feature-parity plan.
+exposes identity/team, signup, catalog, cash, inventory/fiado/expenses, the
+owner console and the separate staff platform console. It does not wire PEY
+sales/webhooks, purchasing, analytics, landing or the legacy sync routes;
+switching Render to this factory requires an explicit migration and
+feature-parity plan.
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ from .employee_operations_pg import router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
 from .owner_phone import PhoneAuth, PhoneSettings, register_phone
 from .owner_operations_pg import router as owner_operations_router
+from .routes_platform import register as register_platform_routes
 from .onboarding import (
     DEFAULT_TIMEZONE,
     OnboardingError,
@@ -372,7 +374,20 @@ def create_production_app(
             version="1.0.0",
             lifespan=lifespan,
         )
-        app.state.settings = settings or Settings.from_env()
+        runtime_settings = settings or Settings.from_env()
+        # The staff control plane is deliberately separate from merchant data
+        # and merchant sessions. Keep its credential store on a dedicated path
+        # even though the current PlatformAuth implementation uses SQLite.
+        platform_db = environ.get("ABARPAY_PLATFORM_DB", "").strip()
+        runtime_settings = replace(
+            runtime_settings,
+            db_path=(
+                Path(platform_db).expanduser()
+                if platform_db
+                else runtime_settings.db_path.with_name("platform-auth.db")
+            ),
+        )
+        app.state.settings = runtime_settings
         app.state.pool = pool
         app.state.identity_store = identity_store
         app.state.onboarding_store = onboarding_store
@@ -394,6 +409,7 @@ def create_production_app(
         app.include_router(health_router)
         app.include_router(console_router)
         app.include_router(invite_router)
+        register_platform_routes(app)
         logger.info("production runtime initialized: PostgreSQL verified, RLS enforced")
         return app
     except Exception:

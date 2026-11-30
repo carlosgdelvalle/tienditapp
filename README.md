@@ -30,7 +30,8 @@ flowchart LR
     D[Cliente con app bancaria] -->|Autoriza CoDi| P
 ```
 
-- El APK y la consola **no** hablan directo con PEY ni contienen la API key. Solo el backend la usa.
+- El APK y las consolas **no** hablan directo con PEY ni contienen la API key. Solo el backend la usa.
+- `/console` es la administración de cada comercio; `/platform` es la consola interna del equipo Abarpay, con cuentas, sesiones, roles y base de credenciales separadas. Android queda reservado para la operación de caja.
 - La venta, los renglones, el intento de cobro, el QR, la transacción y el evento recibido se guardan por separado.
 - SQLite vive en el servidor de la demo. La app no copia esa base ni guarda claves.
 - La API v1 desplegada es de una sola tienda y no autentica. No exponerla a internet con datos reales.

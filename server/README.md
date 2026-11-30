@@ -5,7 +5,7 @@ El repositorio contiene **dos entry points FastAPI distintos**. `ABARPAY_RUNTIME
 | Runtime | Uso y alcance |
 | --- | --- |
 | `server.main:app` | Demo pública mono-tienda con SQLite, identidad/PIN simulados, efectivo, PEY, fiado, inventario, compras, reportes, outbox, consolas y landing. Es la configuración actual de Render. |
-| `server.runtime:create_production_app --factory` | Vertical slice PostgreSQL con identidad verificada, membresías, RLS, catálogo, caja online/offline, inventario/fiado/gastos y consola. No está desplegado y no incluye PEY/webhooks, compras, analítica, plataforma ni landing. |
+| `server.runtime:create_production_app --factory` | Vertical slice PostgreSQL con identidad verificada, membresías, RLS, catálogo, caja online/offline, inventario/fiado/gastos, consola del comercio y consola interna `/platform` para el equipo Abarpay. No incluye PEY/webhooks, compras, analítica ni landing. |
 
 ## Arranque de la demo
 

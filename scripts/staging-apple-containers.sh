@@ -35,6 +35,20 @@ path.write_text(
 )
 PY
   fi
+  if ! grep -q '^ABARPAY_PLATFORM_ADMIN_EMAIL=' "$ENV_FILE"; then
+    printf 'ABARPAY_PLATFORM_ADMIN_EMAIL=owner@abarpay.test\n' >> "$ENV_FILE"
+  fi
+  if ! grep -q '^ABARPAY_PLATFORM_ADMIN_NAME=' "$ENV_FILE"; then
+    printf 'ABARPAY_PLATFORM_ADMIN_NAME=EquipoQA\n' >> "$ENV_FILE"
+  fi
+  if ! grep -q '^ABARPAY_PLATFORM_ADMIN_PASSWORD=' "$ENV_FILE"; then
+    python3 - "$ENV_FILE" <<'PY'
+import secrets
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as env:
+    env.write(f"ABARPAY_PLATFORM_ADMIN_PASSWORD={secrets.token_urlsafe(24)}\n")
+PY
+  fi
   chmod 600 "$ENV_FILE"
   set -a
   # shellcheck disable=SC1090
@@ -42,6 +56,7 @@ PY
   set +a
   : "${POSTGRES_DB:?}" "${POSTGRES_USER:?}" "${POSTGRES_PASSWORD:?}"
   : "${ABARPAY_RUNTIME_PASSWORD:?}" "${ABARPAY_OWNER_CODE_KEY:?}"
+  : "${ABARPAY_PLATFORM_ADMIN_EMAIL:?}" "${ABARPAY_PLATFORM_ADMIN_PASSWORD:?}"
 }
 
 up() {
@@ -108,6 +123,10 @@ SQL
     -e ABARPAY_STAGING_INBOX=/run/abarpay-lab/sms-inbox.json \
     -e ABARPAY_OWNER_CODE_KEY="$ABARPAY_OWNER_CODE_KEY" \
     -e ABARPAY_PG_DSN="host=$DB_IP port=5432 dbname=$POSTGRES_DB user=abarpay_runtime password=$ABARPAY_RUNTIME_PASSWORD" \
+    -e ABARPAY_PLATFORM_DB=/run/abarpay-lab/platform-auth.db \
+    -e ABARPAY_PLATFORM_ADMIN_EMAIL="$ABARPAY_PLATFORM_ADMIN_EMAIL" \
+    -e ABARPAY_PLATFORM_ADMIN_PASSWORD="$ABARPAY_PLATFORM_ADMIN_PASSWORD" \
+    -e ABARPAY_PLATFORM_ADMIN_NAME="$ABARPAY_PLATFORM_ADMIN_NAME" \
     -e PUBLIC_BASE_URL=http://127.0.0.1:8011 \
     "$IMAGE" \
     python -m uvicorn server.staging:create_staging_app --factory \
@@ -124,7 +143,9 @@ SQL
     container logs -n 100 "$API" >&2
     exit 1
   fi
-  printf '\nQA API: http://127.0.0.1:8011\nConsole: http://127.0.0.1:8011/console\n'
+  printf '\nQA API: http://127.0.0.1:8011\nMerchant console: http://127.0.0.1:8011/console\n'
+  printf 'Abarpay team console: http://127.0.0.1:8011/platform\n'
+  printf 'QA staff credentials (ignored file): %s\n' "$ENV_FILE"
   printf 'Private SIMULADO inbox (host only): %s\n' "$LAB_DIR/sms-inbox.json"
 }
 
