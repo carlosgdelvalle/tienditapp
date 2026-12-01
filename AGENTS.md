@@ -16,7 +16,7 @@ Abarpay: cobros CoDi verificados, ventas e inventario para la tiendita de barrio
 | Dictado → carrito | `server/parser.py` | Solo se elige `productId` del catálogo; los precios salen de la base, nunca de la IA |
 | Esquema y catálogo demo | `server/db.py` | Catálogo ficticio; la base **activa** vive en el disco de Render, la local es de desarrollo |
 | Pantallas del teléfono | `android/app/src/main/java/mx/abarpay/mobile/` | Español, verbos simples, sin tecnicismos |
-| Consola del dueño | Demo `server/static/console.html`; PostgreSQL `server/static/owner-console.html` → `/console` | Vanilla HTML/CSS/JS; PIN demo en SQLite; QR/sesión en PostgreSQL; sidebar admin en escritorio y navegación compacta en móvil |
+| Consola del dueño | Demo `server/static/console.html`; PostgreSQL `server/static/owner-console.html` → `/console` | Solo administración: catálogo, inventario, reportes, fiado, gastos y equipo; las ventas se registran en Android, no en la consola. Sidebar admin en escritorio y navegación compacta en móvil |
 | Consola interna Abarpay | `server/static/platform.html`, `server/routes_platform.py`, `server/platform_auth.py` → `/platform` | Equipo interno, cuentas individuales scrypt, sesiones opacas y roles en servidor; cookies y base de credenciales separadas del comercio |
 | Onboarding, equipo e invitaciones | `docs/v2-contract.md` | Dueño: metas/nombre/negocio/foto; empleados por enlace o QR con permisos; identidad simulada `X-Employee-Id` |
 | Inventario v2 | `docs/v2-contract.md` → `GET /api/inventory`, `POST /set`, `POST /voice` | Valor = precio × existencias; último en actualizar sale de movimientos; conteo por voz fija stock absoluto |

@@ -25,3 +25,14 @@ def test_console_collapses_sidebar_to_horizontal_navigation_on_small_screens():
 def test_console_activates_admin_shell_only_with_an_owner_session():
     assert "document.body.classList.add('authenticated')" in CONSOLE
     assert "document.body.classList.remove('authenticated')" in CONSOLE
+
+
+def test_console_is_admin_only_and_does_not_include_a_cash_register():
+    assert 'id="sale-form"' not in CONSOLE
+    assert 'id="sale-product"' not in CONSOLE
+    assert 'id="record-sale"' not in CONSOLE
+    assert "pendingSale" not in CONSOLE
+    assert "Las ventas se registran desde la app Android" in CONSOLE
+    assert 'id="recent-sales-items"' in CONSOLE
+    assert "/api/sales?limit=5&offset=0" in CONSOLE
+    assert "method: 'POST', key: pending.key" not in CONSOLE

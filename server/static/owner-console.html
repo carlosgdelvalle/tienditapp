@@ -165,18 +165,14 @@
         <button type="button" class="secondary" id="refresh-overview">Actualizar resumen</button>
       </section>
 
-      <article aria-labelledby="sale-title">
-        <h2 id="sale-title">Venta en efectivo</h2>
-        <form id="sale-form">
-          <label>Producto <select id="sale-product" required><option value="">Selecciona un producto</option></select></label>
-          <label>Cantidad <input id="sale-quantity" value="1" required inputmode="decimal"></label>
-          <p class="status" id="sale-total" role="status"></p>
-          <label>Efectivo recibido en pesos <input id="sale-cash" required inputmode="decimal" placeholder="20.00"></label>
-          <p class="status" id="sale-change" role="status"></p>
-          <button id="record-sale">Registrar venta</button>
-          <p class="status" id="sale-status" role="status"></p>
-        </form>
-        <div class="receipt" id="sale-receipt" aria-live="polite" hidden></div>
+      <article aria-labelledby="recent-title">
+        <div class="record-title">
+          <h2 id="recent-title">Ventas recientes</h2>
+          <a href="#/ventas">Ver historial</a>
+        </div>
+        <p class="muted">Las ventas se registran desde la app Android. Aquí sólo consultas el resultado.</p>
+        <p class="status" id="recent-sales-status" role="status"></p>
+        <ol class="records" id="recent-sales-items" aria-label="Ventas recientes de la tienda"></ol>
       </article>
     </div>
     <div id="view-catalogo" class="columns" hidden>
@@ -354,6 +350,7 @@
   let storeZone = 'America/Mexico_City';
   let catalogRequest = 0;
   let historyRequest = 0;
+  let recentRequest = 0;
   let overviewRequest = 0;
   let historyOffset = 0;
   const historyLimit = 20;
@@ -424,11 +421,9 @@
     $('catalog-items').replaceChildren();
     $('overview-metrics').hidden = true;
     $('overview-date').hidden = true;
-    $('sale-receipt').hidden = true;
-    $('sale-form').reset();
-    $('sale-product').replaceChildren(new Option('Selecciona un producto', ''));
+    $('recent-sales-items').replaceChildren();
     $('product-search').value = '';
-    for (const id of ['sale-total', 'sale-change', 'sale-status', 'session-status']) status(id, '');
+    for (const id of ['recent-sales-status', 'session-status']) status(id, '');
     resetProductForm();
     operations.reset();
     $('login').hidden = false;
@@ -502,10 +497,6 @@
     } catch (_) {
       storeZone = 'America/Mexico_City';
     }
-    $('sale-form').reset();
-    retryState(false);
-    status('sale-status', '');
-    restorePendingSale();
     showView();
   }
 
@@ -551,18 +542,6 @@
     };
   }
 
-  function restorePendingSale() {
-    const pending = pendingSale();
-    if (pending) {
-      $('sale-product').value = pending.body.items[0].productId;
-      $('sale-quantity').value = String(pending.body.items[0].qtyMilli / 1000);
-      $('sale-cash').value = String(pending.body.cashReceivedCents / 100);
-      showTotal();
-      retryState(true);
-      status('sale-status', 'Hay una venta por confirmar. Revisa el resultado antes de cobrar de nuevo.');
-    }
-  }
-
   function viewFromHash() {
     const id = location.hash.slice(2);
     return views.some(link => link.dataset.view === id) ? id : 'inicio';
@@ -582,7 +561,7 @@
     title.focus();
     if (current === 'inicio') {
       loadOverview();
-      loadCatalog({forSale: true});
+      loadRecentSales();
     } else if (current === 'catalogo') loadCatalog();
     else if (current === 'ventas') loadHistory(0);
     else operations.load(current);
@@ -619,25 +598,19 @@
     }
   }
 
-  async function loadCatalog({forSale = false} = {}) {
+  async function loadCatalog() {
     const activeSession = auth;
     const request = ++catalogRequest;
-    const statusId = forSale ? 'sale-status' : 'catalog-status';
     $('refresh-catalog').disabled = true;
-    status(statusId, 'Cargando el catálogo…');
+    status('catalog-status', 'Cargando el catálogo…');
     try {
       const data = await api('/api/catalog');
       if (auth !== activeSession || request !== catalogRequest) return;
       catalog = data.items;
-      showProducts();
       renderCatalog();
-      if (forSale) {
-        status(statusId, catalog.length ? '' : 'Agrega un producto en Catálogo para cobrar.');
-        restorePendingSale();
-      }
     } catch (error) {
       if (auth === activeSession && request === catalogRequest) {
-        requestError(statusId, error, 'No se pudo cargar el catálogo. Intenta de nuevo.');
+        requestError('catalog-status', error, 'No se pudo cargar el catálogo. Intenta de nuevo.');
       }
     } finally {
       if (request === catalogRequest) $('refresh-catalog').disabled = false;
@@ -697,6 +670,46 @@
     $('product-name').focus();
   }
 
+  function saleRow(sale) {
+    const date = new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short', timeZone: storeZone});
+    const row = document.createElement('li');
+    row.dataset.saleId = sale.saleId;
+    const title = document.createElement('div');
+    title.className = 'record-title';
+    const amount = document.createElement('strong');
+    amount.textContent = money(sale.totalCents);
+    const timestamp = document.createElement('time');
+    const created = new Date(sale.createdAt * 1000);
+    timestamp.dateTime = created.toISOString();
+    timestamp.textContent = date.format(created);
+    title.append(amount, timestamp);
+    const label = document.createElement('small');
+    const method = {cash: 'Efectivo', pey: 'CoDi', fiado: 'Fiado'}[sale.paymentMethod] || 'Venta';
+    const state = {paid_cash: 'Pagada', paid_pey: 'Pagada', paid: 'Pagada', pending: 'Pendiente'}[sale.status];
+    label.textContent = state ? method + ' · ' + state : method;
+    const folio = document.createElement('code');
+    folio.textContent = sale.saleId;
+    row.append(title, label, 'Folio ', folio);
+    return row;
+  }
+
+  async function loadRecentSales() {
+    const activeSession = auth;
+    const request = ++recentRequest;
+    status('recent-sales-status', 'Cargando las ventas recientes…');
+    try {
+      const history = await api('/api/sales?limit=5&offset=0');
+      if (auth !== activeSession || request !== recentRequest) return;
+      const rows = history.items.map(saleRow);
+      $('recent-sales-items').replaceChildren(...rows);
+      status('recent-sales-status', rows.length ? '' : 'Todavía no hay ventas registradas en Android.');
+    } catch (error) {
+      if (auth === activeSession && request === recentRequest) {
+        requestError('recent-sales-status', error, 'No se pudieron cargar las ventas recientes.');
+      }
+    }
+  }
+
   async function loadHistory(offset) {
     const activeSession = auth;
     const request = ++historyRequest;
@@ -706,28 +719,7 @@
     try {
       const history = await api('/api/sales?limit=' + historyLimit + '&offset=' + offset);
       if (auth !== activeSession || request !== historyRequest) return;
-      const date = new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short', timeZone: storeZone});
-      const rows = history.items.map(sale => {
-        const row = document.createElement('li');
-        row.dataset.saleId = sale.saleId;
-        const title = document.createElement('div');
-        title.className = 'record-title';
-        const amount = document.createElement('strong');
-        amount.textContent = money(sale.totalCents);
-        const timestamp = document.createElement('time');
-        const created = new Date(sale.createdAt * 1000);
-        timestamp.dateTime = created.toISOString();
-        timestamp.textContent = date.format(created);
-        title.append(amount, timestamp);
-        const label = document.createElement('small');
-        const method = {cash: 'Efectivo', pey: 'CoDi', fiado: 'Fiado'}[sale.paymentMethod] || 'Venta';
-        const state = {paid_cash: 'Pagada', paid_pey: 'Pagada', paid: 'Pagada', pending: 'Pendiente'}[sale.status];
-        label.textContent = state ? method + ' · ' + state : method;
-        const folio = document.createElement('code');
-        folio.textContent = sale.saleId;
-        row.append(title, label, 'Folio ', folio);
-        return row;
-      });
+      const rows = history.items.map(saleRow);
       $('history-items').replaceChildren(...rows);
       historyOffset = offset;
       $('previous-sales').hidden = offset === 0;
@@ -742,47 +734,10 @@
     }
   }
 
-  function showProducts() {
-    const control = $('sale-product');
-    const before = control.value;
-    control.replaceChildren(new Option('Selecciona un producto', ''));
-    for (const product of catalog) {
-      const available = product.unlimitedStock || product.stockMilli > 0;
-      const stock = product.unlimitedStock ? '' : ' · ' + quantity.format(product.stockMilli / 1000) + ' disponibles';
-      const option = new Option(product.name + ' · ' + money(product.priceCents) + stock, product.id);
-      option.disabled = !available;
-      control.append(option);
-    }
-    control.value = before && catalog.some(product => product.id === before) ? before : '';
-    showTotal();
-  }
-
   function scaledInput(id, digits) {
     const pattern = new RegExp('^(\\d{1,7})(?:[.,](\\d{1,' + digits + '}))?$');
     const match = pattern.exec($(id).value.trim());
     return match ? Number(match[1] + (match[2] || '').padEnd(digits, '0')) : null;
-  }
-
-  function showTotal() {
-    const savedAmount = auth ? pendingSale()?.body.expectedTotalCents : undefined;
-    const product = catalog.find(item => item.id === $('sale-product').value);
-    const qty = scaledInput('sale-quantity', 3);
-    const total = savedAmount ?? (product && qty > 0 && Number.isSafeInteger(qty * product.priceCents)
-      ? Math.round(qty * product.priceCents / 1000) : null);
-    status('sale-total', total === null ? '' : 'Total ' + money(total));
-    const received = scaledInput('sale-cash', 2);
-    const difference = total !== null && received !== null ? received - total : null;
-    status('sale-change', difference === null ? '' : difference < 0
-      ? 'Faltan ' + money(-difference) : 'Cambio ' + money(difference), difference !== null && difference < 0);
-    return total;
-  }
-
-  function pendingKey() { return 'abarpay.owner.sale.' + auth.tenantId; }
-  function pendingSale() { return readStorage(pendingKey()); }
-
-  function retryState(hasPending) {
-    for (const id of ['sale-product', 'sale-quantity', 'sale-cash']) $(id).disabled = hasPending;
-    $('record-sale').textContent = hasPending ? 'Confirmar venta pendiente' : 'Registrar venta';
   }
 
   $('start-qr').addEventListener('click', startChallenge);
@@ -808,7 +763,7 @@
     }
   });
   window.addEventListener('hashchange', showView);
-  $('refresh-overview').addEventListener('click', () => { loadOverview(); loadCatalog({forSale: true}); });
+  $('refresh-overview').addEventListener('click', () => { loadOverview(); loadRecentSales(); });
   $('refresh-catalog').addEventListener('click', () => loadCatalog());
   $('refresh-history').addEventListener('click', () => loadHistory(0));
   $('previous-sales').addEventListener('click', () => loadHistory(Math.max(0, historyOffset - historyLimit)));
@@ -819,10 +774,6 @@
     resetProductForm();
     ($('catalog-items').querySelector('[data-product-id="' + previous + '"] button') || $('product-search')).focus();
   });
-  $('sale-product').addEventListener('change', showTotal);
-  $('sale-quantity').addEventListener('input', showTotal);
-  $('sale-cash').addEventListener('input', showTotal);
-
   $('product-form').addEventListener('submit', async event => {
     event.preventDefault();
     const identity = auth;
@@ -849,10 +800,7 @@
       catalog = [...catalog.filter(item => item.id !== product.id), product]
         .sort((a, b) => a.name.localeCompare(b.name, 'es-MX'));
       resetProductForm();
-      showProducts();
       renderCatalog();
-      if (!pendingSale() && product.stockMilli > 0) $('sale-product').value = product.id;
-      showTotal();
       status('product-status', productId ? 'Cambios guardados.' : 'Producto guardado.');
     } catch (error) {
       if (auth !== identity) return;
@@ -864,66 +812,6 @@
     } finally {
       $('save-product').disabled = false;
       $('cancel-product-edit').disabled = false;
-    }
-  });
-
-  $('sale-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    const identity = auth;
-    const storageKey = pendingKey();
-    let pending = pendingSale();
-    if (!pending) {
-      const qtyMilli = scaledInput('sale-quantity', 3);
-      const cashReceivedCents = scaledInput('sale-cash', 2);
-      const total = showTotal();
-      if (!$('sale-product').value || !qtyMilli || cashReceivedCents === null || total === null || cashReceivedCents < total) {
-        status('sale-status', 'Elige un producto, revisa la cantidad y escribe el efectivo recibido.', true);
-        return;
-      }
-      pending = {
-        key: crypto.randomUUID(),
-        body: { items: [{ productId: $('sale-product').value, qtyMilli }], cashReceivedCents, expectedTotalCents: total },
-      };
-      try { sessionStorage.setItem(storageKey, JSON.stringify(pending)); }
-      catch (_) {
-        status('sale-status', 'El navegador no pudo guardar el intento. Revisa la configuración antes de cobrar.', true);
-        return;
-      }
-    }
-    $('record-sale').disabled = true;
-    $('sale-receipt').hidden = true;
-    retryState(true);
-    status('sale-status', 'Confirmando la venta…');
-    try {
-      const receipt = await api('/api/sales', {method: 'POST', key: pending.key, body: pending.body});
-      sessionStorage.removeItem(storageKey);
-      if (auth !== identity) return;
-      const folio = document.createElement('code');
-      folio.textContent = receipt.saleId;
-      $('sale-receipt').replaceChildren('Venta registrada. Total ' + money(receipt.totalCents) +
-        '. Cambio ' + money(receipt.changeCents) + '. Folio ', folio);
-      $('sale-receipt').hidden = false;
-      $('sale-receipt').tabIndex = -1;
-      if (viewFromHash() === 'inicio') $('sale-receipt').focus();
-      $('sale-cash').value = '';
-      retryState(false);
-      showTotal();
-      status('sale-status', '');
-      loadCatalog({forSale: true});
-      loadOverview();
-    } catch (error) {
-      if (auth !== identity) return;
-      if (error.status === 401 || error.status === 403) {
-        askToSignInAgain();
-      } else if ([400, 404, 409, 422].includes(error.status)) {
-        sessionStorage.removeItem(storageKey);
-        retryState(false);
-        status('sale-status', error.message, true);
-      } else {
-        status('sale-status', 'Venta por confirmar. Revisa el resultado antes de cobrar de nuevo.', true);
-      }
-    } finally {
-      $('record-sale').disabled = false;
     }
   });
 
