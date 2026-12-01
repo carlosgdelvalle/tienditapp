@@ -280,3 +280,62 @@ def apply_payment(
         "sale": conn.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone(),
         "applied": True,
     }
+
+
+def apply_payment_pg(cursor, *, sale_id, transaction_id, amount_cents, source):
+    """Settle a verified CoDi payment in the caller's tenant transaction."""
+    cursor.execute(
+        "SELECT * FROM sales WHERE id = %s AND payment_method = 'pey' FOR UPDATE",
+        (sale_id,),
+    )
+    sale = cursor.fetchone()
+    if sale is None:
+        return "unknown_sale"
+    status = sale["status"]
+    if status in FINAL_PAID_STATUSES:
+        outcome = "extra_payment"
+    elif status in {"canceled", "failed"}:
+        outcome = "late_payment"
+    elif amount_cents != sale["charged_cents"]:
+        outcome = "amount_mismatch"
+    else:
+        outcome = "applied"
+    cursor.execute(
+        """INSERT INTO payments (tenant_id, tx_id, sale_id, amount_cents, method, source, applied)
+           VALUES (%s, %s, %s, %s, 'pey', %s, %s) ON CONFLICT (tx_id) DO NOTHING RETURNING id""",
+        (sale["tenant_id"], transaction_id, sale_id, amount_cents, source, outcome == "applied"),
+    )
+    if cursor.fetchone() is None:
+        return "duplicate_transaction"
+    if outcome == "amount_mismatch":
+        cursor.execute(
+            "UPDATE sales SET status = 'por_conciliar', note = %s WHERE id = %s",
+            ("El importe recibido difiere del importe del QR.", sale_id),
+        )
+    if outcome != "applied":
+        return outcome
+    cursor.execute(
+        """SELECT p.id, p.stock_milli, p.kind, p.unlimited_stock, i.qty_milli
+           FROM sale_items i JOIN products p ON (p.tenant_id, p.id) = (i.tenant_id, i.product_id)
+           WHERE i.sale_id = %s ORDER BY p.id FOR UPDATE OF p""",
+        (sale_id,),
+    )
+    for line in cursor.fetchall():
+        if line["unlimited_stock"] or line["kind"] != "producto":
+            continue
+        quantity = line["qty_milli"]
+        reason = "sale_oversell" if line["stock_milli"] < quantity else "sale"
+        # Preserve the confirmed payment and variance even at the storage floor.
+        delta = max(-quantity, -(2**31) - line["stock_milli"])
+        cursor.execute("UPDATE products SET stock_milli = stock_milli + %s WHERE id = %s", (delta, line["id"]))
+        cursor.execute(
+            """INSERT INTO inventory_movements (tenant_id, product_id, delta_milli, reason, sale_id, employee_id)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (sale["tenant_id"], line["id"], delta, reason, sale_id, sale["employee_id"]),
+        )
+    cursor.execute(
+        """UPDATE sales SET status = 'paid_pey', pey_tx_id = %s, paid_at = now(), note = NULL
+           WHERE id = %s""",
+        (transaction_id, sale_id),
+    )
+    return outcome

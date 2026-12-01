@@ -10,16 +10,14 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 008_mobile_receiving.sql,
+runtime concern: apply migrations/001_schema.sql through 011_pg_landing.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
 This is a vertical slice, not feature parity with the SQLite demo. It currently
 exposes identity/team, signup, catalog, cash, inventory/fiado/expenses, the
-owner console and the separate staff platform console. It does not wire PEY
-sales/webhooks, purchasing, analytics, landing or the legacy sync routes;
-switching Render to this factory requires an explicit migration and
-feature-parity plan.
+owner console and the separate staff platform console. CoDi is opt-in
+for a single demo store with a designated PEY bank account.
 """
 
 from __future__ import annotations
@@ -32,6 +30,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Iterator, Mapping
+from uuid import UUID
 
 import psycopg
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -45,7 +44,9 @@ from .auth_routes import (
     register as register_auth_routes,
     require_identity,
 )
+from .codi_pg import router as codi_router
 from .config import Settings
+from .pey import PeyClient
 from .db_pg import SERVICE_ROLE, create_pool
 from .employee_operations_pg import router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
@@ -53,6 +54,7 @@ from .mobile_inventory_pg import router as mobile_inventory_router
 from .mobile_receiving_pg import router as mobile_receiving_router
 from .owner_phone import PhoneAuth, PhoneSettings, register_phone
 from .owner_operations_pg import router as owner_operations_router
+from .routes_landing import landing_page_response, register as register_landing_routes
 from .routes_platform import register as register_platform_routes
 from .onboarding import (
     DEFAULT_TIMEZONE,
@@ -131,6 +133,16 @@ def _verify_invariants(conn: Any, extra_tables: tuple[str, ...] = ()) -> None:
             raise RuntimeError("service role is missing; apply the migrations first")
         if row != (False, False, False):
             raise RuntimeError("service role violates privileges: " + repr(row))
+
+        cur.execute(
+            """SELECT EXISTS (
+                   SELECT FROM pg_policy p CROSS JOIN LATERAL unnest(p.polroles) AS role_id
+                   WHERE p.polname = 'schema_owner_access' AND role_id <> 0
+                     AND pg_has_role(session_user, role_id, 'MEMBER')
+               )"""
+        )
+        if cur.fetchone()[0]:
+            raise RuntimeError("service login must be separate from the schema owner")
 
         cur.execute("SET ROLE " + SERVICE_ROLE)
         cur.execute("SELECT current_user")
@@ -308,6 +320,7 @@ def health(request: Request) -> JSONResponse:
         "status": "ok" if pg == "ok" else "degraded",
         "runtime": "production",
         "pg": pg,
+        "codiDemoConfigured": request.app.state.codi_provider is not None,
     }
     return JSONResponse(status_code=200 if pg == "ok" else 503, content=payload)
 
@@ -323,11 +336,20 @@ def create_production_app(
     auth_config: AuthConfig | None = None,
     validator: TokenValidator | None = None,
     phone_settings: PhoneSettings | None = None,
+    pey_client: PeyClient | None = None,
 ) -> FastAPI:
     """Build the production app. Raises (fails closed) if preconditions fail."""
 
     runtime = ProductionRuntime.from_env(env)
     environ = os.environ if env is None else env
+    tenant_value = environ.get("ABARPAY_PG_CODI_TENANT_ID", "").strip()
+    codi_tenant = UUID(tenant_value) if tenant_value else None
+    codi_bank = environ.get("ABARPAY_PG_CODI_BANK_ACCOUNT_ID", "").strip()
+    codi_key = environ.get("ABARPAY_PG_PEY_API_KEY", "").strip()
+    codi_secret = (environ.get("ABARPAY_PG_PEY_WEBHOOK_SECRET", "").strip()
+                   or environ.get("PEY_WEBHOOK_SECRET", "").strip())
+    if codi_tenant and (not codi_bank or not codi_secret or not (pey_client or codi_key)):
+        raise RuntimeError("PostgreSQL CoDi requires an explicit bank account, PEY API key and webhook secret")
     phone_settings = phone_settings or PhoneSettings.from_env(environ)
     config = auth_config or AuthConfig.from_env(environ)
     if phone_settings:
@@ -348,6 +370,10 @@ def create_production_app(
     receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
     try:
         _verify_invariants(verify_conn, inventory_tables + receiving_tables)
+        if codi_tenant:
+            verify_conn.execute(
+                "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at FROM sales LIMIT 0"
+            )
         if phone_settings and not verify_conn.execute(
             "SELECT to_regclass('owner_auth.mobile_sessions')"
         ).fetchone()[0]:
@@ -369,12 +395,18 @@ def create_production_app(
             jwks_ttl_seconds=config.jwks_ttl_seconds,
         )
 
+        codi_provider = (pey_client or PeyClient(codi_key)) if codi_tenant else None
+
         @asynccontextmanager
         async def lifespan(app: FastAPI) -> Iterator[None]:
-            yield
-            onboarding_store.close()
-            identity_store.close()
-            pool.close()
+            try:
+                yield
+            finally:
+                if codi_provider is not None and pey_client is None:
+                    codi_provider.close()
+                onboarding_store.close()
+                identity_store.close()
+                pool.close()
 
         app = FastAPI(
             title="Abarpay (production)",
@@ -396,6 +428,10 @@ def create_production_app(
         )
         app.state.settings = runtime_settings
         app.state.pool = pool
+        app.state.codi_tenant = codi_tenant
+        app.state.codi_bank = codi_bank
+        app.state.codi_secret = codi_secret
+        app.state.codi_provider = codi_provider
         app.state.inventory_v2 = inventory_enabled
         app.state.inventory_receiving = receiving_enabled
         app.state.identity_store = identity_store
@@ -412,6 +448,7 @@ def create_production_app(
             register_phone(app, PhoneAuth(pool, phone_settings))
         register_business_routes(app, pool)
         app.include_router(owner_operations_router)
+        app.include_router(codi_router)
         app.include_router(employee_operations_router)
         app.include_router(mobile_inventory_router)
         app.include_router(mobile_receiving_router)
@@ -421,6 +458,8 @@ def create_production_app(
         app.include_router(console_router)
         app.include_router(invite_router)
         register_platform_routes(app)
+        register_landing_routes(app, postgres=True)
+        app.get("/", include_in_schema=False)(landing_page_response)
         logger.info("production runtime initialized: PostgreSQL verified, RLS enforced")
         return app
     except Exception:

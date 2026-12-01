@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import getpass
+import json
 import secrets
 import shutil
 import socket
@@ -25,6 +26,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -168,6 +170,9 @@ def _apply_migrations(dsn: str) -> None:
                 "006_offline_cash.sql",
                 "007_mobile_inventory.sql",
                 "008_mobile_receiving.sql",
+                "009_pg_codi.sql",
+                "010_managed_pg.sql",
+                "011_pg_landing.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1105,3 +1110,134 @@ def test_mobile_inventory_round_and_receiving(migrated_dsn, pg_cluster, monkeypa
         assert page1["total"] == 2000 and page1["items"][0]["name"] == "Artículo 0001"
         assert page2["items"][0]["name"] == "Artículo 0051"
         assert page2["counts"] == page1["counts"]
+
+
+def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_cluster):
+    import psycopg
+
+    from server.owner_phone import PhoneSettings
+    from server.pey import PeyClient
+    from server.tests.conftest import TEST_SECRET, sign_webhook
+
+    requests = []
+    paid_transactions = []
+
+    def fake_pey(request):
+        requests.append(request)
+        if request.method == "POST":
+            return httpx.Response(200, json={
+                "id": f"SIMULADO-{len(requests)}", "qrImage": "YWJj",
+            })
+        return httpx.Response(200, json={"items": paid_transactions})
+
+    inbox = []
+    tenant_id = uuid.uuid4()
+    env = {
+        **_prod_env(migrated_dsn),
+        "ABARPAY_PG_CODI_TENANT_ID": str(tenant_id),
+        "ABARPAY_PG_CODI_BANK_ACCOUNT_ID": "SIMULADO",
+        "ABARPAY_PG_PEY_WEBHOOK_SECRET": TEST_SECRET,
+        "ABARPAY_INVENTORY_V2": "1",
+    }
+    fake = PeyClient("SIMULADO", transport=httpx.MockTransport(fake_pey))
+    app = create_production_app(
+        env=env,
+        phone_settings=PhoneSettings(secrets.token_bytes(32), lambda _, code: inbox.append(code)),
+        pey_client=fake,
+    )
+    with TestClient(app) as client:
+        private, public = _make_device_key()
+        start = client.post("/api/auth/owner/phone/start", json={
+            "phone": "5512340017", "deviceId": str(uuid.uuid4()), "publicKey": public,
+        })
+        challenge = start.json()["challengeId"]
+        verified = client.post("/api/auth/owner/phone/verify", json={
+            "challengeId": challenge,
+            "signature": sign_device(private, "abarpay-owner-enroll:" + challenge),
+            "code": inbox[-1],
+        })
+        headers = {"Authorization": "Bearer " + verified.json()["accessToken"]}
+        actor = client.get("/api/me/memberships", headers=headers).json()["actorId"]
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("INSERT INTO tenants (id, slug, name, status) VALUES (%s, 'codi-qa', 'CoDi QA', 'active')", (tenant_id,))
+            conn.execute("INSERT INTO stores (tenant_id, name) VALUES (%s, 'CoDi QA')", (tenant_id,))
+            conn.execute(
+                "INSERT INTO memberships (tenant_id, user_id, role, can_sell) VALUES (%s, %s, 'owner', true)",
+                (tenant_id, actor),
+            )
+            product = str(conn.execute(
+                """INSERT INTO products (tenant_id, name, unit, price_cents, stock_milli)
+                   VALUES (%s, 'Cuaderno', 'pieza', 1800, 1000) RETURNING id""",
+                (tenant_id,),
+            ).fetchone()[0])
+
+        base = f"/api/owner/pos/{tenant_id}"
+        codi = base + "/codi"
+        intent = {"items": [{"productId": product, "qtyMilli": 1000}], "expectedTotalCents": 1800}
+        charge_headers = {**headers, "Idempotency-Key": str(uuid.uuid4())}
+        assert client.get(codi, headers=headers).json()["available"] is True
+        opened = client.post(codi, headers=charge_headers, json=intent)
+        assert opened.status_code == 200, opened.text
+        sale = opened.json()
+        assert (sale["status"], sale["chargedCents"], sale["totalCents"]) == ("pending", 1, 1800)
+        assert client.post(codi, headers=charge_headers, json=intent).json() == sale
+        assert client.post(codi, headers=charge_headers, json={**intent, "expectedTotalCents": 1700}).status_code == 409
+        sent = json.loads(requests[0].content)
+        assert sent["amount"] == 0.01 and sent["bankAccountId"] == "SIMULADO"
+        assert sent["expiration"] >= 360
+        assert len(requests) == 1
+
+        cash = client.post(base + "/sales", headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+                           json={**intent, "cashReceivedCents": 1800})
+        assert cash.status_code == 200, cash.text
+
+        def deliver(event_id, transaction, amount, *, bank="SIMULADO", valid=True):
+            body, signed = sign_webhook({
+                "type": "codi.qr.payment_received", "codiQrId": sale["qrId"],
+                "transactionId": transaction, "amount": amount, "bankAccountId": bank,
+            }, event_id)
+            if not valid:
+                signed["webhook-signature"] = "v1,AAAA"
+            return client.post("/webhooks/pey", content=body, headers=signed)
+
+        assert deliver("bad-sig", "tx-bad", 0.01, valid=False).status_code == 401
+        assert deliver("bad-bank", "tx-bad", 0.01, bank="OTRO").status_code == 404
+        assert deliver("wrong-amount", "tx-wrong", 0.02).json()["outcome"] == "amount_mismatch"
+        paid_transactions.append({"id": "tx-paid", "amount": 0.01, "bankAccountId": "SIMULADO"})
+        status = client.get(codi + "/" + sale["saleId"], headers=headers).json()
+        assert status["status"] == "paid_pey" and status["chargedCents"] == 1
+        assert deliver("duplicate", "tx-paid", 0.01).json()["outcome"] == "duplicate_transaction"
+        assert deliver("duplicate", "tx-paid", 0.01).json()["outcome"] == "duplicate"
+        assert deliver("extra", "tx-extra", 0.01).json()["outcome"] == "extra_payment"
+
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute("SELECT stock_milli FROM products WHERE id = %s", (product,)).fetchone() == (-1000,)
+            assert conn.execute(
+                "SELECT reason, delta_milli FROM inventory_movements WHERE sale_id = %s", (sale["saleId"],)
+            ).fetchall() == [("sale_oversell", -1000)]
+            assert conn.execute(
+                "SELECT count(*) FROM payments WHERE sale_id = %s AND applied", (sale["saleId"],)
+            ).fetchone() == (1,)
+        # A separately signed exact payment can settle via the webhook alone.
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE products SET stock_milli = 1000 WHERE id = %s", (product,))
+        second = client.post(codi, headers={**headers, "Idempotency-Key": str(uuid.uuid4())}, json=intent)
+        assert second.status_code == 200, second.text
+        sale = second.json()
+        assert deliver("exact", "tx-exact", 0.01).json()["outcome"] == "applied"
+        assert client.get(codi + "/" + sale["saleId"], headers=headers).json()["status"] == "paid_pey"
+    fake.close()
+
+
+def test_pg_landing_preserves_interest_retry(migrated_dsn):
+    app = create_production_app(
+        env=_prod_env(migrated_dsn), auth_config=prod_config(), validator=build_validator(),
+    )
+    with TestClient(app) as client:
+        assert "Abarpay" in client.get("/").text
+        assert client.get("/empezar").status_code == 200
+        form = {"interest": "control", "interestId": uuid.uuid4().hex, "utm_source": "SIMULADO"}
+        path = "/api/landing/interest"
+        assert client.post(path, data=form).json()["duplicate"] is False
+        assert client.post(path, data=form).json()["duplicate"] is True
+        assert client.post(path, data={**form, "interest": "apk"}).status_code == 409

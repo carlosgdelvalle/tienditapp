@@ -138,6 +138,7 @@ def _sale_summary(sale: dict) -> dict[str, Any]:
         "status": sale["status"],
         "paymentMethod": sale["payment_method"],
         "totalCents": sale["total_cents"],
+        "chargedCents": sale["charged_cents"],
         "cashReceivedCents": sale["cash_received_cents"],
         "changeCents": sale["change_cents"],
     }
@@ -149,7 +150,6 @@ def _sale_dict(sale: dict, items: list[dict]) -> dict[str, Any]:
         "id": str(sale["id"]),
         "storeId": str(sale["store_id"]),
         "employeeId": str(sale["employee_id"]),
-        "chargedCents": sale["charged_cents"],
         "customerId": None,
         "customer": None,
         "qrId": sale["pey_qr_id"],
@@ -289,7 +289,7 @@ class PostgresBusinessStore:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
-                    """SELECT id, created_at, status, payment_method, total_cents,
+                    """SELECT id, created_at, status, payment_method, total_cents, charged_cents,
                               cash_received_cents, change_cents FROM sales
                        ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s""",
                     (limit + 1, offset),

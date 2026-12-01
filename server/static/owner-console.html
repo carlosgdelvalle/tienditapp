@@ -677,7 +677,7 @@
     const title = document.createElement('div');
     title.className = 'record-title';
     const amount = document.createElement('strong');
-    amount.textContent = money(sale.totalCents);
+    amount.textContent = money(sale.paymentMethod === 'pey' ? sale.chargedCents : sale.totalCents);
     const timestamp = document.createElement('time');
     const created = new Date(sale.createdAt * 1000);
     timestamp.dateTime = created.toISOString();
@@ -685,7 +685,7 @@
     title.append(amount, timestamp);
     const label = document.createElement('small');
     const method = {cash: 'Efectivo', pey: 'CoDi', fiado: 'Fiado'}[sale.paymentMethod] || 'Venta';
-    const state = {paid_cash: 'Pagada', paid_pey: 'Pagada', paid: 'Pagada', pending: 'Pendiente'}[sale.status];
+    const state = {paid_cash: 'Pagada', paid_pey: 'Pagada', paid: 'Pagada', pending: 'Pendiente', creating_qr: 'Preparando QR', expired: 'Vencido', failed: 'Sin QR', por_conciliar: 'Por conciliar'}[sale.status];
     label.textContent = state ? method + ' · ' + state : method;
     const folio = document.createElement('code');
     folio.textContent = sale.saleId;

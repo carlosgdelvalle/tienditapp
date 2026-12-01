@@ -6,8 +6,10 @@ import android.net.Network
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -88,6 +90,10 @@ private class OwnerCashApi(
     suspend fun record(intent: JSONObject, offline: Boolean = false): JSONObject =
         request(if (offline) "/offline-sales" else "/sales", intent)
 
+    suspend fun codiAvailable(): Boolean = request("/codi").optBoolean("available")
+    suspend fun createCodi(intent: JSONObject): JSONObject = request("/codi", intent)
+    suspend fun checkCodi(saleId: String): JSONObject = request("/codi/" + saleId)
+
     private suspend fun request(suffix: String, intent: JSONObject? = null, issueLease: Boolean = false): JSONObject {
         val token = auth.accessToken() ?: throw ApiFailure(401, "Vuelve a entrar con tu celular.")
         return withContext(Dispatchers.IO) {
@@ -144,6 +150,13 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
     var receipt by remember(journal) {
         mutableStateOf(prefs.getString(journal + ":receipt", null)?.let(::JSONObject))
     }
+    val actor = store.actorId ?: auth.inventoryActor(baseUrl)
+    val codiJournal = actor?.let { "$journal:$it:codi" }
+    var codiIntent by remember(codiJournal) {
+        mutableStateOf(codiJournal?.let { prefs.getString(it, null) }?.let(::JSONObject))
+    }
+    var codiSale by remember(codiJournal) { mutableStateOf<JSONObject?>(null) }
+    var codiAvailable by remember(api, actor) { mutableStateOf(false) }
     val offlineJournal = remember(journal) { OfflineCashJournal(context, baseUrl, store.tenantId) }
     var offlineState by remember(journal) { mutableStateOf<OfflineCashState?>(null) }
     val networkAvailable = cashNetworkAvailable()
@@ -302,6 +315,41 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
         restored = false
     }
 
+    fun saveCodi(intent: JSONObject?) {
+        val key = checkNotNull(codiJournal)
+        val editor = prefs.edit()
+        if (intent == null) editor.remove(key) else editor.putString(key, intent.toString())
+        check(editor.commit())
+        codiIntent = intent
+    }
+
+    suspend fun retryCodi() {
+        val saved = checkNotNull(codiIntent)
+        val id = saved.optString("saleId")
+        val sale = try {
+            if (id.isEmpty()) api.createCodi(saved) else api.checkCodi(id)
+        } catch (failure: ApiFailure) {
+            if (id.isEmpty() && failure.code in setOf(422, 404, 409)) saveCodi(null)
+            throw failure
+        }
+        saveCodi(JSONObject(saved.toString()).put("saleId", sale.getString("saleId")))
+        codiSale = sale
+    }
+
+    fun consultCodi() = runAction("Consultando CoDi…", ::retryCodi)
+
+    LaunchedEffect(api, actor, networkAvailable) {
+        codiAvailable = false
+        if (networkAvailable && actor != null) {
+            try {
+                codiAvailable = api.codiAvailable()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Cash remains available when the backend has no CoDi capability.
+            }
+        }
+    }
     LaunchedEffect(journal) {
         try {
             val state = offlineJournal.read()
@@ -329,7 +377,7 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
             Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Caja en efectivo", style = MaterialTheme.typography.headlineSmall)
+            Text(if (codiAvailable || codiIntent != null) "Cobrar" else "Caja en efectivo", style = MaterialTheme.typography.headlineSmall)
             Text(store.name, style = MaterialTheme.typography.titleMedium)
             if (offlineMode) Text("Sin conexión a la caja · Solo efectivo.")
             if (!local?.pending.isNullOrEmpty()) {
@@ -338,7 +386,50 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
                     OutlinedButton(onClick = ::syncCash, enabled = working.isEmpty()) { Text("Sincronizar ventas") }
                 }
             }
-            if (savedSale != null) {
+            if (codiIntent != null) {
+                val status = codiSale?.optString("status")
+                Text(
+                    when (status) {
+                        "paid_pey" -> "Pago CoDi confirmado"
+                        "pending" -> "CoDi pendiente de pago"
+                        "expired" -> "QR vencido"
+                        "failed" -> "No se generó el cobro"
+                        "por_conciliar" -> "CoDi por conciliar"
+                        else -> "Consulta tu cobro CoDi"
+                    },
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                Text("Modo demo: se cobra $0.01")
+                val sale = codiSale
+                if (status == "pending") {
+                    rememberQrBitmap(sale?.optString("qrImage").orEmpty())?.let { qr ->
+                        Image(qr, "Código QR de CoDi", Modifier.sizeIn(maxWidth = 280.dp, maxHeight = 280.dp))
+                    }
+                    Text("Confirma el pago antes de entregar la compra.")
+                }
+                if (status == "paid_pey") Text("Recibido " + money(checkNotNull(sale).getLong("chargedCents")))
+                if (status == "por_conciliar") Text("Consulta el resultado antes de volver a cobrar.")
+                if (sale != null) SelectionContainer { Text("Folio " + sale.getString("saleId")) }
+                if (status != "paid_pey" && status != "failed") {
+                    Button(onClick = ::consultCodi, enabled = working.isEmpty() && networkAvailable) {
+                        Text("Consultar pago CoDi")
+                    }
+                }
+                if (status in setOf("paid_pey", "expired", "failed")) {
+                    OutlinedButton(
+                        onClick = {
+                            runAction("Cerrando cobro…") {
+                                if (status == "paid_pey") clearDraft()
+                                saveCodi(null)
+                                codiSale = null
+                                if (networkAvailable && offlineState?.pending.isNullOrEmpty()) refreshLease()
+                            }
+                        },
+                        enabled = working.isEmpty(),
+                    ) { Text(if (status == "paid_pey") "Nueva venta" else "Volver al carrito") }
+                }
+            } else if (savedSale != null) {
                 Text(
                     if (savedSale.optBoolean("offlinePending")) "Venta guardada en este celular" else "Venta registrada",
                     style = MaterialTheme.typography.titleLarge,
@@ -433,6 +524,23 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (codiAvailable && !offlineMode) {
+                        OutlinedButton(
+                            onClick = {
+                                val items = JSONArray(cart.map { (id, count) ->
+                                    JSONObject().put("productId", id).put("qtyMilli", count * 1000)
+                                })
+                                val body = JSONObject().put("items", items).put("expectedTotalCents", total)
+                                runAction("Generando QR CoDi…") {
+                                    saveCodi(JSONObject().put("key", UUID.randomUUID().toString()).put("body", body))
+                                    retryCodi()
+                                }
+                            },
+                            enabled = working.isEmpty() && cart.isNotEmpty() && !missingProducts &&
+                                !overStock && local.pending.isEmpty() && total in 1..Int.MAX_VALUE.toLong(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Generar QR CoDi · $0.01") }
+                    }
                     if (received != null && received >= total) Text("Cambio " + money(received - total))
                     Button(
                         onClick = {
@@ -453,7 +561,7 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             OutlinedButton(onClick = onClose, enabled = working.isEmpty()) { Text("Volver") }
         }
-        if (local != null && savedSale == null && pending == null && products.isNotEmpty()) {
+        if (local != null && savedSale == null && pending == null && codiIntent == null && products.isNotEmpty()) {
             Surface(tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     Modifier.padding(horizontal = 24.dp, vertical = 8.dp),

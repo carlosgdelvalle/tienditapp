@@ -29,7 +29,7 @@ La consola SQLite usa PIN compartido y `X-Owner-Pin`; los headers de empleado/pl
 
 ## Runtime PostgreSQL
 
-Aplicar `migrations/001_schema.sql` a `006_offline_cash.sql`, en orden, como principal migrador y proporcionar un DSN de servicio restringido:
+Aplicar `migrations/001_schema.sql` y las migraciones 003 a 011 en orden como propietario del esquema. La 002 solo carga el conjunto de pruebas. Proporcionar un DSN de servicio restringido:
 
 ```bash
 ABARPAY_RUNTIME=production MODO_DEMO=false ABARPAY_PG_DSN='<dsn>' \
@@ -47,7 +47,7 @@ El arranque falla cerrado si faltan RLS/roles o si el principal es inseguro. La 
 - `totalCents` es el valor comercial. En demo PEY, `chargedCents` normalmente es 1; “Cobrado” y la conciliación de fondos usan el cargo verificado, no el total comercial.
 - `Idempotency-Key` protege efectivo, PEY y fiado. La misma operación no repite venta, QR, deuda, pago ni stock; otra carga con la misma clave devuelve 409.
 - Efectivo: `paid_cash`, cambio y stock en una transacción. Fiado: `credit`, cargo y stock; se validan permisos, cliente activo, límite y sobrepagos.
-- PEY nace `pending` y sólo `apply_payment` lo marca `paid_pey` tras webhook firmado o conciliación con importe exacto. Un pago extra o distinto queda registrado sin aplicar.
+- PEY nace `pending` y sólo `apply_payment` en SQLite o `apply_payment_pg` en PostgreSQL lo marca `paid_pey` tras webhook firmado o conciliación con importe exacto. Un pago extra o distinto queda registrado sin aplicar.
 - Cuentas bancarias simuladas/locales nunca se envían a un cliente PEY real. El proveedor recibe `pey_account_id`; la pareja explícitamente SIMULADA conserva fixtures locales.
 - Offline valida `issuedAt <= occurredAt <= min(expiresAt, servidor + 30 s)` y acepta la sincronización tardía de operaciones realizadas durante el lease.
 - Compras conserva discrepancias acumuladas por recepciones previas y bloquea aprobaciones de órdenes canceladas.
@@ -61,7 +61,7 @@ No hay scheduler de conciliación: ocurre al consultar una venta o al cancelar c
 
 ## Landing pre-launch
 
-El interés es anónimo, durable en SQLite y marcado SIMULADO; no recoge contacto, no promete seguimiento y no representa alta, consentimiento ni ingreso. El endpoint limita cuerpo, campos y ritmo por proceso, y deduplica reintentos. La participación en datos y los códigos de acceso no se simulan como si existieran.
+El interés es anónimo, durable en el motor del runtime y marcado SIMULADO; no recoge contacto, no promete seguimiento y no representa alta, consentimiento ni ingreso. El endpoint limita cuerpo, campos y ritmo por proceso, y deduplica reintentos. La participación en datos y los códigos de acceso no se simulan como si existieran.
 
 ## Pruebas
 

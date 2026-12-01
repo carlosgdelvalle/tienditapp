@@ -1,6 +1,6 @@
 # Render · staging PostgreSQL desde cero
 
-Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `abarpay-api` ni su disco SQLite de demostración. El runtime PostgreSQL incluye Inventario y recepción móvil bajo sus indicadores de habilitación. PEY, analítica y landing quedan fuera de este runtime.
+Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `abarpay-api` ni su disco SQLite de demostración. El runtime PostgreSQL incluye Inventario y recepción móvil bajo sus indicadores de habilitación. La portada y el registro de interés anónimo usan PostgreSQL. CoDi se habilita para un solo comercio demo.
 
 Hay dos consolas independientes: `/console` para la administración de cada comercio y `/platform` para el equipo interno de Abarpay. Las cuentas, sesiones, roles y cookies del staff son separados; cada integrante recibe una invitación individual, no una contraseña maestra compartida.
 
@@ -30,7 +30,21 @@ Hay dos consolas independientes: `/console` para la administración de cada come
 | `COOKIE_SAMESITE` | `lax` |
 | `PUBLIC_BASE_URL` | `https://<servicio-staging>.onrender.com` |
 
-No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` a `008_mobile_receiving.sql`, en orden, con el principal migrador. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 011, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+
+## CoDi en el demo PostgreSQL
+
+- Aplicar la migración 009. Configurar `ABARPAY_PG_CODI_TENANT_ID` con el UUID del comercio designado y `ABARPAY_PG_CODI_BANK_ACCOUNT_ID` con su cuenta receptora verificada en PEY. El runtime solo expone el cobro a teléfonos vinculados de ese comercio con permiso de venta.
+- Configurar `ABARPAY_PG_PEY_API_KEY` en el entorno privado. Si la configuración de PEY tiene otra firma, usar `ABARPAY_PG_PEY_WEBHOOK_SECRET`; si se conserva la firma ya instalada, el runtime lee `PEY_WEBHOOK_SECRET`. PEY publica a `/webhooks/pey`. Conservar la ruta histórica `/api/webhooks/pey` si está registrada.
+- El QR de demo cobra $0.01 MXN y Android separa ese importe del precio de catálogo. Una firma PEY válida o la conciliación consulta el QR y registra el pago una sola vez. Los cobros de prueba los realiza una persona desde su banco.
+- Un resultado incierto al crear un QR queda por conciliar. Ante una incidencia, localizar el folio en PEY por el `saleId` guardado en la referencia y verificar el QR y sus transacciones antes de habilitar otro cobro del mismo operador. Conservar el intento, los pagos y sus referencias para revisión.
+
+## Corte de la demo pública
+
+- Crear el comercio desde el teléfono designado con identidad verificada y preparar su catálogo ficticio. Verificar el destino de CoDi con el propietario.
+- Antes de cambiar el comando de arranque, respaldar y verificar la base SQLite activa según [el runbook de Render](despliegue-render.md). Revisar los QR pendientes del servicio y completar su conciliación antes del corte.
+- Conservar el disco y `ABARPAY_PLATFORM_DB` para la consola interna y el respaldo. La deprecación se aplica al SQLite de comercio. Las dos consolas mantienen sus identidades independientes.
+- Tras el despliegue, comprobar `/api/health` con PostgreSQL y CoDi configurados, la portada, `/console`, `/platform` y el recorrido del Android vinculado. Para volver al runtime histórico, deshabilitar primero nuevas ventas del entorno PostgreSQL y conservar su historial y sus pagos pendientes para conciliación. No ejecutar simultáneamente el cobro en ambos runtimes.
 
 ## Inventario móvil
 
@@ -80,7 +94,7 @@ Si se configura acceso telefónico, el runtime retira Auth0 del conjunto de emis
 ## No configurar en este runtime
 
 - `ABARPAY_STAGING_SIMULATED_SMS` ni `ABARPAY_STAGING_INBOX`: son exclusivos del laboratorio local.
-- `ABARPAY_DB`, `OWNER_PIN`, `PEY_API_KEY`, `PEY_WEBHOOK_SECRET`: pertenecen a la demo SQLite o a una futura integración PEY en PostgreSQL; el runtime actual no los utiliza.
+- `ABARPAY_DB` y `OWNER_PIN` pertenecen al runtime histórico de comercio. Configurar `ABARPAY_PLATFORM_DB` por separado.
 - `ABARPAY_LOAD_DOTENV=1`: Render debe recibir variables desde su gestor de secretos, no desde un archivo.
 
 Nunca pegar valores secretos en `render.yaml`, documentación, tickets, capturas o chat.

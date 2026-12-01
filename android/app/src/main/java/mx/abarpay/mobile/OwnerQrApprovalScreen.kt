@@ -190,6 +190,7 @@ fun OwnerQrApprovalScreen(
         val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
         if (selected != null) {
             LaunchedEffect(selected) {
+                selected.actorId?.let { ownerAuth.rememberInventoryActor(apiBaseUrl, it) }
                 cashStores.edit().putString("$apiBaseUrl:id", selected.tenantId)
                     .putString("$apiBaseUrl:name", selected.name).apply()
             }

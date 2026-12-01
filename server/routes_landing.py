@@ -39,6 +39,9 @@ import re
 import secrets
 import time
 from pathlib import Path
+
+from psycopg.types.json import Jsonb
+from starlette.concurrency import run_in_threadpool
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -410,7 +413,24 @@ def _save_interest(
         conn.close()
 
 
-def register(app: Any) -> None:
+def _save_interest_pg(request: Request, *, interest_id: str, interest: str, utms: dict[str, str]) -> bool:
+    with request.app.state.pool.connection() as conn:
+        inserted = conn.execute(
+            """INSERT INTO landing_interest (id, interest, utms) VALUES (%s, %s, %s)
+               ON CONFLICT (id) DO NOTHING RETURNING id""",
+            (interest_id, interest, Jsonb(utms)),
+        ).fetchone()
+        if inserted:
+            return True
+        existing = conn.execute(
+            "SELECT interest, utms FROM landing_interest WHERE id = %s", (interest_id,),
+        ).fetchone()
+        if existing != (interest, utms):
+            raise HTTPException(409, "El identificador ya se usó para otro registro")
+        return False
+
+
+def register(app: Any, *, postgres: bool = False) -> None:
     api = APIRouter(prefix="/api/landing")
     app.state.landing_interest_attempts = {}
 
@@ -433,8 +453,8 @@ def register(app: Any) -> None:
             for key in PERMITTED_UTMS
             if first(key).strip()
         }
-        created = _save_interest(
-            request,
+        created = await run_in_threadpool(
+            _save_interest_pg if postgres else _save_interest, request,
             interest_id=interest_id,
             interest=interest,
             utms=utms,

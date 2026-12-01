@@ -4,7 +4,8 @@
 --
 -- Idempotent: safe to run repeatedly (CREATE TABLE IF NOT EXISTS,
 -- CREATE OR REPLACE FUNCTION, DROP POLICY IF EXISTS ... CREATE POLICY).
--- Owned by the migrator (a superuser principal). The service role is
+-- Owned by the migrator. On managed PostgreSQL, apply 010 before using
+-- the SECURITY DEFINER functions under FORCE RLS. The service role is
 -- abarpay_app (NOLOGIN, no BYPASSRLS, not a table owner, no DDL).
 -- gen_random_uuid() is built into PostgreSQL 13+; no extension is required.
 
