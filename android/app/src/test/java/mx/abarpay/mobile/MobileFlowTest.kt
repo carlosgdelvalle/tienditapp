@@ -86,7 +86,7 @@ class MobileFlowTest {
 
     private fun addCokes(times: Int) {
         repeat(times) {
-            compose.onNode(hasScrollToIndexAction()).performScrollToKey("product-1")
+            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("rapido-product-1"))
             compose.onNodeWithContentDescription("Agregar Coca-Cola 600 ml").performClick()
         }
     }

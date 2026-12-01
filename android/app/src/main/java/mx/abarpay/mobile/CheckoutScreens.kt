@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -112,9 +113,15 @@ internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
     }
     val categories = products.map { productCategory(it) }.distinct().sortedBy { it.lowercase() }
     val visible = matched.filter { category == null || productCategory(it) == category }
-    // Rápidos primero; el resto, agrupado por categoría con encabezados pegajosos.
-    val quickVisible = visible.filter { it.quick }
-    val byCategory = visible.filterNot { it.quick }
+    val showQuickGrid = search.isBlank() || quickOnly
+    val quickVisible = if (showQuickGrid) visible.filter { it.quick } else emptyList()
+    val screenWidth = LocalConfiguration.current.screenWidthDp
+    val quickColumns = when {
+        screenWidth < 280 -> 1
+        screenWidth < 360 || LocalDensity.current.fontScale >= 1.5f -> 2
+        else -> 3
+    }
+    val byCategory = visible.filterNot { showQuickGrid && it.quick }
         .groupBy { productCategory(it) }
         .toSortedMap(compareBy<String> { if (it == "Otro") 1 else 0 }.thenBy { it.lowercase() })
     val total = runCatching { cartEstimate(s.cart, products) }.getOrDefault(0)
@@ -317,7 +324,36 @@ internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
             } else {
                 if (quickVisible.isNotEmpty()) {
                     stickyHeader(key = "seccion-Rápidos") { CatalogSectionHeader("Rápidos", "⚡") }
-                    items(quickVisible, key = { "product-" + it.id }) { product -> catalogRow(product) }
+                    item {
+                        Text(
+                            "Toca para agregar. Mantén pulsado para quitar.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Muted,
+                        )
+                    }
+                    items(quickVisible.chunked(quickColumns), key = { row -> "rapidos-${row.first().id}" }) { row ->
+                        Row(
+                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            row.forEach { product ->
+                                val qty = s.cart.find { it.productId == product.id }?.qtyMilli ?: 0
+                                val chooseQuantity = product.unit == "kg" || product.unit == "minuto"
+                                QuickProductTile(
+                                    product = product,
+                                    qtyMilli = qty,
+                                    chooseQuantity = chooseQuantity,
+                                    busy = s.busy,
+                                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                                    onTap = {
+                                        if (chooseQuantity) quantityProductId = product.id else addProduct(product)
+                                    },
+                                    onHold = { if (qty > 0) removeProduct(product, qty) },
+                                )
+                            }
+                            repeat(quickColumns - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
                 }
                 if (!quickOnly) {
                     byCategory.forEach { (name, group) ->

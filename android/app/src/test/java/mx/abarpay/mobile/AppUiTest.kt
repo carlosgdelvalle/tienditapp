@@ -10,7 +10,6 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.ViewModelProvider
 import org.junit.Rule
@@ -62,15 +61,15 @@ abstract class AppUiTest {
         return compose.onNodeWithTag(tag)
     }
 
-    /** Abre Cobrar con el catálogo listo y la primera fila del catálogo compuesta. */
+    /** Abre Cobrar con el catálogo listo y la primera tarjeta de Rápidos visible. */
     protected fun openCheckout() {
         loginOwner()
         compose.openDemoCheckout()
         compose.waitUntil(15_000) { model().ui.value.tab == TAB_SELL && !model().ui.value.busy }
-        compose.onNode(hasScrollToIndexAction()).performScrollToKey("product-1")
+        scrollToTag("rapido-product-1")
     }
 
-    /** Toca el botón grande «+» de una fila del catálogo (por defecto Coca-Cola). */
+    /** Toca el control para agregar un producto (por defecto Coca-Cola). */
     protected fun addProduct(name: String = "Coca-Cola 600 ml", times: Int = 1) {
         repeat(times) { compose.onNodeWithContentDescription("Agregar $name").performClick() }
     }

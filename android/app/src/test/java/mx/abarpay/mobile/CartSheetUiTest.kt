@@ -1,9 +1,11 @@
 package mx.abarpay.mobile
 
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -23,15 +25,12 @@ class CartSheetUiTest : AppUiTest() {
         compose.onNodeWithTag("ver-carrito").performClick()
         compose.onNodeWithTag("hoja-carrito").assertIsDisplayed()
         compose.onNodeWithText("Tu carrito").assertIsDisplayed()
-        // Las líneas de la hoja se marcan igual que las filas: acento + check.
-        assertTrue(
-            "La hoja debe marcar las líneas del carrito con el check de acento",
-            compose.onAllNodesWithContentDescription("En el carrito").fetchSemanticsNodes().size >= 2,
-        )
-        // Subtotal de la línea + total fijo de la hoja (y la barra detrás) con el mismo monto.
+        val inCartSheet = hasAnyAncestor(hasTestTag("hoja-carrito"))
+        compose.onNode(hasContentDescription("En el carrito") and inCartSheet).assertExists()
+        // Subtotal de la línea y total fijo, ambos dentro de la hoja.
         assertTrue(
             "La hoja debe mostrar el subtotal y el total",
-            compose.onAllNodesWithText("$36.00").fetchSemanticsNodes().size >= 2,
+            compose.onAllNodes(hasText("$36.00") and inCartSheet).fetchSemanticsNodes().size == 2,
         )
 
         compose.onNodeWithTag("carrito-menos-1").performClick()

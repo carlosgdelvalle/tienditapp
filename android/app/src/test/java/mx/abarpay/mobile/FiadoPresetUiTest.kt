@@ -2,12 +2,10 @@ package mx.abarpay.mobile
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
-import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performScrollToKey
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -18,7 +16,7 @@ class FiadoPresetUiTest : AppUiTest() {
         // Deja un saldo de $53: cargo del ejemplo ($35) + venta a fiado ($18).
         compose.openDemoCheckout()
         compose.waitUntil(15_000) { model().ui.value.tab == TAB_SELL && !model().ui.value.busy }
-        compose.onNode(hasScrollToIndexAction()).performScrollToKey("product-1")
+        scrollToTag("rapido-product-1")
         addProduct()
         compose.onNodeWithTag("abrir-pago").performClick()
         compose.onNodeWithTag("pago-fiado").performClick()

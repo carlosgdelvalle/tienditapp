@@ -8,6 +8,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -178,6 +180,77 @@ internal fun UndoAddBar(productName: String?, onUndo: () -> Unit) {
                 colors = ButtonDefaults.textButtonColors(contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             ) { Text("Deshacer", fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+@Composable
+internal fun QuickProductTile(
+    product: Product,
+    qtyMilli: Int,
+    chooseQuantity: Boolean,
+    busy: Boolean,
+    modifier: Modifier = Modifier,
+    onTap: () -> Unit,
+    onHold: () -> Unit,
+) {
+    val inCart = qtyMilli > 0
+    val quantity = qtyText(qtyMilli, product.unit)
+    val shape = RoundedCornerShape(16.dp)
+    val actionLabel = if (chooseQuantity) "Elegir cantidad de" else "Agregar"
+    Surface(
+        modifier = modifier
+            .clip(shape)
+            .testTag("rapido-product-${product.id}")
+            .semantics {
+                contentDescription = "$actionLabel ${product.name}"
+                stateDescription = if (inCart) "$quantity en el carrito" else "sin agregar"
+            }
+            .combinedClickable(
+                enabled = !busy,
+                role = Role.Button,
+                onClickLabel = actionLabel,
+                onLongClickLabel = "Quitar una unidad",
+                onLongClick = onHold,
+                onClick = onTap,
+                hapticFeedbackEnabled = false,
+            ),
+        shape = shape,
+        color = if (inCart) CartTint else Color.White,
+        border = BorderStroke(1.dp, if (inCart) Violet else Lavender),
+    ) {
+        Column(
+            Modifier.padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            ProductThumbnail(
+                product = product,
+                size = 48.dp,
+                background = if (inCart) SoftViolet else Lavender,
+            )
+            Text(
+                product.name,
+                style = MaterialTheme.typography.labelLarge,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                money(product.priceCents),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            if (inCart) {
+                Surface(shape = RoundedCornerShape(12.dp), color = Violet, contentColor = Color.White) {
+                    Text(
+                        quantity,
+                        Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            .testTag("rapido-cantidad-${product.id}"),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
         }
     }
 }

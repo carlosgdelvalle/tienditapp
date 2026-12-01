@@ -10,8 +10,7 @@ import androidx.compose.ui.test.performClick
 import org.junit.Test
 
 /**
- * v1.2.1 · feedback al agregar: la fila se acenta, la píldora cambia y el aviso
- * «Deshacer» (~4 s) quita la última unidad agregada usando vm.quantity inverso.
+ * El aviso «Deshacer» quita la última unidad agregada desde Rápidos.
  */
 class CheckoutUndoUiTest : AppUiTest() {
     @Test fun addingShowsUndoAndUndoRemovesLastUnit() {
@@ -19,9 +18,9 @@ class CheckoutUndoUiTest : AppUiTest() {
         addProduct()
         compose.waitUntil(15_000) { model().ui.value.cart.any { it.productId == 1 && it.qtyMilli == 1000 } }
 
-        compose.onNodeWithTag("fila-product-1")
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "en carrito"))
-        compose.onNodeWithTag("qty-1").assertTextContains("1 pza")
+        compose.onNodeWithTag("rapido-product-1")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "1 pza en el carrito"))
+        compose.onNodeWithTag("rapido-cantidad-1", useUnmergedTree = true).assertTextContains("1 pza")
         compose.onNodeWithTag("aviso-deshacer").assertIsDisplayed()
         compose.onNodeWithTag("deshacer-agregado").assertIsDisplayed()
         capture("09-cobrar-agregado")
@@ -29,7 +28,7 @@ class CheckoutUndoUiTest : AppUiTest() {
         compose.onNodeWithTag("deshacer-agregado").performClick()
         compose.waitUntil(15_000) { model().ui.value.cart.isEmpty() }
         compose.onNodeWithTag("aviso-deshacer").assertDoesNotExist()
-        compose.onNodeWithTag("fila-product-1")
+        compose.onNodeWithTag("rapido-product-1")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "sin agregar"))
     }
 }
