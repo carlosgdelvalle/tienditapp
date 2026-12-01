@@ -21,7 +21,6 @@ router = APIRouter()
 BASE = "/api/owner/pos/{tenant_id}/codi"
 # PEY requires at least 360 seconds for an expiring QR.
 EXPIRATION_SECONDS = 360
-SUCCESS = {"completed", "complete", "paid", "success", "succeeded", "approved", "received"}
 
 
 class Line(BaseModel):
@@ -96,7 +95,6 @@ def create_charge(
     if max(quantities.values()) > PG_INT_MAX:
         raise HTTPException(422, "Cantidad fuera de rango.")
     intent = {"items": quantities, "expectedTotalCents": body.expectedTotalCents}
-    bank = request.app.state.codi_bank
     with transaction(request, tenant_id, user) as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"codi:{tenant_id}:{user}",))
         cur.execute(
@@ -138,9 +136,9 @@ def create_charge(
             raise HTTPException(409, "El precio cambió. Actualiza el catálogo antes de cobrar.")
         cur.execute(
             """INSERT INTO sales (id, tenant_id, store_id, employee_id, status, payment_method,
-                                  total_cents, charged_cents, pey_bank_account_id, pey_intent, expires_at)
-               VALUES (%s, %s, %s, %s, 'creating_qr', 'pey', %s, 1, %s, %s, now() + %s * interval '1 second')""",
-            (sale_id, tenant_id, store["id"], user, total, bank, Jsonb(intent), EXPIRATION_SECONDS),
+                                  total_cents, charged_cents, pey_intent, expires_at)
+               VALUES (%s, %s, %s, %s, 'creating_qr', 'pey', %s, 1, %s, now() + %s * interval '1 second')""",
+            (sale_id, tenant_id, store["id"], user, total, Jsonb(intent), EXPIRATION_SECONDS),
         )
         cur.executemany(
             """INSERT INTO sale_items (tenant_id, sale_id, product_id, name, unit, qty_milli,
@@ -154,7 +152,7 @@ def create_charge(
     try:
         qr_id, image = qr_fields(request.app.state.codi_provider.create_qr(
             amount_cents=1, concept=f"Abarpay {sale_id}", expiration_sec=EXPIRATION_SECONDS,
-            sale_id=str(sale_id), bank_account_id=bank,
+            sale_id=str(sale_id),
         ))
         status = "pending" if image else "por_conciliar"
     except PeyError as failure:
@@ -195,13 +193,14 @@ def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
             items = []
         with transaction(request, tenant_id, user) as cur:
             candidates = []
+            bank = sale["pey_bank_account_id"]
             for item in items:
                 identifier = item.get("transactionId") or item.get("id")
                 amount = payload_cents(item.get("amount"))
                 status = str(item.get("status") or "").lower()
                 if (isinstance(identifier, str) and 0 < len(identifier) <= 120 and amount is not None
-                        and 0 < amount <= PG_INT_MAX and (not status or status in SUCCESS)
-                        and item.get("bankAccountId", sale["pey_bank_account_id"]) == sale["pey_bank_account_id"]):
+                        and 0 < amount <= PG_INT_MAX and status == "paid"
+                        and (bank is None or item.get("bankAccountId", bank) == bank)):
                     candidates.append((identifier, amount))
             for identifier, amount in sorted(candidates, key=lambda row: row[1] != sale["charged_cents"]):
                 apply_payment_pg(cur, sale_id=sale_id, transaction_id=identifier, amount_cents=amount, source="reconcile")
@@ -222,7 +221,8 @@ def process_webhook(request, webhook_id, qr, tx, amount, bank):
         if cur.fetchone():
             return {"ok": True, "outcome": "duplicate"}
         cur.execute(
-            "SELECT id FROM sales WHERE pey_qr_id = %s AND pey_bank_account_id = %s AND payment_method = 'pey'",
+            """SELECT id FROM sales WHERE pey_qr_id = %s AND payment_method = 'pey'
+               AND (pey_bank_account_id IS NULL OR pey_bank_account_id = %s)""",
             (qr, bank),
         )
         sale = cur.fetchone()
@@ -261,7 +261,8 @@ async def webhook(request: Request):
     qr, tx, bank = (data.get(key) for key in ("codiQrId", "transactionId", "bankAccountId"))
     amount = payload_cents(data.get("amount"))
     webhook_id = request.headers.get("webhook-id", "")
-    if (not all(isinstance(v, str) and 0 < len(v) <= 120 for v in (qr, tx, bank, webhook_id))
+    if (not all(isinstance(v, str) and 0 < len(v) <= 120 for v in (qr, tx, webhook_id))
+            or (bank is not None and (not isinstance(bank, str) or not 0 < len(bank) <= 120))
             or amount is None or not 0 < amount <= PG_INT_MAX):
         raise HTTPException(400, "Evento inválido.")
     return await run_in_threadpool(process_webhook, request, webhook_id, qr, tx, amount, bank)

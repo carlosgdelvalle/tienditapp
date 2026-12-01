@@ -1135,7 +1135,6 @@ def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_clus
     env = {
         **_prod_env(migrated_dsn),
         "ABARPAY_PG_CODI_TENANT_ID": str(tenant_id),
-        "ABARPAY_PG_CODI_BANK_ACCOUNT_ID": "SIMULADO",
         "ABARPAY_PG_PEY_WEBHOOK_SECRET": TEST_SECRET,
         "ABARPAY_INVENTORY_V2": "1",
     }
@@ -1183,7 +1182,7 @@ def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_clus
         assert client.post(codi, headers=charge_headers, json=intent).json() == sale
         assert client.post(codi, headers=charge_headers, json={**intent, "expectedTotalCents": 1700}).status_code == 409
         sent = json.loads(requests[0].content)
-        assert sent["amount"] == 0.01 and sent["bankAccountId"] == "SIMULADO"
+        assert sent["amount"] == 0.01 and "bankAccountId" not in sent
         assert sent["expiration"] >= 360
         assert len(requests) == 1
 
@@ -1191,19 +1190,24 @@ def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_clus
                            json={**intent, "cashReceivedCents": 1800})
         assert cash.status_code == 200, cash.text
 
-        def deliver(event_id, transaction, amount, *, bank="SIMULADO", valid=True):
-            body, signed = sign_webhook({
+        def deliver(event_id, transaction, amount, *, bank=None, valid=True):
+            event = {
                 "type": "codi.qr.payment_received", "codiQrId": sale["qrId"],
-                "transactionId": transaction, "amount": amount, "bankAccountId": bank,
-            }, event_id)
+                "transactionId": transaction, "amount": amount,
+            }
+            if bank is not None:
+                event["bankAccountId"] = bank
+            body, signed = sign_webhook(event, event_id)
             if not valid:
                 signed["webhook-signature"] = "v1,AAAA"
             return client.post("/webhooks/pey", content=body, headers=signed)
 
         assert deliver("bad-sig", "tx-bad", 0.01, valid=False).status_code == 401
-        assert deliver("bad-bank", "tx-bad", 0.01, bank="OTRO").status_code == 404
         assert deliver("wrong-amount", "tx-wrong", 0.02).json()["outcome"] == "amount_mismatch"
-        paid_transactions.append({"id": "tx-paid", "amount": 0.01, "bankAccountId": "SIMULADO"})
+        paid_transactions.extend([
+            {"id": "tx-pending", "amount": 0.01, "status": "PENDING"},
+            {"id": "tx-paid", "amount": 0.01, "status": "PAID"},
+        ])
         status = client.get(codi + "/" + sale["saleId"], headers=headers).json()
         assert status["status"] == "paid_pey" and status["chargedCents"] == 1
         assert deliver("duplicate", "tx-paid", 0.01).json()["outcome"] == "duplicate_transaction"
@@ -1216,8 +1220,11 @@ def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_clus
                 "SELECT reason, delta_milli FROM inventory_movements WHERE sale_id = %s", (sale["saleId"],)
             ).fetchall() == [("sale_oversell", -1000)]
             assert conn.execute(
-                "SELECT count(*) FROM payments WHERE sale_id = %s AND applied", (sale["saleId"],)
-            ).fetchone() == (1,)
+                "SELECT tx_id FROM payments WHERE sale_id = %s AND applied", (sale["saleId"],)
+            ).fetchall() == [("tx-paid",)]
+            assert conn.execute(
+                "SELECT count(*) FROM payments WHERE tx_id = 'tx-pending'"
+            ).fetchone() == (0,)
         # A separately signed exact payment can settle via the webhook alone.
         with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
             conn.execute("UPDATE products SET stock_milli = 1000 WHERE id = %s", (product,))
@@ -1225,6 +1232,12 @@ def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_clus
         assert second.status_code == 200, second.text
         sale = second.json()
         assert deliver("exact", "tx-exact", 0.01).json()["outcome"] == "applied"
+        # A previously created explicit-account charge retains its bank check.
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE sales SET pey_bank_account_id = 'SIMULADO' WHERE id = %s", (sale["saleId"],))
+        assert deliver("wrong-legacy", "tx-other", 0.01, bank="OTRO").status_code == 404
+        assert deliver("missing-legacy", "tx-other", 0.01).status_code == 404
+        assert deliver("right-legacy", "tx-other", 0.01, bank="SIMULADO").json()["outcome"] == "extra_payment"
         assert client.get(codi + "/" + sale["saleId"], headers=headers).json()["status"] == "paid_pey"
     fake.close()
 

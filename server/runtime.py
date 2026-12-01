@@ -17,7 +17,7 @@ itself verifies the migrated schema and service role and then fails closed.
 This is a vertical slice, not feature parity with the SQLite demo. It currently
 exposes identity/team, signup, catalog, cash, inventory/fiado/expenses, the
 owner console and the separate staff platform console. CoDi is opt-in
-for a single demo store with a designated PEY bank account.
+for a single demo store with the bank account linked to its PEY API key.
 """
 
 from __future__ import annotations
@@ -344,12 +344,11 @@ def create_production_app(
     environ = os.environ if env is None else env
     tenant_value = environ.get("ABARPAY_PG_CODI_TENANT_ID", "").strip()
     codi_tenant = UUID(tenant_value) if tenant_value else None
-    codi_bank = environ.get("ABARPAY_PG_CODI_BANK_ACCOUNT_ID", "").strip()
     codi_key = environ.get("ABARPAY_PG_PEY_API_KEY", "").strip()
     codi_secret = (environ.get("ABARPAY_PG_PEY_WEBHOOK_SECRET", "").strip()
                    or environ.get("PEY_WEBHOOK_SECRET", "").strip())
-    if codi_tenant and (not codi_bank or not codi_secret or not (pey_client or codi_key)):
-        raise RuntimeError("PostgreSQL CoDi requires an explicit bank account, PEY API key and webhook secret")
+    if codi_tenant and (not codi_secret or not (pey_client or codi_key)):
+        raise RuntimeError("PostgreSQL CoDi requires a PEY API key and webhook secret")
     phone_settings = phone_settings or PhoneSettings.from_env(environ)
     config = auth_config or AuthConfig.from_env(environ)
     if phone_settings:
@@ -429,7 +428,6 @@ def create_production_app(
         app.state.settings = runtime_settings
         app.state.pool = pool
         app.state.codi_tenant = codi_tenant
-        app.state.codi_bank = codi_bank
         app.state.codi_secret = codi_secret
         app.state.codi_provider = codi_provider
         app.state.inventory_v2 = inventory_enabled

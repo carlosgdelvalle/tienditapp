@@ -34,7 +34,7 @@ No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations
 
 ## CoDi en el demo PostgreSQL
 
-- Aplicar la migración 009. Configurar `ABARPAY_PG_CODI_TENANT_ID` con el UUID del comercio designado y `ABARPAY_PG_CODI_BANK_ACCOUNT_ID` con su cuenta receptora verificada en PEY. El runtime solo expone el cobro a teléfonos vinculados de ese comercio con permiso de venta.
+- Aplicar la migración 009. Configurar `ABARPAY_PG_CODI_TENANT_ID` con el UUID del comercio designado. PEY usa la cuenta CoDi vinculada a la clave. Los QR nuevos omiten `bankAccountId` y los webhooks firmados los identifican por el QR guardado. El runtime solo expone el cobro a teléfonos vinculados de ese comercio con permiso de venta.
 - Configurar `ABARPAY_PG_PEY_API_KEY` en el entorno privado. Si la configuración de PEY tiene otra firma, usar `ABARPAY_PG_PEY_WEBHOOK_SECRET`; si se conserva la firma ya instalada, el runtime lee `PEY_WEBHOOK_SECRET`. PEY publica a `/webhooks/pey`. Conservar la ruta histórica `/api/webhooks/pey` si está registrada.
 - El QR de demo cobra $0.01 MXN y Android separa ese importe del precio de catálogo. Una firma PEY válida o la conciliación consulta el QR y registra el pago una sola vez. Los cobros de prueba los realiza una persona desde su banco.
 - Un resultado incierto al crear un QR queda por conciliar. Ante una incidencia, localizar el folio en PEY por el `saleId` guardado en la referencia y verificar el QR y sus transacciones antes de habilitar otro cobro del mismo operador. Conservar el intento, los pagos y sus referencias para revisión.
