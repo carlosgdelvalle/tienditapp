@@ -51,10 +51,11 @@ class CartSheetUiTest : AppUiTest() {
             compose.onAllNodesWithTag("hoja-carrito").fetchSemanticsNodes().isEmpty()
         }
 
-        // El botón «Cobrar» de la barra fija sigue abriendo la hoja de pago existente.
+        // La acción de la barra fija abre los métodos de pago.
         addProduct()
         compose.waitUntil(15_000) { model().ui.value.cart.isNotEmpty() }
         compose.onNodeWithTag("abrir-pago").performClick()
-        compose.onNodeWithText("Forma de pago").assertExists()
+        compose.onNodeWithText("Cómo te pagan").assertExists()
+        compose.onNodeWithTag("pago-efectivo").assertExists()
     }
 }

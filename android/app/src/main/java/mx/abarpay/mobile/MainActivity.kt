@@ -242,7 +242,7 @@ private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOw
                             enabled = !s.busy,
                             modifier = Modifier.testTag("tab-" + label),
                             icon = { Icon(tabIcon(label), label) },
-                            label = { Text(label, maxLines = 1, fontSize = 10.sp) },
+                            label = { Text(label, maxLines = 2, fontSize = 10.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center) },
                         )
                     }
                 }
@@ -251,7 +251,7 @@ private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOw
     ) { padding ->
         Surface(
             Modifier.padding(padding).fillMaxSize(),
-            color = Lavender,
+            color = if (!settings && (s.sale != null || s.tab == TAB_SELL)) Color.White else Lavender,
             shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
         ) {
             Column(Modifier.fillMaxSize().imePadding()) {

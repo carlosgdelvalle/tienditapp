@@ -6,9 +6,12 @@ import android.content.Intent
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,8 +29,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -34,7 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
@@ -188,34 +199,46 @@ internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item { Title("Cobrar") }
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
+                OutlinedTextField(
+                    search, { search = it },
+                    Modifier.fillMaxWidth(),
+                    label = { Text("Buscar producto") },
+                    leadingIcon = { Icon(Icons.Outlined.Search, null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                )
+            }
+            item {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilledTonalButton(
                         onClick = scan,
                         enabled = !s.busy,
-                        modifier = Modifier.weight(1f).heightIn(min = 64.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 56.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
                         Icon(Icons.Outlined.QrCodeScanner, null)
                         Spacer(Modifier.width(6.dp))
-                        Text("Escanear código")
+                        Text("Escanear código", textAlign = TextAlign.Center)
                     }
                     OutlinedButton(
                         onClick = { dictate() },
                         enabled = !s.busy,
-                        modifier = Modifier.weight(1f).heightIn(min = 64.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 56.dp),
                     ) {
-                        Icon(Icons.Outlined.Mic, "Dictar venta")
+                        Icon(Icons.Outlined.Mic, null)
                         Spacer(Modifier.width(6.dp))
                         Text("Dictar")
                     }
                 }
             }
-            item { MutedText("Escanea o dicta la venta. El teclado es opcional; los precios y el total los pone el servidor.") }
             item {
                 TextButton(
                     onClick = { textOpen = !textOpen },
@@ -260,19 +283,11 @@ internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
                     }
                 }
             }
-            item { SectionLabel("Catálogo") }
             item {
-                OutlinedTextField(
-                    search, { search = it },
-                    Modifier.fillMaxWidth(),
-                    placeholder = { Text("Buscar producto") },
-                    leadingIcon = { Icon(Icons.Outlined.Search, null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(28.dp),
-                )
-            }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     FilterChip(
                         selected = quickOnly,
                         onClick = { quickOnly = !quickOnly },
@@ -281,14 +296,6 @@ internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
                             { Icon(Icons.Outlined.Check, null, Modifier.size(16.dp)) }
                         } else null,
                     )
-                    Text("Los más vendidos del negocio", color = Muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterVertically))
-                }
-            }
-            item {
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
                     FilterChip(
                         selected = category == null,
                         onClick = { category = null },
@@ -370,7 +377,7 @@ internal fun CheckoutScreen(s: ShopState, vm: ShopViewModel, scan: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun PaymentSheet(
     s: ShopState,
@@ -393,37 +400,48 @@ private fun PaymentSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Cobrar", fontWeight = FontWeight.Bold, fontSize = 22.sp)
-            Text(money(total), fontSize = 40.sp, fontWeight = FontWeight.Bold)
-            if (s.bootstrap?.demoMode == true) {
-                Text("MODO DEMO · PEY cobra $0.01 MXN", color = Amber, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Surface(
+                color = Purple,
+                contentColor = Color.White,
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("Cómo te pagan", style = MaterialTheme.typography.titleLarge)
+                    Text("Total de la venta", style = MaterialTheme.typography.bodyMedium)
+                    Text(money(total), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                    if (s.simulated) {
+                        Text("SIMULADO · Sin dinero real", fontWeight = FontWeight.SemiBold)
+                    } else if (s.bootstrap?.demoMode == true) {
+                        Text("Modo demo: se cobra $0.01 MXN con CoDi", fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
-            HorizontalDivider()
-            Text("Forma de pago", fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = s.paymentMethod == PAYMENT_CASH,
-                    onClick = { vm.setPaymentMethod(PAYMENT_CASH) },
-                    enabled = !s.busy,
-                    modifier = Modifier.testTag("pago-efectivo"),
-                    label = { Text("Efectivo") },
-                    leadingIcon = { Icon(Icons.Outlined.Payments, null, Modifier.size(16.dp)) },
+            val canUseCoDi = s.online
+            val canUseFiado = canChoosePaymentMethod(s.employee, PAYMENT_FIADO)
+            Column(
+                modifier = Modifier.selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PaymentMethodRow(
+                    "Efectivo", "Calcula el cambio", Icons.Outlined.Payments, PAYMENT_CASH, "pago-efectivo",
+                    selected = s.paymentMethod, enabled = !s.busy, onSelect = vm::setPaymentMethod,
                 )
-                FilterChip(
-                    selected = s.paymentMethod == PAYMENT_PEY,
-                    onClick = { vm.setPaymentMethod(PAYMENT_PEY) },
-                    enabled = !s.busy && s.online,
-                    modifier = Modifier.testTag("pago-pey"),
-                    label = { Text("PEY / CoDi") },
-                    leadingIcon = { Icon(Icons.Outlined.QrCode2, null, Modifier.size(16.dp)) },
+                PaymentMethodRow(
+                    "CoDi",
+                    if (canUseCoDi) "Muestra el QR y espera confirmación" else "Requiere conexión",
+                    Icons.Outlined.QrCode2, PAYMENT_PEY, "pago-pey",
+                    selected = s.paymentMethod, enabled = !s.busy && canUseCoDi, onSelect = vm::setPaymentMethod,
                 )
-                FilterChip(
-                    selected = s.paymentMethod == PAYMENT_FIADO,
-                    onClick = { vm.setPaymentMethod(PAYMENT_FIADO) },
-                    enabled = !s.busy && (s.simulated || s.online) && canChoosePaymentMethod(s.employee, PAYMENT_FIADO),
-                    modifier = Modifier.testTag("pago-fiado"),
-                    label = { Text("Fiado") },
-                    leadingIcon = { Icon(Icons.Outlined.AccountBalanceWallet, null, Modifier.size(16.dp)) },
+                PaymentMethodRow(
+                    "Fiado",
+                    when {
+                        !canUseFiado -> "Requiere permiso para fiar"
+                        !s.simulated && !s.online -> "Requiere conexión"
+                        else -> "Registra el saldo del cliente"
+                    },
+                    Icons.Outlined.AccountBalanceWallet, PAYMENT_FIADO, "pago-fiado",
+                    selected = s.paymentMethod, enabled = !s.busy && canUseFiado && (s.simulated || s.online),
+                    onSelect = vm::setPaymentMethod,
                 )
             }
             when (s.paymentMethod) {
@@ -442,12 +460,10 @@ private fun PaymentSheet(
                             .filter { it >= total && it > 0 }
                             .distinct()
                     }
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text("Recibido:", color = Muted, fontSize = 12.sp)
                         quickBills.forEach { cents ->
                             OutlinedButton(
                                 onClick = { onCashInput("${cents / 100}.${(cents % 100).toString().padStart(2, '0')}") },
@@ -515,8 +531,45 @@ private fun PaymentSheet(
                         else -> "Cobrar a fiado"
                     },
                     fontSize = 17.sp,
+                    textAlign = TextAlign.Center,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PaymentMethodRow(
+    title: String,
+    description: String,
+    icon: ImageVector,
+    method: String,
+    tag: String,
+    selected: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val active = method == selected
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) colors.primaryContainer else colors.surface,
+        contentColor = if (active) colors.onPrimaryContainer else colors.onSurface,
+        border = BorderStroke(1.dp, if (active) colors.primary else colors.outlineVariant),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).testTag(tag)
+                .selectable(active, enabled, role = Role.RadioButton, onClick = { onSelect(method) })
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(icon, null, tint = if (enabled) colors.primary else colors.onSurfaceVariant)
+            Column(Modifier.weight(1f)) {
+                Text(title, fontWeight = FontWeight.Bold)
+                Text(description, style = MaterialTheme.typography.bodySmall)
+            }
+            RadioButton(selected = active, onClick = null, enabled = enabled)
         }
     }
 }
@@ -666,8 +719,12 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
             onDismissRequest = { receiptOpen = false },
             title = { Text(receiptHeadline(sale)) },
             text = {
-                Column(Modifier.width(260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    receiptRows(storeName, sale).forEach { row -> InfoRow(row.label, row.value) }
+                Column(
+                    Modifier.width(260.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (s.simulated) MutedText("SIMULADO · Sin dinero real")
+                    receiptRows(storeName, sale).forEach { row -> ReceiptInfoRow(row.label, row.value) }
                     MutedText("Comparte la imagen o el PDF del comprobante.", 12)
                 }
             },
@@ -680,7 +737,7 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                         },
                         enabled = !s.busy,
                         modifier = Modifier.fillMaxWidth().testTag("compartir-imagen"),
-                    ) { Text("Compartir imagen") }
+                    ) { Text("Compartir imagen", textAlign = TextAlign.Center) }
                     OutlinedButton(
                         onClick = {
                             receiptOpen = false
@@ -688,10 +745,13 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                         },
                         enabled = !s.busy,
                         modifier = Modifier.fillMaxWidth().testTag("compartir-pdf"),
-                    ) { Text("Compartir PDF") }
+                    ) { Text("Compartir PDF", textAlign = TextAlign.Center) }
+                    TextButton(
+                        onClick = { receiptOpen = false },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Cerrar") }
                 }
             },
-            dismissButton = { TextButton(onClick = { receiptOpen = false }) { Text("Cerrar") } },
         )
     }
     if (confirmCancel && sale.canCancelPey) {
@@ -716,22 +776,56 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
         }
     }
     val qr = rememberQrBitmap(sale.qrImage)
+    val receiptList = rememberLazyListState()
+    LaunchedEffect(sale.id, sale.status) {
+        if (sale.status == "paid_pey") receiptList.scrollToItem(0)
+    }
 
-    LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { Title(saleHeadline(sale)) }
+    LazyColumn(
+        state = receiptList,
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        item {
+            val colors = MaterialTheme.colorScheme
+            val accent = when {
+                sale.status == "paid_pey" || (sale.status == "paid_cash" && !sale.pendingServerSync) -> Green
+                sale.pendingServerSync || sale.status in setOf("pending", "por_conciliar", "expired") -> Amber
+                sale.status == "failed" -> colors.error
+                else -> colors.primary
+            }
+            val icon = when {
+                sale.status == "paid_pey" || (sale.status == "paid_cash" && !sale.pendingServerSync) -> Icons.Outlined.CheckCircle
+                sale.pendingServerSync || sale.status in setOf("pending", "por_conciliar", "expired") -> Icons.Outlined.Schedule
+                sale.status == "failed" || sale.status == "canceled" -> Icons.Outlined.Info
+                else -> Icons.AutoMirrored.Outlined.ReceiptLong
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                shape = RoundedCornerShape(18.dp),
+                color = accent.copy(alpha = .09f).compositeOver(Color.White),
+                contentColor = colors.onSurface,
+                border = BorderStroke(1.dp, colors.outlineVariant),
+            ) {
+                Column(
+                    Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(icon, null, Modifier.size(32.dp), tint = accent)
+                    Text(saleHeadline(sale), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    if (sale.paymentMethod == PAYMENT_PEY && sale.status == "pending") {
+                        Text("Espera la confirmación antes de entregar la compra.", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        }
         item {
             Panel {
-                if (settled) {
-                    Icon(
-                        Icons.Outlined.CheckCircle, null,
-                        Modifier.size(84.dp).align(Alignment.CenterHorizontally),
-                        tint = if (sale.pendingServerSync) Amber else Green,
-                    )
-                }
                 val displayCents = if (sale.paymentMethod == PAYMENT_PEY) sale.chargedCents else sale.totalCents
                 Text(
                     when {
                         settled && sale.paymentMethod == PAYMENT_PEY -> "Monto recibido"
+                        sale.status == "credit" -> "Importe fiado"
                         settled -> "Total cobrado"
                         sale.paymentMethod == PAYMENT_PEY -> "Monto a cobrar"
                         else -> "Total de la venta"
@@ -747,11 +841,12 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                     textAlign = TextAlign.Center,
                 )
                 HorizontalDivider()
-                InfoRow("Forma de pago", methodLabel(sale.paymentMethod))
-                InfoRow("Estado", saleStatusLabel(sale))
+                ReceiptInfoRow("Forma de pago", methodLabel(sale.paymentMethod))
+                ReceiptInfoRow("Estado", saleStatusLabel(sale))
                 if (sale.paymentMethod == PAYMENT_PEY && sale.chargedCents > 0 && sale.chargedCents != sale.totalCents) {
                     Text(
-                        "Modo demo: se cobra ${money(sale.chargedCents)} MXN",
+                        if (s.simulated) "Monto simulado: ${money(sale.chargedCents)} MXN"
+                        else "Modo demo: se cobra ${money(sale.chargedCents)} MXN",
                         fontWeight = FontWeight.Bold,
                         color = Amber,
                         fontSize = 13.sp,
@@ -770,7 +865,7 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                     Text("Efectivo", fontWeight = FontWeight.Bold)
                     val received = sale.cashReceivedCents ?: sale.totalCents
                     val change = sale.changeCents ?: (received - sale.totalCents)
-                    InfoRow("Recibido", money(received))
+                    ReceiptInfoRow("Recibido", money(received))
                     Text(
                         "Cambio: ${money(change)}",
                         fontSize = 26.sp,
@@ -778,10 +873,10 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
                         color = Green,
                     )
                     MutedText(
-                        if (sale.pendingServerSync) {
-                            "Cobro registrado en este teléfono. Pendiente de sincronizar con el servidor. No se consultó PEY."
-                        } else {
-                            "Cobro final registrado por el servidor. No se consultó PEY."
+                        when {
+                            s.simulated -> "Venta de práctica guardada. No hubo pago real."
+                            sale.pendingServerSync -> "Cobro registrado en este teléfono. Pendiente de sincronizar con el servidor. No se consultó PEY."
+                            else -> "Cobro final registrado por el servidor. No se consultó PEY."
                         },
                         12,
                     )
@@ -792,8 +887,8 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
             item {
                 Panel {
                     Text("Crédito del cliente", fontWeight = FontWeight.Bold)
-                    InfoRow("Cliente", sale.customerName ?: "Cliente #${sale.customerId ?: 0}")
-                    InfoRow(
+                    ReceiptInfoRow("Cliente", sale.customerName ?: "Cliente #${sale.customerId ?: 0}")
+                    ReceiptInfoRow(
                         "Saldo después de la venta",
                         sale.customerBalanceCents?.let { money(it) } ?: "Consultando en el servidor…",
                         strong = true,
@@ -839,7 +934,8 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
             item {
                 Text(
                     when (sale.status) {
-                        "paid_pey" -> "Pago confirmado por el servidor con PEY."
+                        "paid_pey" -> if (s.simulated) "Confirmación simulada. No hubo pago."
+                        else "Pago confirmado por el servidor con PEY."
                         "por_conciliar" -> "El pago está por conciliar. Consultaremos de nuevo; no vuelvas a cobrar."
                         "failed" -> "PEY rechazó el cobro. No se generó un pago."
                         "canceled" -> "La venta fue cancelada."
@@ -919,9 +1015,23 @@ internal fun SaleScreen(s: ShopState, vm: ShopViewModel) {
     }
 }
 
+@Composable
+private fun ReceiptInfoRow(label: String, value: String, strong: Boolean = false) {
+    if (LocalDensity.current.fontScale < 1.5f) {
+        InfoRow(label, value, strong)
+    } else {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, color = Muted, fontSize = 14.sp)
+            Text(value, fontSize = 14.sp, fontWeight = if (strong) FontWeight.Bold else FontWeight.SemiBold)
+        }
+    }
+}
+
 private fun saleHeadline(sale: Sale): String = when (sale.status) {
     "paid_cash" -> if (sale.pendingServerSync) "Venta guardada en el teléfono" else "Cobro en efectivo registrado"
-    "paid_pey" -> "¡Pago PEY confirmado!"
+    "paid_pey" -> "Pago CoDi confirmado"
+    "pending" -> "CoDi pendiente de pago"
+    "expired" -> "Cobro CoDi vencido"
     "credit" -> "Fiado registrado"
     "failed" -> "El pago no se completó"
     "canceled" -> "Venta cancelada"

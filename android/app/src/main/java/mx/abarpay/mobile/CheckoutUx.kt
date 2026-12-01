@@ -12,6 +12,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,6 +39,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -54,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -179,6 +183,7 @@ internal fun UndoAddBar(productName: String?, onUndo: () -> Unit) {
 }
 
 /** Fila escaneable del catálogo: miniatura, precio, existencias, stepper y presets. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CatalogProductRow(
     product: Product,
@@ -229,51 +234,39 @@ internal fun CatalogProductRow(
                     background = if (inCart) SoftViolet else Lavender,
                 )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            product.name,
-                            Modifier.weight(1f),
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            money(product.priceCents),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            textAlign = TextAlign.End,
-                        )
-                    }
+                    Text(
+                        product.name,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp,
+                    )
+                    Text(money(product.priceCents), fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     Text(
                         unitLabel(product.unit) + " · " + product.availableLabel +
                             if (product.isLowStock) " · " + COPY_LOW_STOCK else "",
                         color = if (product.isLowStock) Amber else Muted,
                         fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilledTonalIconButton(
                     onClick = onRemove,
                     enabled = inCart && !busy,
-                    modifier = Modifier.size(46.dp),
+                    modifier = Modifier.size(48.dp),
                 ) { Icon(Icons.Outlined.Remove, "Quitar ${product.name}", Modifier.size(22.dp)) }
                 QuantityPill(product = product, qtyMilli = qtyMilli, onClick = onOpenQuantity)
                 FilledTonalIconButton(
                     onClick = onAdd,
                     enabled = !busy,
-                    modifier = Modifier.size(46.dp),
+                    modifier = Modifier.size(48.dp),
                 ) { Icon(Icons.Outlined.Add, "Agregar ${product.name}", Modifier.size(22.dp)) }
                 if (inCart) {
                     Icon(Icons.Outlined.Check, "En el carrito", Modifier.size(20.dp), tint = Violet)
                 }
-                Spacer(Modifier.weight(1f))
                 if (inCart) {
                     Text(
                         money(lineTotalCents(product.priceCents, qtyMilli)),
@@ -346,46 +339,40 @@ internal fun CartActionBar(
     onVerCarrito: () -> Unit,
     onCobrar: () -> Unit,
 ) {
-    Surface(tonalElevation = 6.dp) {
+    Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 6.dp) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("🛒", fontSize = 20.sp)
-                AnimatedContent(targetState = itemCount, label = "conteo-carrito") { count ->
-                    Text(
-                        if (count == 1) "1 producto" else "$count productos",
-                        color = Muted,
-                        fontSize = 13.sp,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                AnimatedContent(targetState = total, label = "total-carrito") { value ->
-                    Text(money(value), fontWeight = FontWeight.Bold, fontSize = 24.sp)
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
+                TextButton(
                     onClick = onVerCarrito,
                     enabled = itemCount > 0,
-                    modifier = Modifier.weight(1f).heightIn(min = 50.dp).testTag("ver-carrito"),
-                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.weight(1f).testTag("ver-carrito"),
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 6.dp),
                 ) {
-                    Icon(Icons.Outlined.ShoppingCart, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Ver carrito")
+                    Text(
+                        if (itemCount == 1) "1 producto" else "$itemCount productos",
+                        modifier = Modifier.semantics { contentDescription = "Ver carrito, $itemCount productos" },
+                    )
                 }
-                Button(
-                    onClick = onCobrar,
-                    enabled = itemCount > 0,
-                    modifier = Modifier.weight(1f).heightIn(min = 52.dp).testTag("abrir-pago"),
-                    shape = RoundedCornerShape(16.dp),
-                ) { Text("Cobrar") }
+                Text(
+                    money(total),
+                    modifier = Modifier.weight(1f),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 24.sp,
+                    textAlign = TextAlign.End,
+                )
             }
+            Button(
+                onClick = onCobrar,
+                enabled = itemCount > 0,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("abrir-pago"),
+                shape = RoundedCornerShape(14.dp),
+            ) { Text("Elegir forma de pago", textAlign = TextAlign.Center) }
         }
     }
 }

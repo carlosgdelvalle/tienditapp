@@ -1,0 +1,8 @@
+# 2026-12-01 00:57 · Android · Rediseño de Cobrar y comprobante
+
+- **Qué cambió:** La búsqueda y las opciones de escanear y dictar quedan arriba. Se simplificaron los filtros y se dejó el total fijo junto a la acción «Elegir forma de pago». Efectivo, CoDi y fiado se seleccionan en filas con texto y estado accesible.
+- **Por qué:** Facilitar la venta desde el mostrador y distinguir la espera de CoDi de una confirmación antes de entregar la compra.
+- **Estados y comprobante:** «CoDi pendiente de pago» encabeza la espera. «Pago CoDi confirmado» vuelve a quedar a la vista al recibir el estado correspondiente. La pantalla permite compartir el comprobante una vez asentada la venta. A escala grande, las etiquetas y sus valores se apilan y el detalle se puede desplazar.
+- **Evidencia:** Samsung Galaxy A16 con Android 16, APK debug aislado y datos SIMULADOS. Se recorrió CoDi hasta el comprobante al 100 % y al 200 %, incluida la transición automática a confirmado, la lectura del monto y los controles de compartir y cerrar al 200 %. Compilaron debug y release. Pasaron 184 pruebas de Android antes del último ajuste de presentación del comprobante y 14 focalizadas en la revisión final.
+- **Límites:** Se simuló la confirmación, sin pagos reales ni envío de comprobantes. La caja vinculada a PostgreSQL usa su pantalla de efectivo independiente. El cambio se conserva en una rama local.
+- **Efectivo y fiado al 200 %:** El Samsung mostró $2.00 de cambio en una venta simulada de $18.00 con $20.00 recibidos. Una segunda venta quedó registrada como fiado. Se restauró la escala inicial del teléfono al 100 %.

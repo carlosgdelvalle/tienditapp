@@ -117,11 +117,13 @@ class MobileFlowTest {
         compose.onNodeWithTag("abrir-pago").performClick()
         compose.onNodeWithTag("pago-pey").performClick()
         compose.onNodeWithText("Generar QR PEY").performScrollTo().performClick()
-        scrollTo("Cobro con PEY").assertIsDisplayed()
+        scrollTo("CoDi pendiente de pago").assertIsDisplayed()
+        compose.onNodeWithTag("compartir-comprobante").assertDoesNotExist()
         screenshot("05-pey-pendiente")
         scrollTo("SIMULADO · Este símbolo no sirve para pagar").assertIsDisplayed()
         scrollTo("Simular confirmación · sin dinero").performClick()
-        scrollTo("¡Pago PEY confirmado!").assertIsDisplayed()
+        compose.onNodeWithText("Pago CoDi confirmado").assertIsDisplayed()
+        scrollTo("Compartir comprobante").assertIsDisplayed()
         screenshot("06-pey-confirmado")
     }
 
@@ -159,9 +161,9 @@ class MobileFlowTest {
     @Test fun voiceAndBarcodeEntriesAreExposedWithoutCloudDependencies() {
         login()
         compose.openDemoCheckout()
-        compose.onNodeWithContentDescription("Dictar venta").assertIsDisplayed()
-        compose.onNodeWithText("Escanear código").assertIsDisplayed()
-        compose.onNodeWithText("Escribir venta o código").performClick()
-        compose.onNodeWithText("O escribe el código").assertIsDisplayed()
+        scrollTo("Dictar").assertIsDisplayed()
+        scrollTo("Escanear código").assertIsDisplayed()
+        scrollTo("Escribir venta o código").performClick()
+        scrollTo("O escribe el código").assertIsDisplayed()
     }
 }
