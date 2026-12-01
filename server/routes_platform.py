@@ -579,6 +579,32 @@ def register(app: Any) -> None:
             raise auth_error(error) from error
         return JSONResponse(content={"staff": staff.payload()})
 
+    @api.get("/management/tenants")
+    def management_tenants(request: Request, q: str = "", offset: int = 0) -> JSONResponse:
+        _require_staff(request, store, set(SUPER_ROLES) | {"operations"})
+        pool = getattr(request.app.state, "pool", None)
+        if pool is None:
+            raise HTTPException(404, "Management requiere PostgreSQL.")
+        if not 0 <= offset <= 10000 or len(q) > 120:
+            raise HTTPException(422, "Revisa la búsqueda e intenta de nuevo.")
+        pattern = q.strip()
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """SELECT id, name, status, timezone, owner_auth.tenant_owner_enrolled(id) FROM tenants
+                   WHERE strpos(lower(name), lower(%s)) > 0 OR id::text = %s
+                       OR %s = ''
+                   ORDER BY lower(name), id LIMIT 51 OFFSET %s""",
+                (pattern, pattern, pattern, offset),
+            ).fetchall()
+        return JSONResponse(content={
+            "items": [
+                {"id": str(tenant), "name": name, "status": status, "timezone": timezone,
+                 "codiConfigured": tenant in request.app.state.codi_active, "ownerEnrolled": enrolled}
+                for tenant, name, status, timezone, enrolled in rows[:50]
+            ],
+            "hasMore": len(rows) > 50,
+        }, headers={"Cache-Control": "no-store"})
+
     # -- catalog and sections -------------------------------------------
     @api.get("/meta")
     def platform_meta() -> JSONResponse:

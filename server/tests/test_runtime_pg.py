@@ -174,6 +174,7 @@ def _apply_migrations(dsn: str) -> None:
                 "010_managed_pg.sql",
                 "011_pg_landing.sql",
                 "012_private_owner_enrollment.sql",
+                "013_console_parity.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1305,3 +1306,162 @@ def test_private_owner_enrollment_consumes_code_and_recovers_device(migrated_dsn
         memberships = client.get("/api/me/memberships", headers=headers).json()["items"]
         assert [(m["tenantId"], m["role"]) for m in memberships] == [(str(tenant), "owner")]
         assert client.post("/api/signup", headers=headers, json={"name": "QA", "storeName": "Otra"}).status_code == 403
+
+
+def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, pg_cluster, tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    import psycopg
+
+    from server.pey import PeyClient
+    from server.tests.conftest import TEST_SECRET, sign_webhook
+
+    webhook_secret = "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
+    fixtures = []
+    app_keys = {}
+    for label in ("Aurora", "Beta"):
+        owner_code = secrets.token_urlsafe(32)
+        configuration = uuid.uuid4()
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            tenant, _, owner = conn.execute(
+                "SELECT * FROM signup_tenant('phone',%s,'',%s,%s,%s,%s,'America/Mexico_City')",
+                (str(uuid.uuid4()), label, uuid.uuid4().hex, label, label),
+            ).fetchone()
+            conn.execute(
+                """INSERT INTO owner_auth.private_enrollments(code_hash,user_id,expires_at)
+                   VALUES (%s,%s,now()+interval '10 minutes')""",
+                (sha256(owner_code.encode()).hexdigest(), owner),
+            )
+            product = conn.execute(
+                """INSERT INTO products(tenant_id,name,unit,price_cents,stock_milli)
+                   VALUES (%s,%s,'pieza',1800,5000) RETURNING id""", (tenant, label),
+            ).fetchone()[0]
+        fixtures.append((str(tenant), str(configuration), str(product), owner_code))
+        app_keys[label] = []
+    staff_password = secrets.token_urlsafe(20)
+    monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_EMAIL", "staff@example.test")
+    monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_PASSWORD", staff_password)
+
+    def provider(key):
+        label = key.removeprefix("SIMULADO-")
+        def receive(request):
+            app_keys[label].append(json.loads(request.content))
+            return httpx.Response(201, json={"id": f"QR-{label}-{len(app_keys[label])}", "qrImage": "YWJj"})
+        return PeyClient(key, transport=httpx.MockTransport(receive))
+
+    monkeypatch.setattr("server.runtime.PeyClient", provider)
+    mappings = [
+        {"tenantId": tenant, "id": config, "apiKey": "SIMULADO-" + label, "webhookSecret": secret}
+        for (tenant, config, _, _), label, secret in zip(fixtures, ("Aurora", "Beta"), (TEST_SECRET, webhook_secret))
+    ]
+    app = create_production_app(env={
+        **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
+        "ABARPAY_PG_CODI_CONFIGURATIONS": json.dumps(mappings),
+        "ABARPAY_PLATFORM_DB": str(tmp_path / "platform.db"),
+    })
+
+    def signed_enrollment(client, role, code):
+        key, public = _make_device_key()
+        device = str(uuid.uuid4())
+        digest = sha256(code.encode()).hexdigest()
+        path = "/api/auth/owner/private/redeem" if role == "owner" else "/api/employee-enrollment/redeem"
+        body = {"deviceId": device, "publicKey": public, "enrollmentCode": code,
+                "signature": sign_device(key, f"abarpay-{role}-private:{device}:{digest}")}
+        response = client.post(path, json=body)
+        return response, key, device, body
+
+    invite_path = "/api/employee-enrollment/invitations"
+    with (TestClient(app, base_url="https://testserver") as a,
+          TestClient(app, base_url="https://testserver") as b,
+          TestClient(app, base_url="https://testserver") as employee,
+          TestClient(app, base_url="https://testserver") as staff):
+        browser_owners = []
+        for client, (tenant, _, _, code) in zip((a, b), fixtures):
+            session, key, device, _ = signed_enrollment(client, "owner", code)
+            assert session.status_code == 200, session.text
+            auth = {"Authorization": "Bearer " + session.json()["accessToken"]}
+            challenge = client.post("/api/auth/challenge", json={"intent": "browser_login"})
+            qr = parse_qr(challenge.json()["qr"])
+            message = NL.join([qr["id"], qr["nonce"], str(qr["exp"]), qr["intent"], tenant])
+            approved = client.post(f"/api/auth/challenge/{qr['id']}/approve", headers=auth, json={
+                "deviceSignature": sign_device(key, message), "deviceId": device, "code": qr["code"], "tenantId": tenant,
+            })
+            assert approved.status_code == 200, approved.text
+            confirmed = client.post(f"/api/auth/challenge/{qr['id']}/exchange")
+            assert confirmed.status_code == 200, confirmed.text
+            browser_owners.append((auth, {"X-CSRF-Token": confirmed.json()["csrfToken"]}))
+
+        _, a_csrf = browser_owners[0]
+        _, b_csrf = browser_owners[1]
+        invitation = a.post(invite_path, headers=a_csrf, json={"name": "Empleado A", "canSell": True})
+        assert invitation.status_code == 201, invitation.text
+        invite = invitation.json()
+        assert b.get(invite_path).json() == {"items": []}
+        assert b.delete(invite_path + "/" + invite["id"], headers=b_csrf).status_code == 404
+        assert employee.post("/api/employee-enrollment/preview", json={
+            "enrollmentCode": invite["token"],
+        }).json()["private"]
+        joined, _, _, redeem_body = signed_enrollment(employee, "employee", invite["token"])
+        assert joined.status_code == 200, joined.text
+        assert employee.post("/api/employee-enrollment/redeem", json=redeem_body).status_code == 200
+        assert signed_enrollment(employee, "employee", invite["token"])[0].status_code == 401
+        employee_auth = {"Authorization": "Bearer " + joined.json()["accessToken"]}
+        memberships = employee.get("/api/me/memberships", headers=employee_auth).json()["items"]
+        assert [(m["tenantId"], m["role"], m["canSell"]) for m in memberships] == [(fixtures[0][0], "employee", True)]
+        assert a.get(invite_path).json()["items"][0]["status"] == "accepted"
+        other = b.post(invite_path, headers=b_csrf, json={"name": "Revocado"}).json()
+        assert b.delete(invite_path + "/" + other["id"], headers=b_csrf).status_code == 200
+        assert signed_enrollment(employee, "employee", other["token"])[0].status_code == 401
+
+        beta_invite = b.post(invite_path, headers=b_csrf, json={"name": "Empleado B", "canSell": True}).json()
+        beta_join, _, _, _ = signed_enrollment(employee, "employee", beta_invite["token"])
+        assert beta_join.status_code == 200
+        beta_auth = {"Authorization": "Bearer " + beta_join.json()["accessToken"]}
+        beta_memberships = employee.get("/api/me/memberships", headers=beta_auth).json()["items"]
+        assert [m["tenantId"] for m in beta_memberships] == [fixtures[1][0]]
+        assert employee.get(f"/api/owner/pos/{fixtures[0][0]}/codi", headers=beta_auth).status_code == 403
+
+        charges = []
+        for client, auth, (tenant, _, product, _) in zip((a, b), (employee_auth, beta_auth), fixtures):
+            path = f"/api/owner/pos/{tenant}/codi"
+            response = client.post(path, headers={**auth, "Idempotency-Key": str(uuid.uuid4())}, json={
+                "items": [{"productId": product, "qtyMilli": 1000}], "expectedTotalCents": 1800,
+            })
+            assert response.status_code == 200, response.text
+            charges.append(response.json())
+        assert set(app_keys) == {"Aurora", "Beta"} and all(len(v) == 1 for v in app_keys.values())
+        assert all("bankAccountId" not in requests[0] for requests in app_keys.values())
+
+        def webhook(qr, index, secret, event):
+            payload, headers = sign_webhook({
+                "type": "codi.qr.payment_received", "codiQrId": qr,
+                "transactionId": "test-tx-" + str(index), "amount": 0.01,
+            }, event, secret=secret)
+            return staff.post("/webhooks/pey/" + fixtures[index][1], content=payload, headers=headers)
+
+        assert webhook(charges[0]["qrId"], 1, TEST_SECRET, "wrong-key").status_code == 401
+        assert webhook(charges[0]["qrId"], 1, webhook_secret, "wrong-tenant").status_code == 404
+        assert webhook(charges[0]["qrId"], 0, TEST_SECRET, "correct-a").json()["outcome"] == "applied"
+        assert webhook(charges[0]["qrId"], 0, TEST_SECRET, "correct-a").json()["outcome"] == "duplicate"
+        assert a.get("/api/owner/overview").json()["codiCollectedCents"] == 1
+        beta_pending = b.get("/api/owner/overview").json()
+        assert (beta_pending["codiCollectedCents"], beta_pending["codiPendingCount"]) == (0, 1)
+        assert webhook(charges[1]["qrId"], 1, webhook_secret, "correct-b").json()["outcome"] == "applied"
+        assert b.get("/api/owner/overview").json()["codiCollectedCents"] == 1
+
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            for tenant, _, product, _ in fixtures:
+                assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (4000,)
+                assert conn.execute("SELECT count(*) FROM payments WHERE tenant_id=%s AND applied", (tenant,)).fetchone() == (1,)
+
+        mgmt = "/api/platform/management/tenants"
+        assert a.get(mgmt).status_code == 401
+        login = staff.post("/api/platform/auth/login", json={"email": "staff@example.test", "password": staff_password})
+        assert login.status_code == 200, login.text
+        updated = staff.post("/api/platform/auth/password", json={
+            "currentPassword": staff_password, "newPassword": secrets.token_urlsafe(24),
+        })
+        assert updated.status_code == 200, updated.text
+        directory = staff.get(mgmt).json()["items"]
+        assert all(any(item["id"] == row[0] and item["codiConfigured"] and item["ownerEnrolled"] for item in directory) for row in fixtures)
+        assert staff.get(mgmt, params={"q": fixtures[1][0]}).json()["items"][0]["id"] == fixtures[1][0]

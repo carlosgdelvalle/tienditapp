@@ -24,7 +24,9 @@ internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
         .followRedirects(false).followSslRedirects(false).build()
 
     suspend fun invitation(token: String): JSONObject =
-        request(invitePath(token), authenticated = false)
+        if (token.startsWith("private_")) request(
+            "/api/employee-enrollment/preview", JSONObject().put("enrollmentCode", token), authenticated = false,
+        ) else request(invitePath(token), authenticated = false)
 
     suspend fun accept(token: String, name: String): JSONObject =
         request(invitePath(token) + "/accept", JSONObject().put("name", name))

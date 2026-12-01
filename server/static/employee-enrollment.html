@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Únete a tu tienda · Abarpay</title>
+<main>
+  <h1>Únete a tu tienda</h1>
+  <p>Abre este enlace en el Android que usarás en la tienda.</p>
+  <p><a id="join" hidden>Abrir Abarpay</a></p>
+  <p id="missing" hidden>Pide a tu tienda otro enlace de invitación.</p>
+</main>
+<script>
+  const code = location.hash.slice(1);
+  if (/^private_[A-Za-z0-9_-]{43}$/.test(code)) {
+    const join = document.getElementById('join');
+    join.href = 'abarpay://equipo/' + code;
+    join.hidden = false;
+    history.replaceState(null, '', location.pathname);
+  } else {
+    document.getElementById('missing').hidden = false;
+  }
+</script>
+</html>

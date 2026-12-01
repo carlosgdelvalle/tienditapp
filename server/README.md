@@ -29,7 +29,7 @@ La consola SQLite usa PIN compartido y `X-Owner-Pin`; los headers de empleado/pl
 
 ## Runtime PostgreSQL
 
-Aplicar `migrations/001_schema.sql` y las migraciones 003 a 012 en orden como propietario del esquema. La 002 solo carga el conjunto de pruebas. Proporcionar un DSN de servicio restringido:
+Aplicar `migrations/001_schema.sql` y las migraciones 003 a 013 en orden como propietario del esquema. La 002 solo carga el conjunto de pruebas. Proporcionar un DSN de servicio restringido:
 
 ```bash
 ABARPAY_RUNTIME=production MODO_DEMO=false ABARPAY_PG_DSN='<dsn>' \

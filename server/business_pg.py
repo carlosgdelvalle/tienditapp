@@ -273,15 +273,33 @@ class PostgresBusinessStore:
             today = datetime.now(local_zone).date()
             beginning = datetime.combine(today, time.min, local_zone)
             end = datetime.combine(today + timedelta(days=1), time.min, local_zone)
-            count, amount = conn.execute(
-                """SELECT count(*), coalesce(sum(total_cents), 0) FROM sales
-                   WHERE status = 'paid_cash' AND created_at >= %s AND created_at < %s""",
+            count, amount, codi_count, codi_amount = conn.execute(
+                """SELECT count(*) FILTER (WHERE status = 'paid_cash'),
+                          coalesce(sum(charged_cents) FILTER (WHERE status = 'paid_cash'), 0),
+                          count(*) FILTER (WHERE status = 'paid_pey'),
+                          coalesce(sum(charged_cents) FILTER (WHERE status = 'paid_pey'), 0)
+                   FROM sales WHERE coalesce(paid_at, occurred_at, created_at) >= %s
+                                AND coalesce(paid_at, occurred_at, created_at) < %s
+                                AND status IN ('paid_cash', 'paid_pey')""", (beginning, end),
+            ).fetchone()
+            pending, review = conn.execute(
+                """SELECT count(*) FILTER (WHERE status IN ('pending', 'creating_qr') AND expires_at > now()),
+                          count(*) FILTER (WHERE status = 'por_conciliar')
+                   FROM sales WHERE payment_method = 'pey' AND created_at >= %s AND created_at < %s""",
                 (beginning, end),
+            ).fetchone()
+            credit, repayments = conn.execute(
+                """SELECT coalesce(sum(amount_cents) FILTER (WHERE kind = 'charge'), 0),
+                          coalesce(sum(amount_cents) FILTER (WHERE kind = 'payment'), 0)
+                   FROM fiado_entries WHERE created_at >= %s AND created_at < %s""", (beginning, end),
             ).fetchone()
             catalog_count = conn.execute("SELECT count(*) FROM products").fetchone()[0]
         return {
             "date": today.isoformat(), "timezone": local_zone.key, "cashSaleCount": count,
             "cashSalesCents": amount, "productCount": catalog_count,
+            "codiSaleCount": codi_count, "codiCollectedCents": codi_amount,
+            "codiPendingCount": pending, "codiReviewCount": review,
+            "fiadoChargedCents": credit, "fiadoRepaidCents": repayments,
         }
 
     def list_sales(self, tenant_id: str, limit: int, offset: int) -> dict[str, Any]:

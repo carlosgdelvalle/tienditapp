@@ -1,7 +1,8 @@
-"""CoDi for one explicitly configured PostgreSQL demo store."""
+"""Tenant and credential scoped CoDi checkout for PostgreSQL demo stores."""
 
 import json
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from uuid import UUID, uuid5
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -15,12 +16,20 @@ from .business_pg import PG_INT_MAX, _require_mobile_cash_actor, _sale_dict
 from .db_pg import set_tenant_context
 from .parser import line_total_cents
 from .payments import apply_payment_pg
-from .pey import PeyError, PeyTimeout, payload_cents, verify_webhook
+from .pey import PeyClient, PeyError, PeyTimeout, payload_cents, verify_webhook
 
 router = APIRouter()
 BASE = "/api/owner/pos/{tenant_id}/codi"
 # PEY requires at least 360 seconds for an expiring QR.
 EXPIRATION_SECONDS = 360
+
+
+@dataclass(frozen=True)
+class CodiConfiguration:
+    tenant: UUID
+    id: UUID | None
+    provider: PeyClient = field(repr=False)
+    secret: str = field(repr=False)
 
 
 class Line(BaseModel):
@@ -42,7 +51,7 @@ def transaction(request, tenant, actor=None):
 
 
 def configured(request, tenant):
-    return request.app.state.codi_tenant == tenant and request.app.state.codi_provider is not None
+    return tenant in request.app.state.codi_active
 
 
 def read_sale(cur, sale_id, actor):
@@ -87,6 +96,7 @@ def create_charge(
 ):
     if not configured(request, tenant_id):
         raise HTTPException(404, "CoDi no está disponible para esta tienda.")
+    config = request.app.state.codi_active[tenant_id]
     user = actor.user.id
     sale_id = uuid5(tenant_id, f"codi:{user}:{key}")
     quantities = {}
@@ -136,9 +146,9 @@ def create_charge(
             raise HTTPException(409, "El precio cambió. Actualiza el catálogo antes de cobrar.")
         cur.execute(
             """INSERT INTO sales (id, tenant_id, store_id, employee_id, status, payment_method,
-                                  total_cents, charged_cents, pey_intent, expires_at)
-               VALUES (%s, %s, %s, %s, 'creating_qr', 'pey', %s, 1, %s, now() + %s * interval '1 second')""",
-            (sale_id, tenant_id, store["id"], user, total, Jsonb(intent), EXPIRATION_SECONDS),
+                                  total_cents, charged_cents, pey_configuration_id, pey_intent, expires_at)
+               VALUES (%s, %s, %s, %s, 'creating_qr', 'pey', %s, 1, %s, %s, now() + %s * interval '1 second')""",
+            (sale_id, tenant_id, store["id"], user, total, config.id, Jsonb(intent), EXPIRATION_SECONDS),
         )
         cur.executemany(
             """INSERT INTO sale_items (tenant_id, sale_id, product_id, name, unit, qty_milli,
@@ -150,7 +160,7 @@ def create_charge(
 
     qr_id, image = None, ""
     try:
-        qr_id, image = qr_fields(request.app.state.codi_provider.create_qr(
+        qr_id, image = qr_fields(config.provider.create_qr(
             amount_cents=1, concept=f"Abarpay {sale_id}", expiration_sec=EXPIRATION_SECONDS,
             sale_id=str(sale_id),
         ))
@@ -183,11 +193,11 @@ def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
                RETURNING id""", (sale_id,),
         )
         poll = cur.fetchone() is not None
-    provider = request.app.state.codi_provider
+    config = request.app.state.codi_configurations.get(sale["pey_configuration_id"])
     reconciled = False
-    if poll and configured(request, tenant_id):
+    if poll and config is not None and config.tenant == tenant_id:
         try:
-            items = provider.qr_transactions(sale["pey_qr_id"])
+            items = config.provider.qr_transactions(sale["pey_qr_id"])
             reconciled = True
         except (PeyError, PeyTimeout):
             items = []
@@ -213,8 +223,8 @@ def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
         return serialize(cur, read_sale(cur, sale_id, user))
 
 
-def process_webhook(request, webhook_id, qr, tx, amount, bank):
-    tenant = request.app.state.codi_tenant
+def process_webhook(request, config, webhook_id, qr, tx, amount, bank):
+    tenant = config.tenant
     with transaction(request, tenant) as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"pey-webhook:{webhook_id}",))
         cur.execute("SELECT outcome FROM webhook_events WHERE webhook_id = %s", (webhook_id,))
@@ -222,8 +232,9 @@ def process_webhook(request, webhook_id, qr, tx, amount, bank):
             return {"ok": True, "outcome": "duplicate"}
         cur.execute(
             """SELECT id FROM sales WHERE pey_qr_id = %s AND payment_method = 'pey'
+               AND pey_configuration_id IS NOT DISTINCT FROM %s::uuid
                AND (pey_bank_account_id IS NULL OR pey_bank_account_id = %s)""",
-            (qr, bank),
+            (qr, config.id, bank),
         )
         sale = cur.fetchone()
         if sale is None:
@@ -237,9 +248,10 @@ def process_webhook(request, webhook_id, qr, tx, amount, bank):
 
 @router.post("/webhooks/pey")
 @router.post("/api/webhooks/pey", include_in_schema=False)
-async def webhook(request: Request):
-    secret = request.app.state.codi_secret
-    if not secret or not request.app.state.codi_tenant:
+@router.post("/webhooks/pey/{config_id}")
+async def webhook(request: Request, config_id: UUID | None = None):
+    config = request.app.state.codi_configurations.get(config_id)
+    if config is None:
         raise HTTPException(503, "CoDi no configurado.")
     body = bytearray()
     async for chunk in request.stream():
@@ -247,7 +259,7 @@ async def webhook(request: Request):
         if len(body) > 65536:
             raise HTTPException(413, "Evento demasiado grande.")
     raw = bytes(body)
-    if not verify_webhook(request.headers, raw, secret):
+    if not verify_webhook(request.headers, raw, config.secret):
         raise HTTPException(401, "Firma inválida.")
     try:
         event = json.loads(raw)
@@ -265,4 +277,4 @@ async def webhook(request: Request):
             or (bank is not None and (not isinstance(bank, str) or not 0 < len(bank) <= 120))
             or amount is None or not 0 < amount <= PG_INT_MAX):
         raise HTTPException(400, "Evento inválido.")
-    return await run_in_threadpool(process_webhook, request, webhook_id, qr, tx, amount, bank)
+    return await run_in_threadpool(process_webhook, request, config, webhook_id, qr, tx, amount, bank)

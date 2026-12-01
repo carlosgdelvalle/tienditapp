@@ -30,7 +30,7 @@ Hay dos consolas independientes: `/console` para la administración de cada come
 | `COOKIE_SAMESITE` | `lax` |
 | `PUBLIC_BASE_URL` | `https://<servicio-staging>.onrender.com` |
 
-No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 012, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 013, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
 
 ## CoDi en el demo PostgreSQL
 
@@ -106,3 +106,11 @@ Configurar `ABARPAY_OWNER_SMS_PROVIDER=private` y aplicar la migración 012. Est
 Generar 32 bytes aleatorios en base64url sin relleno y entregar el código al dueño por un canal privado. Guardar solo su SHA-256 (hexadecimal), el UUID del usuario preasignado y un vencimiento breve en `owner_auth.private_enrollments`. El dueño abre **Consola → Entrar a mi tienda** en el Android configurado para este servicio y escribe el código. El intercambio verifica la firma del dispositivo y consume el código en la misma transacción que la vinculación. No publicar el código ni guardarlo en logs.
 
 En el primer arranque de Render, `python -m server.render_cutover` crea en el disco una copia consistente de SQLite y verifica su integridad. El archivo comercial histórico y la copia del personal viven en rutas separadas. Si existe un QR SQLite activo, el arranque se detiene para que se pueda conciliar con el runtime anterior.
+
+
+## Cierre, Equipo y Management
+
+- Aplicar la migración 013. El cierre usa la zona horaria del comercio y el importe cobrado para CoDi confirmado. Pendientes y por conciliar tienen sus propios contadores.
+- Con el modo privado, Equipo emite enlaces de un solo uso con permisos y vencimiento de 24 horas. Android debe incluir el flujo de inscripción privada de empleados. Pegar el enlace solo en el canal privado seleccionado por el dueño.
+- Para los comercios adicionales, guardar `ABARPAY_PG_CODI_CONFIGURATIONS` en el entorno secreto de Render como arreglo JSON. Cada objeto tiene `tenantId`, `id` (UUID de versión), `apiKey`, `webhookSecret` y `active` (opcional, por defecto true). Configurar `/webhooks/pey/<id>` en PEY. Mantener las versiones anteriores con `active=false` mientras se pueden liquidar sus QR. La configuración CDV inicial conserva la ruta `/webhooks/pey`; dejarla disponible junto con sus credenciales durante la transición.
+- En `/platform`, Management ofrece un directorio real y de solo lectura para propietario, administrador y operaciones. Muestra el estado actual del comercio, vinculación del dueño y configuración de CoDi. Los demás paneles internos conservan sus datos SIMULADOS.

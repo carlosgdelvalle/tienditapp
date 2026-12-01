@@ -95,7 +95,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql
           pg_config --bindir >> "$GITHUB_PATH"
-      - name: Aplicar migraciones 001-012
+      - name: Aplicar migraciones 001-013
         env:
           PGPASSWORD: postgres
         run: |
@@ -111,6 +111,7 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/010_managed_pg.sql
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/011_pg_landing.sql
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/012_private_owner_enrollment.sql
+          psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/013_console_parity.sql
       - name: Instalar dependencias del servidor
         run: |
           python -m venv .venv

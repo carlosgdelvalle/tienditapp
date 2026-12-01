@@ -154,12 +154,17 @@
     </nav>
     <div id="view-inicio" class="stack" hidden>
       <section aria-labelledby="home-title">
-        <h2 id="home-title">Inicio</h2>
+        <h2 id="home-title">Cierre del día</h2>
         <p class="status" id="overview-status" role="status"></p>
         <p class="muted" id="overview-date" hidden></p>
         <dl class="metrics" id="overview-metrics" hidden>
           <div><dt>Ventas en efectivo hoy</dt><dd id="overview-sales"></dd></div>
           <div><dt>Efectivo cobrado hoy</dt><dd id="overview-amount"></dd></div>
+          <div><dt>CoDi confirmado</dt><dd id="overview-codi"></dd></div>
+          <div><dt>CoDi pendientes</dt><dd id="overview-codi-pending"></dd></div>
+          <div><dt>CoDi por conciliar</dt><dd id="overview-codi-review"></dd></div>
+          <div><dt>Fiado generado</dt><dd id="overview-fiado"></dd></div>
+          <div><dt>Abonos a fiado</dt><dd id="overview-abonos"></dd></div>
           <div><dt>Productos en catálogo</dt><dd id="overview-products"></dd></div>
         </dl>
         <button type="button" class="secondary" id="refresh-overview">Actualizar resumen</button>
@@ -298,15 +303,17 @@
         <h3>Invitar al equipo</h3>
         <p class="muted">Marca las tareas que podrá hacer esta persona. Podrás cambiar sus permisos después.</p>
         <form id="team-invite-form">
-          <label>Número de celular (+52)
+          <label id="team-invite-phone-label">Número de celular (+52)
             <input id="team-invite-phone" type="tel" inputmode="tel" required maxlength="18" autocomplete="off">
           </label>
+          <label id="team-invite-name-label" hidden>Nombre <input id="team-invite-name" maxlength="80" autocomplete="off" disabled></label>
           <label class="choice"><input id="invite-sell" type="checkbox"> Puede cobrar</label>
           <label class="choice"><input id="invite-fiado" type="checkbox"> Puede fiar</label>
           <label class="choice"><input id="invite-inventory" type="checkbox"> Puede ajustar inventario</label>
           <button id="create-team-invite">Crear invitación</button>
         </form>
         <p id="team-invite-status" class="status" role="status"></p>
+        <ul id="team-invite-list" class="records" aria-label="Invitaciones privadas"></ul>
         <div id="team-invite-result" class="stack" hidden>
           <label>Enlace de invitación <input id="team-invite-url" readonly></label>
           <div class="row"><button id="copy-team-invite" type="button" class="secondary">Copiar enlace</button></div>
@@ -583,6 +590,11 @@
       storeZone = summary.timezone;
       $('overview-sales').textContent = summary.cashSaleCount;
       $('overview-amount').textContent = money(summary.cashSalesCents);
+      $('overview-codi').textContent = money(summary.codiCollectedCents);
+      $('overview-codi-pending').textContent = String(summary.codiPendingCount);
+      $('overview-codi-review').textContent = String(summary.codiReviewCount);
+      $('overview-fiado').textContent = money(summary.fiadoChargedCents);
+      $('overview-abonos').textContent = money(summary.fiadoRepaidCents);
       $('overview-products').textContent = summary.productCount;
       const reportDay = new Intl.DateTimeFormat('es-MX', {dateStyle: 'long', timeZone: 'UTC'});
       $('overview-date').textContent = reportDay.format(new Date(summary.date + 'T12:00:00Z'));

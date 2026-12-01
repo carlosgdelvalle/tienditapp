@@ -427,6 +427,9 @@
         return SUPER_ROLES.indexOf(state.staff.role) >= 0 || section.role === state.staff.role;
       });
       if (SUPER_ROLES.indexOf(state.staff.role) >= 0) sections = sections.concat([TEAM]);
+      if (SUPER_ROLES.indexOf(state.staff.role) >= 0 || state.staff.role === "operations") {
+        sections = sections.concat([{id: "management", title: "Management", subtitle: "Comercios y configuración de CoDi"}]);
+      }
       return sections;
     }
 
@@ -446,7 +449,7 @@
         });
         tabsEl.appendChild(button);
       });
-      var showEmpty = state.activeId !== "equipo";
+      var showEmpty = !["equipo", "management"].includes(state.activeId);
       $("emptyToggle").closest(".controls").hidden = !showEmpty;
     }
 
@@ -682,8 +685,38 @@
       }
     }
 
+    async function renderManagement(query = "", offset = 0) {
+      const staff = state.staff;
+      showLoading();
+      try {
+        const data = await api("/api/platform/management/tenants?q=" + encodeURIComponent(query) + "&offset=" + offset);
+        if (state.staff !== staff || state.activeId !== "management") return;
+        const labels = {active: "Activo", suspended: "Suspendido", closed: "Cerrado"};
+        $("panel").innerHTML =
+          '<h2>Comercios</h2><form id="merchant-search" class="row"><label>Nombre o ID <input id="merchant-query"></label>' +
+          '<button>Buscar</button></form><ul>' +
+          data.items.map(item => '<li><strong>' + esc(item.name) + '</strong> · ' + esc(labels[item.status] || item.status) +
+            ' · CoDi ' + (item.codiConfigured ? 'configurado' : 'sin configurar') +
+            ' · ' + (item.ownerEnrolled ? 'Dueño vinculado' : 'Dueño por vincular') +
+            '<div class="muted">' + esc(item.id) + ' · ' + esc(item.timezone) + '</div></li>').join('') +
+          '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
+          (offset ? '<button id="merchants-prev">Anterior</button> ' : '') +
+          (data.hasMore ? '<button id="merchants-next">Siguiente</button>' : '');
+        $("merchant-query").value = query;
+        $("merchant-search").addEventListener("submit", event => {
+          event.preventDefault();
+          renderManagement($("merchant-query").value.trim());
+        });
+        $("merchants-prev")?.addEventListener("click", () => renderManagement(query, offset - 50));
+        $("merchants-next")?.addEventListener("click", () => renderManagement(query, offset + 50));
+      } catch (error) {
+        if (state.staff === staff && state.activeId === "management") showMessage("!", error.message, "");
+      }
+    }
+
     function render() {
       if (state.activeId === "equipo") renderTeam();
+      else if (state.activeId === "management") renderManagement();
       else renderSection();
     }
 

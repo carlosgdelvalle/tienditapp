@@ -366,8 +366,47 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     if (saved) $('team-member').textContent = saved.label;
   }
 
+  let privateInvites = false;
+
+  async function loadPrivateInvites() {
+    const identity = session();
+    if (!identity) return;
+    let data;
+    try { data = await api('/api/employee-enrollment/invitations'); }
+    catch (error) {
+      if (session() !== identity || error.status === 404) return;
+      requestError('team-invite-status', error, 'No se pudieron cargar las invitaciones.');
+      return;
+    }
+    if (session() !== identity) return;
+    privateInvites = true;
+    $('team-invite-phone-label').hidden = true;
+    $('team-invite-phone').disabled = true;
+    $('team-invite-name-label').hidden = false;
+    $('team-invite-name').disabled = false;
+    $('team-invite-name').required = true;
+    const labels = {pending: 'Pendiente', accepted: 'Aceptada', expired: 'Vencida', revoked: 'Revocada'};
+    $('team-invite-list').replaceChildren(...data.items.map(item => {
+      const revoke = item.status === 'pending' ? actionButton('Revocar', 'Revocar invitación de ' + item.name, async event => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          await api('/api/employee-enrollment/invitations/' + item.id, {method: 'DELETE'});
+          if (session() !== identity) return;
+          clearInviteLink();
+          await loadPrivateInvites();
+        } catch (error) {
+          if (session() === identity) requestError('team-invite-status', error, 'No se pudo revocar.');
+        }
+        button.disabled = false;
+      }) : null;
+      return record(item.name, labels[item.status], revoke);
+    }));
+  }
+
   function loadTeam() {
     syncTeam();
+    loadPrivateInvites();
     return loadSection('team', '/api/tenant/members', data => {
       $('team-items').replaceChildren(...data.items.map(item => {
         const name = memberName(item);
@@ -427,12 +466,12 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     if (!identity || button.disabled) return;
     const digits = $('team-invite-phone').value.replace(/\D/g, '');
     const phone = digits.length === 12 && digits.startsWith('52') ? digits.slice(2) : digits;
-    if (phone.length !== 10) {
+    if (!privateInvites && phone.length !== 10) {
       status('team-invite-status', 'Escribe un número mexicano de 10 dígitos.', true);
       return;
     }
     const body = {
-      phone, canSell: $('invite-sell').checked, canFiado: $('invite-fiado').checked,
+      ...(privateInvites ? {name: $('team-invite-name').value.trim()} : {phone}), canSell: $('invite-sell').checked, canFiado: $('invite-fiado').checked,
       canInventory: $('invite-inventory').checked,
     };
     const controls = [...event.currentTarget.elements];
@@ -440,17 +479,21 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     clearInviteLink();
     status('team-invite-status', 'Preparando la invitación…');
     try {
-      const invite = await api('/api/tenant/members/invite', {method: 'POST', body});
+      const path = privateInvites ? '/api/employee-enrollment/invitations' : '/api/tenant/members/invite';
+      const invite = await api(path, {method: 'POST', body});
       if (session() !== identity) return;
-      $('team-invite-url').value = new URL('/invite/' + encodeURIComponent(invite.token), location.origin).href;
+      $('team-invite-url').value = new URL((privateInvites ? '/unirse#' : '/invite/') + encodeURIComponent(invite.token), location.origin).href;
       $('team-invite-expiry').textContent = invite.expiresAt ? 'Vence el ' + formatDate(invite.expiresAt) : '';
       $('team-invite-result').hidden = false;
       $('team-invite-form').reset();
+      if (privateInvites) await loadPrivateInvites();
       status('team-invite-status', 'Invitación lista. Comparte el enlace con la persona invitada.');
     } catch (error) {
       if (session() === identity) requestError('team-invite-status', error, 'No se pudo confirmar la invitación. Intenta de nuevo.');
     } finally {
       for (const control of controls) control.disabled = false;
+      $('team-invite-phone').disabled = privateInvites;
+      $('team-invite-name').disabled = !privateInvites;
     }
   });
 
@@ -471,6 +514,12 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
       sections[section]?.();
     },
     reset() {
+      privateInvites = false;
+      $('team-invite-list').replaceChildren();
+      $('team-invite-phone-label').hidden = false;
+      $('team-invite-phone').disabled = false;
+      $('team-invite-name-label').hidden = true;
+      $('team-invite-name').disabled = true;
       adjustment = null;
       customer = null;
       teamMember = null;

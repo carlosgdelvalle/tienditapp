@@ -10,14 +10,14 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 012_private_owner_enrollment.sql,
+runtime concern: apply migrations/001_schema.sql through 013_console_parity.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
 This is a vertical slice, not feature parity with the SQLite demo. It currently
 exposes identity/team, signup, catalog, cash, inventory/fiado/expenses, the
 owner console and the separate staff platform console. CoDi is opt-in
-for a single demo store with the bank account linked to its PEY API key.
+per demo store, using its PEY API key’s linked bank account.
 """
 
 from __future__ import annotations
@@ -44,9 +44,10 @@ from .auth_routes import (
     register as register_auth_routes,
     require_identity,
 )
-from .codi_pg import router as codi_router
+from .codi_pg import CodiConfiguration, router as codi_router
 from .config import Settings
 from .pey import PeyClient
+from .private_employee_pg import enrollment_page, router as private_employee_router
 from .db_pg import SERVICE_ROLE, create_pool
 from .employee_operations_pg import router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
@@ -321,7 +322,7 @@ def health(request: Request) -> JSONResponse:
         "status": "ok" if pg == "ok" else "degraded",
         "runtime": "production",
         "pg": pg,
-        "codiDemoConfigured": request.app.state.codi_provider is not None,
+        "codiDemoConfigured": bool(request.app.state.codi_active),
     }
     return JSONResponse(status_code=200 if pg == "ok" else 503, content=payload)
 
@@ -350,6 +351,26 @@ def create_production_app(
                    or environ.get("PEY_WEBHOOK_SECRET", "").strip())
     if codi_tenant and (not codi_secret or not (pey_client or codi_key)):
         raise RuntimeError("PostgreSQL CoDi requires a PEY API key and webhook secret")
+    try:
+        additional_codi = json.loads(environ.get("ABARPAY_PG_CODI_CONFIGURATIONS", "[]"))
+        if not isinstance(additional_codi, list):
+            raise ValueError
+        parsed_codi = [
+            (UUID(row["tenantId"]), UUID(row["id"]), row["apiKey"].strip(),
+             row["webhookSecret"].strip(), row.get("active", True))
+            for row in additional_codi
+        ]
+        configured_keys = [(row[0], row[2], row[3]) for row in parsed_codi]
+        if codi_tenant:
+            configured_keys.append((codi_tenant, codi_key, codi_secret))
+        if (len({row[1] for row in parsed_codi}) != len(parsed_codi)
+                or len({row[2] for row in configured_keys}) != len(configured_keys)
+                or len({(row[0], row[1]) for row in configured_keys}) != len({row[1] for row in configured_keys})
+                or any(not row[2] or not row[3] or not isinstance(row[4], bool) for row in parsed_codi)
+                or len({row[0] for row in parsed_codi if row[4]}) != sum(row[4] for row in parsed_codi)):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise RuntimeError("Invalid PostgreSQL CoDi configurations") from None
     phone_settings = phone_settings or PhoneSettings.from_env(environ)
     config = auth_config or AuthConfig.from_env(environ)
     if phone_settings:
@@ -371,18 +392,19 @@ def create_production_app(
     receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
     try:
         _verify_invariants(verify_conn, inventory_tables + receiving_tables)
-        if codi_tenant:
+        if codi_tenant or parsed_codi:
             verify_conn.execute(
-                "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at FROM sales LIMIT 0"
+                "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_configuration_id FROM sales LIMIT 0"
             )
         if phone_settings and not verify_conn.execute(
             "SELECT to_regclass('owner_auth.mobile_sessions')"
         ).fetchone()[0]:
             raise RuntimeError("apply 004_owner_phone.sql before enabling owner phone sign-in")
-        if private_enrollment and not verify_conn.execute(
-            "SELECT to_regclass('owner_auth.private_enrollments')"
-        ).fetchone()[0]:
-            raise RuntimeError("apply 012_private_owner_enrollment.sql before enabling private enrollment")
+        if private_enrollment and not all(verify_conn.execute(
+            """SELECT to_regclass('owner_auth.private_enrollments'),
+                      to_regclass('owner_auth.employee_enrollments')"""
+        ).fetchone()):
+            raise RuntimeError("apply migrations 012 and 013 before enabling private enrollment")
     finally:
         verify_conn.close()
 
@@ -400,15 +422,30 @@ def create_production_app(
             jwks_ttl_seconds=config.jwks_ttl_seconds,
         )
 
-        codi_provider = (pey_client or PeyClient(codi_key)) if codi_tenant else None
+        owned_providers = []
+        configs = {}
+        active_configs = {}
+        if codi_tenant:
+            legacy_client = pey_client or PeyClient(codi_key)
+            if pey_client is None:
+                owned_providers.append(legacy_client)
+            configs[None] = active_configs[codi_tenant] = CodiConfiguration(
+                codi_tenant, None, legacy_client, codi_secret,
+            )
+        for tenant_id, config_id, api_key, secret, active in parsed_codi:
+            provider = PeyClient(api_key)
+            owned_providers.append(provider)
+            configs[config_id] = CodiConfiguration(tenant_id, config_id, provider, secret)
+            if active:
+                active_configs[tenant_id] = configs[config_id]
 
         @asynccontextmanager
         async def lifespan(app: FastAPI) -> Iterator[None]:
             try:
                 yield
             finally:
-                if codi_provider is not None and pey_client is None:
-                    codi_provider.close()
+                for provider in owned_providers:
+                    provider.close()
                 onboarding_store.close()
                 identity_store.close()
                 pool.close()
@@ -434,9 +471,8 @@ def create_production_app(
         app.state.settings = runtime_settings
         app.state.pool = pool
         app.state.private_owner_enrollment = private_enrollment
-        app.state.codi_tenant = codi_tenant
-        app.state.codi_secret = codi_secret
-        app.state.codi_provider = codi_provider
+        app.state.codi_active = active_configs
+        app.state.codi_configurations = configs
         app.state.inventory_v2 = inventory_enabled
         app.state.inventory_receiving = receiving_enabled
         app.state.identity_store = identity_store
@@ -455,6 +491,8 @@ def create_production_app(
         app.include_router(owner_operations_router)
         app.include_router(codi_router)
         app.include_router(employee_operations_router)
+        app.include_router(private_employee_router)
+        app.get("/unirse", include_in_schema=False)(enrollment_page)
         app.include_router(mobile_inventory_router)
         app.include_router(mobile_receiving_router)
         app.add_exception_handler(OnboardingError, _onboarding_error_handler)

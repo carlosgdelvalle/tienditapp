@@ -265,14 +265,21 @@ fun OwnerQrApprovalScreen(
                     }
                     if (permissions.isNotEmpty()) Text("Podrás " + permissions.joinToString(", ") + ".")
                     else Text("El dueño puede asignarte permisos después de que entres.")
-                    OutlinedTextField(
+                    if (!offer.optBoolean("private")) OutlinedTextField(
                         value = invitedName, onValueChange = { invitedName = it.take(120) },
                         label = { Text("Tu nombre") }, singleLine = true, enabled = idle,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(
-                        onClick = { runAction("Validando tu acceso…") { openStore() } },
-                        enabled = idle && invitedName.isNotBlank(),
+                        onClick = {
+                            runAction("Validando tu acceso…") {
+                                if (offer.optBoolean("private")) {
+                                    ownerAuth.redeemPrivateEnrollment(checkNotNull(employeeInvitation), employee = true)
+                                    onEmployeeJoined()
+                                } else openStore()
+                            }
+                        },
+                        enabled = idle && (offer.optBoolean("private") || invitedName.isNotBlank()),
                         modifier = Modifier.fillMaxWidth().testTag("employee-accept"),
                     ) { Text("Aceptar invitación") }
                 } else if (idle) {

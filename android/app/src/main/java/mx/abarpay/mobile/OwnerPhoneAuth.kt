@@ -18,7 +18,7 @@ interface OwnerAuth {
     fun inventoryActor(baseUrl: String): String? = null
     fun rememberInventoryActor(baseUrl: String, actor: String) {}
     suspend fun privateEnrollmentAvailable(): Boolean = false
-    suspend fun redeemPrivateEnrollment(code: String) { error("Private enrollment unavailable") }
+    suspend fun redeemPrivateEnrollment(code: String, employee: Boolean = false) { error("Private enrollment unavailable") }
     suspend fun accessToken(): String?
     suspend fun startEnrollment(phone: String, inviteToken: String? = null): String
     suspend fun verifyEnrollment(challengeId: String, code: String)
@@ -64,18 +64,20 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
         }
     }
 
-    override suspend fun redeemPrivateEnrollment(code: String) = mutex.withLock {
+    override suspend fun redeemPrivateEnrollment(code: String, employee: Boolean) = mutex.withLock {
         withContext(Dispatchers.IO) {
             val pair = OwnerDeviceKey.getOrCreate()
             val deviceId = ownerDeviceId(app)
             val digest = MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            val signature = OwnerQrCrypto.sign(pair.private, "abarpay-owner-private:$deviceId:$digest")
+            val role = if (employee) "employee" else "owner"
+            val signature = OwnerQrCrypto.sign(pair.private, "abarpay-$role-private:$deviceId:$digest")
             check(prefs.edit().putBoolean("enrollment_attempted", true).commit())
             val body = JSONObject().put("deviceId", deviceId)
                 .put("publicKey", OwnerQrCrypto.publicKeyPem(pair.public))
                 .put("enrollmentCode", code).put("signature", signature)
-            cache(post("private/redeem", body))
+            val path = if (employee) "/api/employee-enrollment/redeem" else "/api/auth/owner/private/redeem"
+            cache(postPath(path, body))
             Unit
         }
     }
@@ -120,8 +122,10 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
         return received
     }
 
-    private fun post(path: String, body: JSONObject): JSONObject {
-        val request = Request.Builder().url(baseUrl.trimEnd('/') + "/api/auth/owner/" + path)
+    private fun post(path: String, body: JSONObject): JSONObject = postPath("/api/auth/owner/" + path, body)
+
+    private fun postPath(path: String, body: JSONObject): JSONObject {
+        val request = Request.Builder().url(baseUrl.trimEnd('/') + path)
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
