@@ -24,6 +24,7 @@ class OwnerQrApprovalScreenTest {
     fun firstRunShowsPhoneAndThenSmsCode() {
         var sentTo: String? = null
         val fakeAuth = object : OwnerAuth {
+            override suspend fun privateEnrollmentAvailable() = false
             override suspend fun accessToken(): String? = null
             override suspend fun startEnrollment(phone: String, inviteToken: String?): String {
                 sentTo = phone
@@ -40,5 +41,25 @@ class OwnerQrApprovalScreenTest {
         compose.onNodeWithTag("owner-send-code").performClick()
         compose.onNodeWithTag("owner-code").assertExists()
         assertEquals("5512345678", sentTo)
+    }
+
+
+    @Test
+    fun firstRunUsesPrivateCodeWhenSmsIsDisabled() {
+        val fakeAuth = object : OwnerAuth {
+            override suspend fun privateEnrollmentAvailable() = true
+            override suspend fun accessToken(): String? = null
+            override suspend fun startEnrollment(phone: String, inviteToken: String?): String =
+                error("Private mode must not request SMS")
+            override suspend fun verifyEnrollment(challengeId: String, code: String) =
+                error("Private mode must not verify an SMS code")
+        }
+        compose.setContent {
+            OwnerQrApprovalScreen(fakeAuth, "https://owner.example.test", onClose = {})
+        }
+
+        compose.onNodeWithTag("owner-start").performClick()
+        compose.onNodeWithTag("private-owner-code").assertExists()
+        compose.onNodeWithTag("owner-phone").assertDoesNotExist()
     }
 }
