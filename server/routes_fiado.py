@@ -22,6 +22,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Annotated, Iterator
 
@@ -62,6 +63,7 @@ _FIADO_ERROR_STATUS = {
 
 
 class CustomerPatchIn(BaseModel):
+    phone: str | None = None
     creditLimitCents: int | None = None
     dueDays: int | None = None
     active: bool | None = None
@@ -150,6 +152,8 @@ def register(app) -> None:
         with write_transaction(conn):
             employee = _require_fiado(conn, x_employee_id)
             provided = getattr(body, "model_fields_set", set())
+            if "phone" in provided and (employee is None or employee["role"] != "owner"):
+                raise HTTPException(status_code=403, detail=OWNER_ONLY_DETAIL)
             # Consent is captured at the point of sale, so an employee with
             # can_fiado may flip remindersConsent; the money/eligibility fields
             # (limit, due days, active) stay owner-only.
@@ -157,6 +161,11 @@ def register(app) -> None:
                 if provided & {"creditLimitCents", "dueDays", "active"}:
                     raise HTTPException(status_code=403, detail=OWNER_ONLY_DETAIL)
             kwargs: dict = {}
+            if "phone" in provided:
+                phone = body.phone.strip() if body.phone else None
+                if phone and not re.fullmatch(r"\+[1-9][0-9]{7,14}", phone):
+                    raise HTTPException(status_code=400, detail="Escribe un teléfono con código de país")
+                kwargs["phone"] = phone or None
             if "creditLimitCents" in provided:
                 kwargs["credit_limit_cents"] = body.creditLimitCents
             if "dueDays" in provided:

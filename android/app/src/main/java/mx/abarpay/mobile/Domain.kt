@@ -133,7 +133,22 @@ data class Sale(
     val canCancelPey get() = paymentMethod == PAYMENT_PEY && status in setOf("pending", "por_conciliar", "expired")
 }
 
-data class Customer(val id: Int, val name: String, val phone: String? = null, val balanceCents: Long = 0)
+data class Customer(
+    val id: Int,
+    val name: String,
+    val phone: String? = null,
+    val balanceCents: Long = 0,
+    val remindersConsent: Boolean? = null,
+)
+
+internal fun fiadoSmsNumber(phone: String?): String? {
+    val cleaned = phone?.trim()?.replace(Regex("[\\s().-]"), "") ?: return null
+    return when {
+        cleaned.matches(Regex("[0-9]{10}")) -> "+52$cleaned"
+        cleaned.matches(Regex("\\+[1-9][0-9]{7,14}")) -> cleaned
+        else -> null
+    }
+}
 
 data class FiadoEntry(
     val id: Int,

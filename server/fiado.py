@@ -240,12 +240,20 @@ def patch_customer(
     conn: sqlite3.Connection,
     *,
     customer_id: int,
+    phone: Any = _UNSET,
     credit_limit_cents: Any = _UNSET,
     due_days: Any = _UNSET,
     active: Any = _UNSET,
     reminders_consent: Any = _UNSET,
 ) -> dict[str, Any]:
-    require_customer(conn, customer_id)
+    customer = require_customer(conn, customer_id)
+    if phone is not _UNSET and phone != customer["phone"]:
+        conn.execute(
+            "UPDATE fiado_customers SET phone = ?, reminders_consent = 0 WHERE id = ?",
+            (phone, customer_id),
+        )
+    if phone is None:
+        reminders_consent = False
     if credit_limit_cents is not _UNSET:
         if credit_limit_cents is not None and int(credit_limit_cents) < 0:
             raise FiadoError(

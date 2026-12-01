@@ -201,6 +201,29 @@ def test_full_payoff(fiado_client):
     assert over.json()["detail"]["code"] == "OVERPAYMENT"
 
 
+def test_owner_manages_contact_and_replacing_number_clears_consent(fiado_client):
+    customer = create_customer(fiado_client, "Cliente de prueba")
+    path = f"/api/fiado/customers/{customer['id']}"
+    assert fiado_client.get(path).json()["remindersConsent"] is False
+    assert fiado_client.patch(path, json={"phone": "+525550000001"}).status_code == 403
+    invalid = fiado_client.patch(path, headers=OWNER_HEADERS, json={"phone": "123"})
+    assert invalid.status_code == 400
+
+    saved = fiado_client.patch(
+        path,
+        headers=OWNER_HEADERS,
+        json={"phone": "+525550000001", "remindersConsent": True},
+    )
+    assert saved.status_code == 200
+    assert fiado_client.get(path).json()["remindersConsent"] is True
+
+    replaced = fiado_client.patch(path, headers=OWNER_HEADERS, json={"phone": "+525550000002"})
+    assert replaced.status_code == 200
+    detail = fiado_client.get(path).json()
+    assert detail["phone"] == "+525550000002"
+    assert detail["remindersConsent"] is False
+
+
 def test_opt_in_reminder(fiado_client, db, monkeypatch):
     now = time.time()
 

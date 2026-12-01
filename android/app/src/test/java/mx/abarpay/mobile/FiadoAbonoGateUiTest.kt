@@ -28,6 +28,8 @@ class FiadoAbonoGateUiTest : AppUiTest() {
         compose.onNodeWithTag("abono-preset-50").assertDoesNotExist()
         compose.onNodeWithText("Liquidar saldo").assertDoesNotExist()
         compose.onNodeWithText("Registrar abono").assertDoesNotExist()
+        compose.onNodeWithText("Editar contacto").assertDoesNotExist()
+        compose.onNodeWithText("Preparar recordatorio").assertDoesNotExist()
 
         // El historial sí se lee (el detalle del cliente ya lo trae).
         scrollToText("Historial").assertIsDisplayed()

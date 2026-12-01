@@ -81,6 +81,7 @@ interface ShopRepository {
     suspend fun customers(): List<Customer>
     suspend fun addCustomer(name: String, phone: String?): Customer
     suspend fun customer(id: Int): CustomerDetail
+    suspend fun updateFiadoContact(id: Int, phone: String?, consent: Boolean): Customer
     /** Contrato v3.2 · historial de cargos y abonos, más reciente primero. */
     suspend fun fiadoEntries(customerId: Int): List<FiadoEntry>
     suspend fun abono(customerId: Int, amountCents: Long, employeeId: Int, note: String?): Long
@@ -351,6 +352,7 @@ internal fun readCustomer(j: JSONObject) = Customer(
     name = j.optString("name"),
     phone = j.nullableString("phone"),
     balanceCents = j.optLong("balanceCents"),
+    remindersConsent = if (j.isNull("remindersConsent")) null else j.optBoolean("remindersConsent"),
 )
 
 /** Contrato v3.2: cargo o abono, con el nombre de quien lo registró. */
@@ -676,6 +678,13 @@ class ApiRepository(private val base: String) : ShopRepository {
     override suspend fun customer(id: Int): CustomerDetail =
         readCustomerDetail(request("/api/fiado/customers/$id"))
 
+    override suspend fun updateFiadoContact(id: Int, phone: String?, consent: Boolean): Customer =
+        readCustomer(request(
+            "/api/fiado/customers/$id",
+            JSONObject().put("phone", phone ?: JSONObject.NULL).put("remindersConsent", consent),
+            method = "PATCH",
+        ))
+
     override suspend fun fiadoEntries(customerId: Int): List<FiadoEntry> =
         request("/api/fiado/customers/$customerId/entries")
             .optJSONArray("items")?.objects()?.map(::readFiadoEntry).orEmpty()
@@ -771,8 +780,8 @@ class DemoRepository(
     // Tickets SIMULADOS: un solo ticket abierto por venta, como el servidor real.
     private val supportTickets = mutableMapOf<String, SupportTicket>()
     private var customers = listOf(
-        Customer(1, "Doña Mari (ejemplo)", "555-000-0001", 3500),
-        Customer(2, "Cliente de la esquina", null, 0),
+        Customer(1, "Doña Mari (ejemplo)", "555-000-0001", 3500, remindersConsent = false),
+        Customer(2, "Cliente de la esquina", null, 0, remindersConsent = false),
     )
     // Contrato v3.2 · historial ficticio por cliente con cargos y abonos de ejemplo.
     private val entries = mutableMapOf<Int, MutableList<FiadoEntry>>().apply {
@@ -1223,7 +1232,7 @@ class DemoRepository(
     override suspend fun customers(): List<Customer> = customers.toList()
 
     override suspend fun addCustomer(name: String, phone: String?): Customer {
-        val customer = Customer((customers.maxOfOrNull { it.id } ?: 0) + 1, name, phone, 0)
+        val customer = Customer((customers.maxOfOrNull { it.id } ?: 0) + 1, name, phone, remindersConsent = false)
         customers = customers + customer
         return customer
     }
@@ -1231,6 +1240,13 @@ class DemoRepository(
     override suspend fun customer(id: Int): CustomerDetail {
         val customer = customers.firstOrNull { it.id == id } ?: throw ApiFailure(404, "Cliente desconocido")
         return CustomerDetail(customer, entries[id].orEmpty().toList())
+    }
+
+    override suspend fun updateFiadoContact(id: Int, phone: String?, consent: Boolean): Customer {
+        ownerActor()
+        val updated = customer(id).customer.copy(phone = phone, remindersConsent = phone != null && consent)
+        customers = customers.map { if (it.id == id) updated else it }
+        return updated
     }
 
     override suspend fun fiadoEntries(customerId: Int): List<FiadoEntry> {

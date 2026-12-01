@@ -1090,7 +1090,38 @@ class ShopViewModel @JvmOverloads constructor(
     }
 
     fun closeCustomer() {
-        state.update { it.copy(customerDetail = null, fiadoEntries = emptyList()) }
+        state.update { it.copy(customerDetail = null, fiadoEntries = emptyList(), message = null) }
+    }
+
+    fun updateFiadoContact(id: Int, phone: String?, consent: Boolean) = work {
+        check(state.value.employee?.isOwner == true) { "Solo el dueño puede editar el contacto" }
+        val updated = repo.updateFiadoContact(id, phone, consent)
+        state.update { current ->
+            val detail = current.customerDetail
+            current.copy(
+                customerDetail = if (detail?.customer?.id == id) detail.copy(customer = updated) else detail,
+                customers = current.customers.map { if (it.id == id) updated else it },
+                customer = if (current.customer?.id == id) updated else current.customer,
+                message = "Contacto actualizado.",
+            )
+        }
+    }
+
+    fun prepareFiadoReminder(id: Int, expectedPhone: String, openSms: (String) -> Unit) = work {
+        val snapshot = state.value
+        check(snapshot.employee?.isOwner == true) { "Solo el dueño puede preparar recordatorios" }
+        check(snapshot.customerDetail?.customer?.id == id) { "Abre la ficha del cliente" }
+        val customer = repo.customer(id).customer
+        check(customer.balanceCents > 0 && customer.remindersConsent == true &&
+            fiadoSmsNumber(customer.phone) == expectedPhone) {
+            "El saldo o el contacto cambió. Vuelve a abrir la ficha."
+        }
+        if (state.value.customerDetail?.customer?.id != id) return@work
+        if (snapshot.simulated || snapshot.bootstrap?.demoMode == true) {
+            message("Recordatorio SIMULADO. No se envió ningún mensaje.")
+        } else {
+            openSms(expectedPhone)
+        }
     }
 
     fun abono(amountCents: Long, note: String) = work {

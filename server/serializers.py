@@ -171,6 +171,8 @@ def customer_to_dict(
         "balanceCents": customer_balance_cents(conn, customer_id),
     }
     if include_entries:
+        if "reminders_consent" in row.keys():
+            data["remindersConsent"] = bool(row["reminders_consent"])
         entries = conn.execute(
             """SELECT id, customer_id, sale_id, kind, amount_cents, note,
                       employee_id, created_at
