@@ -29,8 +29,9 @@ internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
     suspend fun accept(token: String, name: String): JSONObject =
         request(invitePath(token) + "/accept", JSONObject().put("name", name))
 
-    suspend fun memberships(): List<EmployeeAccess> = request("/api/me/memberships")
-        .getJSONArray("items").objects()
+    suspend fun memberships(): List<EmployeeAccess> = request("/api/me/memberships").also { response ->
+        response.optString("actorId").takeIf { it.isNotBlank() }?.let { auth.rememberInventoryActor(base, it) }
+    }.getJSONArray("items").objects()
         .filter { it.optString("role") == "employee" && it.optBoolean("active") }
         .map {
             EmployeeAccess(

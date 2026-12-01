@@ -347,6 +347,7 @@ for _tens_number, _tens_word in _COUNT_TENS:
             f"{_tens_word} y {_COUNT_SMALL_WORDS.get(_unit_number, 'uno')}"
         ] = Decimal(_tens_number + _unit_number)
 
+_COUNT_WORD_VALUES["cero"] = Decimal(0)
 _COUNT_WORD_VALUES["cien"] = Decimal(100)
 _COUNT_WORD_VALUES["ciento"] = Decimal(100)
 
@@ -420,8 +421,12 @@ def _is_count_size_reference(text: str, start: int, end: int) -> bool:
 
 
 def _count_product_mentions(
-    text: str, aliases: list[tuple[str, dict[str, Any]]]
+    text: str, aliases: list[tuple[str, dict[str, Any]]], *, strict: bool = False
 ) -> list[dict[str, Any]]:
+    product_ids: dict[str, set] = {}
+    if strict:
+        for alias, product in aliases:
+            product_ids.setdefault(alias, set()).add(product["id"])
     occupied = [False] * len(text)
     mentions: list[dict[str, Any]] = []
     for alias, product in aliases:
@@ -435,7 +440,8 @@ def _count_product_mentions(
             for index in range(match.start(), match.end()):
                 occupied[index] = True
             mentions.append(
-                {"product": product, "start": match.start(), "end": match.end()}
+                {"product": None if len(product_ids.get(alias, ())) > 1 else product,
+                 "alias": alias, "start": match.start(), "end": match.end()}
             )
     mentions.sort(key=lambda item: item["start"])
     return mentions
@@ -455,7 +461,7 @@ def _count_unit_before(text: str, position: int) -> str | None:
     return _count_unit_kind(match.group("unit"))
 
 
-def parse_count(text: str, catalog: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def parse_count(text: str, catalog: Iterable[dict[str, Any]], *, strict: bool = False) -> dict[str, Any]:
     """Parse an inventory count phrase against the catalog.
 
     Returns {"items": [{productId, name, qtyMilli, unit}], "note": str | None}.
@@ -464,12 +470,17 @@ def parse_count(text: str, catalog: Iterable[dict[str, Any]]) -> dict[str, Any]:
 
     normalized = normalize(text or "")
     aliases = _catalog_alias_index(catalog)
-    mentions = _count_product_mentions(normalized, aliases)
+    mentions = _count_product_mentions(normalized, aliases, strict=strict)
 
     assigned: dict[int, list[dict[str, Any]]] = {}
     for match in _COUNT_NUMBER_RE.finditer(normalized):
         value = _count_number_value(match.group("number"))
-        if value is None or value <= 0:
+        if value is None or (value == 0 and not strict):
+            continue
+        if strict and (normalized[:match.start()].rstrip().endswith("-") or
+                       normalized[:match.start()].rstrip().endswith("menos")):
+            continue
+        if strict and any(mention["start"] <= match.start() < mention["end"] for mention in mentions):
             continue
         if _is_count_size_reference(normalized, match.start(), match.end()):
             continue
@@ -495,11 +506,15 @@ def parse_count(text: str, catalog: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 {"value": value, "end": match.end()}
             )
 
-    grouped: dict[int, dict[str, Any]] = {}
-    order: list[int] = []
+    grouped: dict[int | str, dict[str, Any]] = {}
+    order: list[int | str] = []
+    ambiguous = []
     for index, mention in enumerate(mentions):
         product = mention["product"]
-        product_id = int(product["id"])
+        if product is None:
+            ambiguous.append(mention["alias"])
+            continue
+        product_id = str(product["id"]) if strict else int(product["id"])
         if product_id not in grouped:
             grouped[product_id] = {"product": product, "qtyMilli": None}
             order.append(product_id)
@@ -508,9 +523,22 @@ def parse_count(text: str, catalog: Iterable[dict[str, Any]]) -> dict[str, Any]:
             unit_kind = _count_unit_after(normalized, token["end"])
             if unit_kind is None:
                 unit_kind = _count_unit_before(normalized, token["end"])
-            grouped[product_id]["qtyMilli"] = _count_qty_milli(
-                token["value"], unit_kind
-            )
+            value = token["value"]
+            if strict:
+                unit = product.get("unit")
+                if unit_kind == "g" and unit == "kg":
+                    value /= 1000
+                elif unit_kind == "kg" and unit == "g":
+                    value *= 1000
+                elif unit_kind is not None and unit_kind != unit:
+                    continue
+                milli = value * 1000
+                if (milli != milli.to_integral_value() or milli > 2**31 - 1 or
+                    (unit not in {"kg", "g", "litro"} and milli % 1000)):
+                    continue
+                grouped[product_id]["qtyMilli"] = int(milli)
+            else:
+                grouped[product_id]["qtyMilli"] = _count_qty_milli(value, unit_kind)
 
     items: list[dict[str, Any]] = []
     for product_id in order:
@@ -525,8 +553,10 @@ def parse_count(text: str, catalog: Iterable[dict[str, Any]]) -> dict[str, Any]:
         )
 
     missing = [item["name"] for item in items if item["qtyMilli"] is None]
-    if not items:
-        note: str | None = "No reconocí ningún producto. Intenta de nuevo."
+    if ambiguous:
+        note: str | None = "Selecciona la presentación de: " + ", ".join(dict.fromkeys(ambiguous)) + "."
+    elif not items:
+        note = "No reconocí ningún producto. Intenta de nuevo."
     elif missing:
         note = "Falta la cantidad de " + ", ".join(missing) + ". Confirma la cantidad."
     else:

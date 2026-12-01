@@ -14,6 +14,8 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 interface OwnerAuth {
+    fun inventoryActor(baseUrl: String): String? = null
+    fun rememberInventoryActor(baseUrl: String, actor: String) {}
     suspend fun accessToken(): String?
     suspend fun startEnrollment(phone: String, inviteToken: String? = null): String
     suspend fun verifyEnrollment(challengeId: String, code: String)
@@ -27,6 +29,13 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
     private val mutex = Mutex()
     private var token: String? = null
     private var expiresAt = 0L
+
+    override fun inventoryActor(baseUrl: String): String? =
+        prefs.getString("inventory-actor:${baseUrl.trimEnd('/')}", null)
+
+    override fun rememberInventoryActor(baseUrl: String, actor: String) {
+        prefs.edit().putString("inventory-actor:${baseUrl.trimEnd('/')}", actor).commit()
+    }
 
     override suspend fun accessToken(): String? = mutex.withLock {
         if (SystemClock.elapsedRealtime() < expiresAt) return@withLock token
@@ -60,7 +69,10 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
             withContext(Dispatchers.IO) {
                 // Persist the attempt before sending it. If the response is lost,
                 // the original key can prove enrollment on the next entry.
-                prefs.edit().putBoolean("enrollment_attempted", true).commit()
+                prefs.edit().putBoolean("enrollment_attempted", true)
+                    .remove("inventory-actor:${baseUrl.trimEnd('/')}").commit()
+                token = null
+                expiresAt = 0
                 cache(verify("phone", challengeId, code))
             }
         }

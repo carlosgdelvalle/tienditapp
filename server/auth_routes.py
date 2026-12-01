@@ -471,7 +471,7 @@ def my_memberships(
     ctx: IdentityContext = Depends(require_identity_or_cookie_session),
     service: IdentityService = Depends(_service),
 ):
-    return {"items": service.memberships_payload(ctx.user.id)}
+    return {"items": service.memberships_payload(ctx.user.id), "actorId": ctx.user.id}
 
 
 @router.post("/session/store")

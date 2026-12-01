@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
     private var employeeInvite by mutableStateOf<String?>(null)
     private var linkedEmployee by mutableStateOf(false)
     private val employeePrefs by lazy { getSharedPreferences("abarpay_employee_entry", MODE_PRIVATE) }
+    private var openOwnerInventory by mutableStateOf(false)
     private val ownerAuth: OwnerAuth by lazy {
         OwnerPhoneAuth(applicationContext, BuildConfig.OWNER_API_BASE_URL)
     }
@@ -76,6 +77,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         showOwnerApproval = savedInstanceState?.getBoolean("ownerApproval") == true
         openOwnerCash = savedInstanceState?.getBoolean("ownerCash") == true
+        openOwnerInventory = savedInstanceState?.getBoolean("ownerInventory") == true
         linkedEmployee = ownerConfigured && employeePrefs.getBoolean("linked", false)
         handleIncomingIntent(intent)
         setContent {
@@ -103,12 +105,13 @@ class MainActivity : ComponentActivity() {
                         }
                     } else if (linkedEmployee) {
                         EmployeeWorkspace(ownerAuth, BuildConfig.OWNER_API_BASE_URL)
-                    } else if (showOwnerApproval || openOwnerCash) {
+                    } else if (showOwnerApproval || openOwnerCash || openOwnerInventory) {
                         OwnerQrApprovalScreen(
                             ownerAuth = ownerAuth,
                             apiBaseUrl = BuildConfig.OWNER_API_BASE_URL,
-                            onClose = { showOwnerApproval = false; openOwnerCash = false },
+                            onClose = { showOwnerApproval = false; openOwnerCash = false; openOwnerInventory = false },
                             startInCash = openOwnerCash,
+                            startInInventory = openOwnerInventory,
                         )
                     } else {
                         val model: ShopViewModel = viewModel()
@@ -125,6 +128,7 @@ class MainActivity : ComponentActivity() {
                             state, model, scan = { scanning = true },
                             openOwner = if (ownerConfigured) ({ showOwnerApproval = true }) else null,
                             openCash = if (ownerConfigured) ({ openOwnerCash = true }) else null,
+                            openInventory = if (ownerConfigured) ({ openOwnerInventory = true }) else null,
                         )
                         if (scanning) {
                             ContinuousScannerScreen(
@@ -150,6 +154,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("ownerApproval", showOwnerApproval)
         outState.putBoolean("ownerCash", openOwnerCash)
+        outState.putBoolean("ownerInventory", openOwnerInventory)
         super.onSaveInstanceState(outState)
     }
 
@@ -175,6 +180,7 @@ class MainActivity : ComponentActivity() {
             if (token != null && token.matches(Regex("^[A-Za-z0-9_-]{4,128}$"))) {
                 showOwnerApproval = false
                 openOwnerCash = false
+                openOwnerInventory = false
                 employeeInvite = token
                 return
             }
@@ -182,6 +188,7 @@ class MainActivity : ComponentActivity() {
         if (data != null && data.scheme == "abarpay" && data.host == "dueno") {
             if (ownerConfigured) {
                 openOwnerCash = false
+                openOwnerInventory = false
                 showOwnerApproval = true
             }
             return
@@ -191,7 +198,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOwner: (() -> Unit)?, openCash: (() -> Unit)?) {
+private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOwner: (() -> Unit)?, openCash: (() -> Unit)?, openInventory: (() -> Unit)?) {
     var settings by rememberSaveable { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current
 
@@ -279,7 +286,7 @@ private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOw
                     s.employee == null && !s.onboarded -> OnboardingScreen(s, vm)
                     s.employee == null && s.simulated -> AccessMockups(s, vm::select)
                     s.employee == null -> NoProfileScreen(s, vm)
-                    s.tab == TAB_HOME -> HomeScreen(s, vm, ::startCheckout, openCash) { settings = true }
+                    s.tab == TAB_HOME -> HomeScreen(s, vm, ::startCheckout, openCash, openInventory) { settings = true }
                     s.tab == TAB_SELL -> CheckoutScreen(s, vm, scan)
                     s.tab == TAB_FIADO -> FiadoScreen(s, vm)
                     s.tab == TAB_INVENTORY -> InventoryScreen(s, vm)

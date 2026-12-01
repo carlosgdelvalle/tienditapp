@@ -44,6 +44,7 @@ fun OwnerQrApprovalScreen(
     apiBaseUrl: String,
     onClose: () -> Unit,
     startInCash: Boolean = false,
+    startInInventory: Boolean = false,
     employeeInvitation: String? = null,
     onEmployeeJoined: () -> Unit = {},
 ) {
@@ -59,10 +60,17 @@ fun OwnerQrApprovalScreen(
             OwnerStore(id, name)
         } else null
     }
+    val inventoryStore = remember(apiBaseUrl, ownerAuth) {
+        val actor = ownerAuth.inventoryActor(apiBaseUrl)
+        val id = cashStores.getString("$apiBaseUrl:inventory:$actor:id", null)
+        val name = cashStores.getString("$apiBaseUrl:inventory:$actor:name", null)
+        if (id != null && name != null && actor != null) OwnerStore(id, name, actor) else null
+    }
     var step by rememberSaveable {
         mutableStateOf(when {
             employeeInvitation != null -> "invitation"
             startInCash && !connected && cachedStore != null -> "cash"
+            startInInventory && !connected && inventoryStore != null -> "inventory"
             else -> "ready"
         })
     }
@@ -79,7 +87,11 @@ fun OwnerQrApprovalScreen(
     var error by remember { mutableStateOf("") }
     var working by remember { mutableStateOf("") }
     var stores by remember {
-        mutableStateOf(if (startInCash && !connected && cachedStore != null) listOf(cachedStore) else emptyList())
+        mutableStateOf(when {
+            startInCash && !connected && cachedStore != null -> listOf(cachedStore)
+            startInInventory && !connected && inventoryStore != null -> listOf(inventoryStore)
+            else -> emptyList()
+        })
     }
     var selectedId by rememberSaveable { mutableStateOf("") }
 
@@ -106,6 +118,7 @@ fun OwnerQrApprovalScreen(
         step = when {
             stores.isEmpty() -> "signup"
             startInCash -> "cash"
+            startInInventory -> "inventory"
             else -> "scanReady"
         }
     }
@@ -165,7 +178,7 @@ fun OwnerQrApprovalScreen(
 
     // An activity recreation can restore the confirmation but not the cached membership.
     LaunchedEffect(step) {
-        if (step in setOf("confirm", "cash") && stores.isEmpty()) {
+        if (step in setOf("confirm", "cash", "inventory") && stores.isEmpty()) {
             runAction("Cargando tu tienda…") {
                 val api = ownerApi()
                 stores = withContext(Dispatchers.IO) { api.ownerStores() }
@@ -181,6 +194,20 @@ fun OwnerQrApprovalScreen(
                     .putString("$apiBaseUrl:name", selected.name).apply()
             }
             OwnerCashScreen(ownerAuth, apiBaseUrl, selected, onClose)
+            return
+        }
+    }
+
+    if (step == "inventory") {
+        val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
+        val actor = selected?.actorId
+        if (selected != null && actor != null) {
+            LaunchedEffect(selected) {
+                ownerAuth.rememberInventoryActor(apiBaseUrl, actor)
+                cashStores.edit().putString("$apiBaseUrl:inventory:$actor:id", selected.tenantId)
+                    .putString("$apiBaseUrl:inventory:$actor:name", selected.name).apply()
+            }
+            LinkedInventoryScreen(ownerAuth, apiBaseUrl, selected.tenantId, selected.name, actor, true, onClose)
             return
         }
     }
@@ -351,11 +378,12 @@ fun OwnerQrApprovalScreen(
                 Text("Acceso aprobado", style = MaterialTheme.typography.headlineSmall)
                 Text("Continúa en tu computadora.")
             }
-            "cash" -> {
-                Text("Elige la tienda donde vas a cobrar.", style = MaterialTheme.typography.headlineSmall)
+            "cash", "inventory" -> {
+                Text(if (step == "inventory") "Elige la tienda para consultar Inventario." else "Elige la tienda donde vas a cobrar.", style = MaterialTheme.typography.headlineSmall)
                 stores.forEach { store ->
-                    Button(onClick = { selectedId = store.tenantId }) { Text(store.name) }
+                    Button(onClick = { selectedId = store.tenantId }, enabled = step != "inventory" || store.actorId != null) { Text(store.name) }
                 }
+                if (step == "inventory" && stores.isNotEmpty() && stores.none { it.actorId != null }) Text("Inventario no está disponible en este servidor.")
                 if (stores.isEmpty() && idle) {
                     OutlinedButton(onClick = { runAction("Cargando tu tienda…") { openStore() } }) {
                         Text("Volver a cargar")
@@ -371,6 +399,12 @@ fun OwnerQrApprovalScreen(
                         stores = listOf(cachedStore)
                         step = "cash"
                     }, enabled = idle) { Text("Abrir caja guardada") }
+                }
+                if (startInInventory && inventoryStore != null) {
+                    OutlinedButton(onClick = {
+                        stores = listOf(inventoryStore)
+                        step = "inventory"
+                    }, enabled = idle) { Text("Abrir inventario guardado") }
                 }
             }
         }

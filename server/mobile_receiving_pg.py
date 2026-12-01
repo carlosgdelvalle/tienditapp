@@ -1,0 +1,266 @@
+"""Linked purchase orders and receipts using the PostgreSQL inventory ledger."""
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from .auth_routes import IdentityContext
+from .business_pg import PG_INT_MAX
+from .mobile_inventory_pg import (
+    inventory_transaction, mobile_actor, product_row, run_intent, timestamp, validate_qty,
+)
+
+router = APIRouter(prefix="/api/mobile/{tenant_id}/inventory/v2")
+
+
+def receiving_actor(request: Request, ctx: IdentityContext = Depends(mobile_actor)):
+    if not request.app.state.inventory_receiving:
+        raise HTTPException(404, "Recepción aún no está habilitada.")
+    return ctx
+
+
+class Line(BaseModel):
+    productId: UUID
+    quantityMilli: int = Field(gt=0, le=PG_INT_MAX, strict=True)
+
+
+class OrderLine(Line):
+    unitCostCents: int | None = Field(None, ge=0, le=PG_INT_MAX, strict=True)
+
+
+class Order(BaseModel):
+    supplier: str = Field(min_length=1, max_length=120)
+    lines: list[OrderLine] = Field(min_length=1, max_length=100)
+
+
+class Receipt(BaseModel):
+    shipmentRef: str = Field(min_length=1, max_length=120)
+    lines: list[Line] = Field(min_length=1, max_length=100)
+
+
+class Approval(BaseModel):
+    excessReason: str = Field("", max_length=180)
+
+
+def distinct_lines(lines):
+    if len({line.productId for line in lines}) != len(lines):
+        raise HTTPException(422, "Registra una sola cantidad por producto.")
+    return sorted(lines, key=lambda line: line.productId)
+
+
+def order_row(cur, order_id, *, lock=False):
+    cur.execute("SELECT * FROM purchase_orders WHERE id = %s" + (" FOR UPDATE" if lock else ""), (order_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Pedido no encontrado.")
+    return row
+
+
+def order_lines(cur, order_id, owner):
+    cur.execute(
+        """SELECT l.*, p.name,
+                  COALESCE((SELECT sum(rl.qty_milli) FROM receipt_lines rl
+                   JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
+                   WHERE r.purchase_order_id = l.order_id AND r.status = 'approved'
+                     AND rl.product_id = l.product_id), 0) AS received
+           FROM purchase_order_lines l JOIN products p ON (p.tenant_id, p.id) = (l.tenant_id, l.product_id)
+           WHERE l.order_id = %s ORDER BY lower(p.name), l.product_id""",
+        (order_id,),
+    )
+    return [
+        {"productId": str(row["product_id"]), "name": row["name"], "unit": row["unit"],
+         "orderedMilli": row["qty_milli"], "receivedMilli": row["received"],
+         "pendingMilli": max(0, row["qty_milli"] - row["received"]),
+         **({"unitCostCents": row["unit_cost_cents"]} if owner else {})}
+        for row in cur.fetchall()
+    ]
+
+
+@router.get("/orders")
+def orders(request: Request, tenant_id: UUID, ctx: IdentityContext = Depends(receiving_actor)):
+    with inventory_transaction(request, tenant_id, ctx) as (cur, role):
+        cur.execute(
+            """SELECT id, supplier_name, status, created_at FROM purchase_orders
+               WHERE status IN ('issued', 'partial', 'received') OR (%s AND status = 'draft')
+               ORDER BY created_at DESC, id DESC""", (role == "owner",),
+        )
+        return {"items": [{"id": str(row["id"]), "supplier": row["supplier_name"],
+                           "status": row["status"], "createdAt": timestamp(row["created_at"])}
+                          for row in cur.fetchall()]}
+
+
+@router.post("/orders")
+def create_order(request: Request, tenant_id: UUID, body: Order,
+                 key: UUID = Header(alias="Idempotency-Key"), ctx: IdentityContext = Depends(receiving_actor)):
+    lines = distinct_lines(body.lines)
+    supplier = body.supplier.strip()
+    if not supplier:
+        raise HTTPException(422, "Escribe el nombre del proveedor.")
+    with inventory_transaction(request, tenant_id, ctx, write=True, owner=True) as (cur, _):
+        def apply():
+            prepared = []
+            for line in lines:
+                product = product_row(cur, line.productId, lock=True)
+                if not product["tracked"]:
+                    raise HTTPException(422, "El pedido requiere productos con inventario.")
+                validate_qty(line.quantityMilli, product)
+                prepared.append((line, product["unit"]))
+            cur.execute(
+                "INSERT INTO purchase_orders (tenant_id, supplier_name, created_by) VALUES (%s, %s, %s) RETURNING id",
+                (tenant_id, supplier, ctx.user.id),
+            )
+            order_id = cur.fetchone()["id"]
+            cur.executemany(
+                """INSERT INTO purchase_order_lines (tenant_id, order_id, product_id, qty_milli, unit_cost_cents, unit)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                [(tenant_id, order_id, line.productId, line.quantityMilli, line.unitCostCents, unit)
+                 for line, unit in prepared],
+            )
+            return 201, {"id": str(order_id), "status": "draft"}
+        return run_intent(cur, tenant_id, ctx.user.id, key, {
+            "action": "order", "supplier": supplier, "lines": [line.model_dump(mode="json") for line in lines],
+        }, apply)
+
+
+@router.post("/orders/{order_id}/issue")
+def issue_order(request: Request, tenant_id: UUID, order_id: UUID,
+                ctx: IdentityContext = Depends(receiving_actor)):
+    with inventory_transaction(request, tenant_id, ctx, write=True, owner=True) as (cur, _):
+        row = order_row(cur, order_id, lock=True)
+        if row["status"] == "draft":
+            if not order_lines(cur, order_id, False):
+                raise HTTPException(409, "Agrega productos antes de emitir el pedido.")
+            cur.execute("UPDATE purchase_orders SET status = 'issued', issued_at = now() WHERE id = %s", (order_id,))
+        elif row["status"] != "issued":
+            raise HTTPException(409, "El pedido ya cambió de estado.")
+        return {"id": str(order_id), "status": "issued"}
+
+
+@router.get("/orders/{order_id}")
+def order_detail(request: Request, tenant_id: UUID, order_id: UUID,
+                 ctx: IdentityContext = Depends(receiving_actor)):
+    with inventory_transaction(request, tenant_id, ctx) as (cur, role):
+        row = order_row(cur, order_id)
+        if role != "owner" and row["status"] in {"draft", "canceled"}:
+            raise HTTPException(404, "Pedido no encontrado.")
+        lines = order_lines(cur, order_id, role == "owner")
+        cur.execute(
+            """SELECT r.*, inventory_actor_name(r.tenant_id, r.created_by) AS actor,
+                      inventory_actor_name(r.tenant_id, r.approved_by) AS approver
+               FROM receipts r WHERE r.purchase_order_id = %s ORDER BY r.created_at DESC, r.id DESC""",
+            (order_id,),
+        )
+        receipts = [
+            {"id": str(r["id"]), "status": r["status"], "shipmentRef": r["shipment_ref"],
+             "createdAt": timestamp(r["created_at"]), "approvedAt": timestamp(r["approved_at"]),
+             "actor": r["actor"], "approver": r["approver"], "excessReason": r["excess_reason"]}
+            for r in cur.fetchall()
+        ]
+        cur.execute(
+            """SELECT rl.receipt_id, rl.product_id, rl.qty_milli FROM receipt_lines rl
+               JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
+               WHERE r.purchase_order_id = %s ORDER BY rl.product_id""", (order_id,),
+        )
+        receipts_by_id = {receipt["id"]: receipt for receipt in receipts}
+        for line in cur.fetchall():
+            receipts_by_id[str(line["receipt_id"])].setdefault("lines", []).append({
+                "productId": str(line["product_id"]), "quantityMilli": line["qty_milli"],
+            })
+        return {"id": str(order_id), "supplier": row["supplier_name"], "status": row["status"],
+                "items": lines, "receipts": receipts}
+
+
+@router.post("/orders/{order_id}/receipts")
+def create_receipt(request: Request, tenant_id: UUID, order_id: UUID, body: Receipt,
+                   key: UUID = Header(alias="Idempotency-Key"), ctx: IdentityContext = Depends(receiving_actor)):
+    lines = distinct_lines(body.lines)
+    if not (reference := body.shipmentRef.strip()):
+        raise HTTPException(422, "Escribe la referencia de la entrega.")
+    with inventory_transaction(request, tenant_id, ctx, write=True) as (cur, _):
+        def apply():
+            row = order_row(cur, order_id, lock=True)
+            if row["status"] not in {"issued", "partial"}:
+                raise HTTPException(409, "El pedido no admite más recepciones.")
+            units = {line["productId"]: line["unit"] for line in order_lines(cur, order_id, False)}
+            for line in lines:
+                if str(line.productId) not in units:
+                    raise HTTPException(422, "El producto no pertenece al pedido.")
+                validate_qty(line.quantityMilli, {"unit": units[str(line.productId)]})
+            cur.execute(
+                """INSERT INTO receipts (tenant_id, purchase_order_id, created_by, shipment_ref)
+                   VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
+                (tenant_id, order_id, ctx.user.id, reference),
+            )
+            receipt = cur.fetchone()
+            if not receipt:
+                return 409, {"code": "DUPLICATE_SHIPMENT", "message": "La entrega ya fue registrada."}
+            cur.executemany(
+                "INSERT INTO receipt_lines (tenant_id, receipt_id, product_id, qty_milli) VALUES (%s, %s, %s, %s)",
+                [(tenant_id, receipt["id"], line.productId, line.quantityMilli) for line in lines],
+            )
+            return 201, {"id": str(receipt["id"]), "status": "awaiting_approval"}
+        return run_intent(cur, tenant_id, ctx.user.id, key, {
+            "action": "receipt", "orderId": str(order_id), "shipmentRef": reference,
+            "lines": [line.model_dump(mode="json") for line in lines],
+        }, apply)
+
+
+@router.post("/receipts/{receipt_id}/approve")
+def approve_receipt(request: Request, tenant_id: UUID, receipt_id: UUID, body: Approval,
+                    key: UUID = Header(alias="Idempotency-Key"), ctx: IdentityContext = Depends(receiving_actor)):
+    reason = body.excessReason.strip()
+    with inventory_transaction(request, tenant_id, ctx, write=True, owner=True) as (cur, _):
+        def apply():
+            cur.execute("SELECT purchase_order_id FROM receipts WHERE id = %s", (receipt_id,))
+            receipt = cur.fetchone()
+            if not receipt:
+                raise HTTPException(404, "Recepción no encontrada.")
+            order_id = receipt["purchase_order_id"]
+            order = order_row(cur, order_id, lock=True)
+            cur.execute("SELECT status FROM receipts WHERE id = %s FOR UPDATE", (receipt_id,))
+            if cur.fetchone()["status"] == "approved":
+                return 200, {"id": str(receipt_id), "status": "approved", "orderStatus": order["status"]}
+            if order["status"] not in {"issued", "partial", "received"}:
+                raise HTTPException(409, "El pedido ya no se puede recibir.")
+            requested = {line["productId"]: line for line in order_lines(cur, order_id, False)}
+            cur.execute("SELECT product_id, qty_milli FROM receipt_lines WHERE receipt_id = %s ORDER BY product_id",
+                        (receipt_id,))
+            lines = cur.fetchall()
+            if not lines:
+                raise HTTPException(409, "La recepción no contiene productos.")
+            excess = any(line["qty_milli"] > requested[str(line["product_id"])]["pendingMilli"] for line in lines)
+            if excess and not reason:
+                # This validation has no effect. The owner may add an explicit decision.
+                raise HTTPException(409, detail={"code": "EXCESS_REASON_REQUIRED", "message": "Escribe el motivo para aprobar el excedente."})
+            for line in lines:
+                product_id, quantity = line["product_id"], line["qty_milli"]
+                product = product_row(cur, product_id, lock=True)
+                if not product["tracked"] or product["unit"] != requested[str(product_id)]["unit"]:
+                    raise HTTPException(409, "La unidad o el seguimiento del producto cambió.")
+                if product["stock_milli"] + quantity > PG_INT_MAX:
+                    raise HTTPException(422, "La recepción supera el máximo permitido.")
+                cur.execute("UPDATE products SET stock_milli = stock_milli + %s WHERE id = %s", (quantity, product_id))
+                cur.execute(
+                    """INSERT INTO inventory_movements
+                       (tenant_id, product_id, delta_milli, reason, employee_id, receipt_id)
+                       VALUES (%s, %s, %s, 'receipt', %s, %s)""",
+                    (tenant_id, product_id, quantity, ctx.user.id, receipt_id),
+                )
+            cur.execute(
+                """UPDATE receipts SET status = 'approved', approved_at = now(), approved_by = %s,
+                   excess_reason = %s WHERE id = %s""",
+                (ctx.user.id, reason if excess else None, receipt_id),
+            )
+            remaining = order_lines(cur, order_id, False)
+            status = "partial" if any(line["pendingMilli"] for line in remaining) else "received"
+            cur.execute(
+                """UPDATE purchase_orders SET status = %s,
+                   received_at = CASE WHEN %s = 'received' THEN COALESCE(received_at, now()) ELSE NULL END
+                   WHERE id = %s""",
+                (status, status, order_id),
+            )
+            return 200, {"id": str(receipt_id), "status": "approved", "orderStatus": status}
+        return run_intent(cur, tenant_id, ctx.user.id, key, {
+            "action": "approve", "receiptId": str(receipt_id), "excessReason": reason,
+        }, apply)

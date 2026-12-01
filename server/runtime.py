@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 006_offline_cash.sql,
+runtime concern: apply migrations/001_schema.sql through 008_mobile_receiving.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -49,6 +49,8 @@ from .config import Settings
 from .db_pg import SERVICE_ROLE, create_pool
 from .employee_operations_pg import router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
+from .mobile_inventory_pg import router as mobile_inventory_router
+from .mobile_receiving_pg import router as mobile_receiving_router
 from .owner_phone import PhoneAuth, PhoneSettings, register_phone
 from .owner_operations_pg import router as owner_operations_router
 from .routes_platform import register as register_platform_routes
@@ -98,7 +100,7 @@ class ProductionRuntime:
         return cls(service_dsn=service_dsn)
 
 
-def _verify_invariants(conn: Any) -> None:
+def _verify_invariants(conn: Any, extra_tables: tuple[str, ...] = ()) -> None:
     """Fail closed when the login principal or migrated schema is unsafe.
 
     Runs on a fresh service connection (autocommit). It checks the login
@@ -161,7 +163,7 @@ def _verify_invariants(conn: Any) -> None:
         for table, policy in cur.fetchall():
             policies.setdefault(table, set()).add(policy)
 
-    for table in _TENANT_ISOLATION_TABLES:
+    for table in _TENANT_ISOLATION_TABLES + extra_tables:
         rls, forced = flags.get(table, (False, False))
         if not rls or not forced:
             raise RuntimeError(table + " lacks RLS/FORCE row security")
@@ -339,8 +341,13 @@ def create_production_app(
         raise RuntimeError(
             "production runtime cannot connect as the service login principal"
         ) from exc
+    inventory_env = {**os.environ, **environ}
+    inventory_enabled = _env_bool(inventory_env, "ABARPAY_INVENTORY_V2", False)
+    receiving_enabled = inventory_enabled and _env_bool(inventory_env, "ABARPAY_INVENTORY_RECEIVING", False)
+    inventory_tables = ("inventory_intents", "inventory_cases") if inventory_enabled else ()
+    receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
     try:
-        _verify_invariants(verify_conn)
+        _verify_invariants(verify_conn, inventory_tables + receiving_tables)
         if phone_settings and not verify_conn.execute(
             "SELECT to_regclass('owner_auth.mobile_sessions')"
         ).fetchone()[0]:
@@ -389,6 +396,8 @@ def create_production_app(
         )
         app.state.settings = runtime_settings
         app.state.pool = pool
+        app.state.inventory_v2 = inventory_enabled
+        app.state.inventory_receiving = receiving_enabled
         app.state.identity_store = identity_store
         app.state.onboarding_store = onboarding_store
         app.state.onboarding_service = OnboardingService(onboarding_store)
@@ -404,6 +413,8 @@ def create_production_app(
         register_business_routes(app, pool)
         app.include_router(owner_operations_router)
         app.include_router(employee_operations_router)
+        app.include_router(mobile_inventory_router)
+        app.include_router(mobile_receiving_router)
         app.add_exception_handler(OnboardingError, _onboarding_error_handler)
         app.include_router(signup_router)
         app.include_router(health_router)

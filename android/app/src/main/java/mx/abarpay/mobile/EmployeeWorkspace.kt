@@ -52,6 +52,12 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             EmployeeAccess(it.getString("id"), it.getString("name"), true, false, false)
         })
     }
+    val inventoryActor = auth.inventoryActor(baseUrl)
+    var inventoryStores by remember(baseUrl, inventoryActor) {
+        mutableStateOf(JSONArray(prefs.getString("$baseUrl:inventory:$inventoryActor", "[]")).objects().map {
+            EmployeeAccess(it.getString("id"), it.getString("name"), false, false, true)
+        })
+    }
     val scope = rememberCoroutineScope()
     var stores by remember { mutableStateOf<List<EmployeeAccess>?>(null) }
     var selectedId by rememberSaveable { mutableStateOf("") }
@@ -68,6 +74,11 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             try {
                 val current = api.memberships()
                 stores = current
+                inventoryStores = current.filter { it.canInventory }
+                val actor = auth.inventoryActor(baseUrl)
+                if (actor != null) prefs.edit().putString("$baseUrl:inventory:$actor", JSONArray(inventoryStores.map {
+                    JSONObject().put("id", it.tenantId).put("name", it.name)
+                }).toString()).apply()
                 cashStores = current.filter { it.canSell }.map {
                     it.copy(canFiado = false, canInventory = false)
                 }
@@ -106,7 +117,10 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    val availableStores = if (connected) stores.orEmpty() else cashStores
+    val availableStores = if (connected) stores.orEmpty() else (cashStores + inventoryStores)
+        .groupBy { it.tenantId }.values.map { matching ->
+            matching.first().copy(canSell = matching.any { it.canSell }, canInventory = matching.any { it.canInventory })
+        }
     val access = availableStores.find { it.tenantId == selectedId } ?: availableStores.singleOrNull()
     val closeOperation: () -> Unit = { operation = ""; refresh() }
     if (access != null) {
@@ -114,8 +128,13 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             OwnerCashScreen(auth, baseUrl, OwnerStore(access.tenantId, access.name), closeOperation)
             return
         }
-        if ((operation == "inventory" && access.canInventory) || (operation == "fiado" && access.canFiado)) {
-            EmployeeLedgerScreen(api, baseUrl, access, operation, closeOperation)
+        val actor = auth.inventoryActor(baseUrl)
+        if (operation == "inventory" && access.canInventory && actor != null) {
+            LinkedInventoryScreen(auth, baseUrl, access.tenantId, access.name, actor, false, closeOperation)
+            return
+        }
+        if (operation == "fiado" && access.canFiado) {
+            EmployeeFiadoScreen(api, baseUrl, access, closeOperation)
             return
         }
     }
@@ -133,7 +152,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             Text(access.name, style = MaterialTheme.typography.titleLarge)
             if (access.canSell) Button(onClick = { operation = "cash" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-cash")) { Text("Cobrar en efectivo") }
-            if (access.canInventory) Button(onClick = { operation = "inventory" }, enabled = !busy,
+            if (access.canInventory && auth.inventoryActor(baseUrl) != null) Button(onClick = { operation = "inventory" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-inventory")) { Text("Inventario") }
             if (access.canFiado) Button(onClick = { operation = "fiado" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-fiado")) { Text("Fiado") }
@@ -142,8 +161,9 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             }
         }
         if (!connected) {
-            Text(if (cashStores.isEmpty()) "Conéctate para consultar tu acceso."
-                else "Sin conexión · Solo caja en efectivo.")
+            Text(if (inventoryStores.isNotEmpty()) "Sin conexión · Inventario guardado disponible."
+                else if (cashStores.isNotEmpty()) "Sin conexión · Solo caja en efectivo."
+                else "Conéctate para consultar tu acceso.")
         } else if (stores?.isEmpty() == true) {
             Text("Por ahora no tienes acceso a una tienda. Habla con el dueño.")
         }
@@ -156,24 +176,17 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
     }
 }
 
-private fun countedMilli(text: String): Int? = text.trim().replace(',', '.')
-    .takeIf { Regex("^\\d{1,7}(\\.\\d{1,3})?$").matches(it) }
-    ?.toBigDecimal()?.movePointRight(3)?.toLong()
-    ?.takeIf { it <= Int.MAX_VALUE }?.toInt()
-
 @Composable
-private fun EmployeeLedgerScreen(
+private fun EmployeeFiadoScreen(
     api: EmployeeApi,
     baseUrl: String,
     access: EmployeeAccess,
-    mode: String,
     onClose: () -> Unit,
 ) {
-    val inventory = mode == "inventory"
-    val path = "/api/employee/" + access.tenantId + if (inventory) "/inventory" else "/fiado/customers"
+    val path = "/api/employee/" + access.tenantId + "/fiado/customers"
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("abarpay_employee_work", Context.MODE_PRIVATE) }
-    val journal = baseUrl + ":" + access.tenantId + ":" + mode
+    val journal = baseUrl + ":" + access.tenantId + ":fiado"
     val scope = rememberCoroutineScope()
     var pending by remember(journal) { mutableStateOf(prefs.getString(journal, null)?.let(::JSONObject)) }
     var rows by remember { mutableStateOf(emptyList<JSONObject>()) }
@@ -215,7 +228,7 @@ private fun EmployeeLedgerScreen(
         selected?.let { item ->
             val id = item.getString("id")
             selected = rows.find { it.getString("id") == id }
-            detail = if (!inventory && selected != null) api.request("$path/$id") else null
+            detail = if (selected != null) api.request("$path/$id") else null
         }
     }
 
@@ -232,11 +245,6 @@ private fun EmployeeLedgerScreen(
             if (failure.code in setOf(400, 404, 409, 422)) {
                 check(prefs.edit().remove(journal).commit())
                 pending = null
-                if (inventory && failure.code == 409) {
-                    selected = null
-                    amount = ""
-                    refreshData()
-                }
             }
             throw failure
         }
@@ -244,7 +252,6 @@ private fun EmployeeLedgerScreen(
         pending = null
         amount = ""
         note = ""
-        if (inventory) selected = null
         refreshData()
         notice = "Registro guardado."
     }
@@ -252,7 +259,7 @@ private fun EmployeeLedgerScreen(
     LaunchedEffect(journal) { run("Cargando…") { refreshData() } }
     BackHandler { if (progress.isEmpty()) onClose() }
     EmployeeLayout {
-        Text(if (inventory) "Inventario" else "Fiado", style = MaterialTheme.typography.headlineSmall)
+        Text("Fiado", style = MaterialTheme.typography.headlineSmall)
         Text(access.name)
         val item = selected
         if (pending != null) {
@@ -260,60 +267,52 @@ private fun EmployeeLedgerScreen(
             Button(onClick = { record(null, null) }, enabled = progress.isEmpty()) { Text("Confirmar registro pendiente") }
         } else if (item == null) {
             if (progress.isEmpty() && rows.isEmpty() && !error) {
-                Text(if (inventory) "Todavía no hay productos." else "Todavía no hay clientes de fiado.")
+                Text("Todavía no hay clientes de fiado.")
             }
             rows.forEach { row ->
-                val stock = if (!inventory) money(row.optLong("balanceCents")) else {
-                    if (row.optBoolean("unlimitedStock")) "Existencia ilimitada"
-                    else qtyText(row.getInt("stockMilli"), row.getString("unit"))
-                }
+                val balance = money(row.optLong("balanceCents"))
                 OutlinedButton(
                     onClick = {
                         selected = row
-                        amount = if (inventory) qtyInputText(row.getInt("stockMilli")) else ""
+                        amount = ""
                         note = ""
-                        if (!inventory) run("Consultando saldo…") { refreshData() }
+                        run("Consultando saldo…") { refreshData() }
                     },
-                    enabled = progress.isEmpty() && (!inventory || !row.optBoolean("unlimitedStock")),
+                    enabled = progress.isEmpty(),
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(row.getString("name") + " · " + stock) }
+                ) { Text(row.getString("name") + " · " + balance) }
             }
             OutlinedButton(onClick = { run("Actualizando…") { refreshData() } }, enabled = progress.isEmpty()) {
                 Text("Actualizar")
             }
         } else {
             Text(item.getString("name"), style = MaterialTheme.typography.titleMedium)
-            if (!inventory) {
-                detail?.let { Text("Saldo pendiente " + money(it.optLong("balanceCents"))) }
-                OutlinedButton(onClick = { payment = !payment }, enabled = progress.isEmpty()) {
-                    Text(if (payment) "Movimiento: Abono" else "Movimiento: Cargo manual")
-                }
+            detail?.let { Text("Saldo pendiente " + money(it.optLong("balanceCents"))) }
+            OutlinedButton(onClick = { payment = !payment }, enabled = progress.isEmpty()) {
+                Text(if (payment) "Movimiento: Abono" else "Movimiento: Cargo manual")
             }
             OutlinedTextField(
                 value = amount, onValueChange = { amount = it }, singleLine = true,
                 enabled = progress.isEmpty(),
-                label = { Text(if (inventory) "Existencia contada" else "Importe en pesos") },
+                label = { Text("Importe en pesos") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = note, onValueChange = { note = it.take(200) }, singleLine = true,
                 enabled = progress.isEmpty(),
-                label = { Text(if (inventory) "Motivo" else "Concepto") },
+                label = { Text("Concepto") },
                 modifier = Modifier.fillMaxWidth(),
             )
             val id = item.getString("id")
-            val count = countedMilli(amount)
             val cents = parseCashCents(amount)?.takeIf { it in 1..Int.MAX_VALUE.toLong() }
             Button(
-                enabled = progress.isEmpty() && note.isNotBlank() && (if (inventory) count != null else cents != null),
+                enabled = progress.isEmpty() && note.isNotBlank() && cents != null,
                 onClick = {
-                    if (inventory) record(JSONObject().put("stockMilli", count).put("expectedStockMilli", item.getInt("stockMilli"))
-                        .put("reason", note.trim()), "$path/$id/adjust")
-                    else record(JSONObject().put("amountCents", cents).put("kind", if (payment) "payment" else "charge")
+                    record(JSONObject().put("amountCents", cents).put("kind", if (payment) "payment" else "charge")
                         .put("note", note.trim()), "$path/$id/entries")
                 },
-            ) { Text(if (inventory) "Guardar ajuste" else "Registrar movimiento") }
+            ) { Text("Registrar movimiento") }
             OutlinedButton(onClick = { selected = null; detail = null; notice = "" }, enabled = progress.isEmpty()) {
                 Text("Volver a la lista")
             }

@@ -166,6 +166,8 @@ def _apply_migrations(dsn: str) -> None:
                 "004_owner_phone.sql",
                 "005_employee_phone.sql",
                 "006_offline_cash.sql",
+                "007_mobile_inventory.sql",
+                "008_mobile_receiving.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -952,3 +954,154 @@ def test_owner_inventory_fiado_expenses_and_team_are_tenant_scoped(migrated_dsn,
         assert other.get("/api/owner/expenses").status_code == 403
         assert owner.patch(member_path, json={"active": False}, headers=csrf).json()["active"] is False
         assert other.get("/api/catalog").status_code == 403
+
+
+def test_mobile_inventory_round_and_receiving(migrated_dsn, pg_cluster, monkeypatch):
+    import psycopg
+    from server.owner_phone import PhoneSettings
+
+    monkeypatch.setenv("ABARPAY_INVENTORY_V2", "1")
+    monkeypatch.setenv("ABARPAY_INVENTORY_RECEIVING", "1")
+    inbox = []
+    app = create_production_app(
+        env=_prod_env(migrated_dsn),
+        phone_settings=PhoneSettings(secrets.token_bytes(32), lambda _, code: inbox.append(code)),
+    )
+
+    def enroll(client, phone):
+        private, public = _make_device_key()
+        started = client.post("/api/auth/owner/phone/start", json={
+            "phone": phone, "deviceId": str(uuid.uuid4()), "publicKey": public,
+        })
+        assert started.status_code == 200, started.text
+        challenge = started.json()["challengeId"]
+        verified = client.post("/api/auth/owner/phone/verify", json={
+            "challengeId": challenge,
+            "signature": sign_device(private, "abarpay-owner-enroll:" + challenge), "code": inbox[-1],
+        })
+        assert verified.status_code == 200, verified.text
+        return {"Authorization": "Bearer " + verified.json()["accessToken"]}
+
+    with TestClient(app) as client:
+        owner = enroll(client, "5512340001")
+        employee = enroll(client, "5512340002")
+        store = client.post("/api/signup", headers=owner, json={"name": "Dueña QA", "storeName": "Inventario QA"})
+        assert store.status_code == 200, store.text
+        tenant = store.json()["tenant"]["id"]
+        employee_id = client.get("/api/me/memberships", headers=employee).json()["actorId"]
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("""INSERT INTO memberships (tenant_id, user_id, role, can_inventory, can_sell)
+                            VALUES (%s, %s, 'employee', true, true)""", (tenant, employee_id))
+            conn.execute("UPDATE users SET name = 'Empleado QA' WHERE id = %s", (employee_id,))
+            product = str(conn.execute(
+                """INSERT INTO products (tenant_id, name, aliases, unit, price_cents, stock_milli, category)
+                   VALUES (%s, 'Café 250 g', '["molido"]', 'pieza', 1800, 2000, 'Despensa') RETURNING id""",
+                (tenant,),
+            ).fetchone()[0])
+            conn.execute("INSERT INTO barcodes (tenant_id, product_id, code) VALUES (%s, %s, '0742')", (tenant, product))
+        base = f"/api/mobile/{tenant}/inventory/v2"
+        item = f"/products/{product}"
+
+        def write(path, data, headers=owner, key=None):
+            return client.post(base + path, json=data, headers={**headers, "Idempotency-Key": key or str(uuid.uuid4())})
+
+        snapshot = client.get(base, headers=employee, params={"q": " cafe ", "category": "Despensa"}).json()
+        assert snapshot["total"] == 1 and snapshot["counts"] == {"out": 0, "low": 1, "review": 0}
+        assert client.get(base + "/barcode", params={"code": "0742"}, headers=employee).json()["id"] == product
+        assert client.get(base, params={"q": "0742"}, headers=employee).json()["items"][0]["id"] == product
+        initial = snapshot["items"][0]["stockRevision"]
+        sale = client.post(f"/api/owner/pos/{tenant}/sales",
+                           headers={**employee, "Idempotency-Key": str(uuid.uuid4())},
+                           json={"items": [{"productId": product, "qtyMilli": 1000}],
+                                 "expectedTotalCents": 1800, "cashReceivedCents": 1800})
+        assert sale.status_code == 200, sale.text
+        assert write(item + "/operations", {"kind": "entry", "quantityMilli": 1000, "reason": "QA"}).status_code == 200
+        stale = write(item + "/operations", {"kind": "count", "quantityMilli": 0, "expectedRevision": initial}, employee)
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["code"] == "STALE_STOCK" and stale.json()["stockMilli"] == 2000
+        assert client.get(base, headers=employee, params={"status": "review"}).json()["total"] == 1
+
+        body = {"kind": "count", "quantityMilli": 0, "expectedRevision": stale.json()["stockRevision"]}
+        retry_key = str(uuid.uuid4())
+        recorded = write(item + "/operations", body, employee, retry_key)
+        assert recorded.status_code == 200, recorded.text
+        assert write(item + "/operations", body, employee, retry_key).json() == recorded.json()
+        assert write(item + "/operations", {**body, "quantityMilli": 1000}, employee, retry_key).json()["code"] == "IDEMPOTENCY_MISMATCH"
+        assert write(item + "/operations", {"kind": "exit", "quantityMilli": 1000, "reason": "QA"}, employee).json()["code"] == "INSUFFICIENT_STOCK"
+        case = "/cases/" + stale.json()["caseId"] + "/resolve"
+        resolution = {"reason": "Revisé el conteo", "movementId": recorded.json()["movementId"]}
+        assert write(case, resolution, employee).status_code == 403
+        assert write(case, resolution).status_code == 200
+        resolved = client.get(base + item, headers=employee).json()["cases"][0]
+        assert resolved["resolutionReason"] == "Revisé el conteo"
+        assert resolved["resolutionMovementId"] == recorded.json()["movementId"]
+        assert write(item + "/operations", {
+            "kind": "entry", "quantityMilli": 1000, "reason": "QA", "unit": "kg",
+        }).json()["code"] == "UNIT_CHANGED"
+        movement = client.get(base + item + "/history", headers=employee).json()["items"][0]
+        assert movement["actor"] == "Empleado QA" and movement["deltaMilli"] == -2000
+        assert write("/voice", {"text": "cero cafe 250 g"}, employee).json()["items"][0]["qtyMilli"] == 0
+
+        order_body = {"supplier": "Proveedor QA", "lines": [
+            {"productId": product, "quantityMilli": 12000, "unitCostCents": 200},
+        ]}
+        assert write("/orders", order_body, employee).status_code == 403
+        order = "/orders/" + write("/orders", order_body).json()["id"]
+        assert write(order + "/issue", {}).status_code == 200
+        assert "unitCostCents" not in client.get(base + order, headers=employee).json()["items"][0]
+        receipt_body = {"shipmentRef": "QA-1", "lines": [{"productId": product, "quantityMilli": 8000}]}
+        receipt_key = str(uuid.uuid4())
+        receipt = write(order + "/receipts", receipt_body, employee, receipt_key)
+        assert receipt.status_code == 201, receipt.text
+        assert receipt.json() == write(order + "/receipts", receipt_body, employee, receipt_key).json()
+        assert write(order + "/receipts", receipt_body, employee).status_code == 409
+        assert client.get(base + item, headers=owner).json()["stockMilli"] == 0
+        approval = "/receipts/" + receipt.json()["id"] + "/approve"
+        assert write(approval, {}, employee).status_code == 403
+        assert write(approval, {}).json()["orderStatus"] == "partial"
+        assert write(approval, {}).status_code == 200
+        assert client.get(base + item, headers=owner).json()["stockMilli"] == 8000
+        assert client.get(base + order, headers=employee).json()["items"][0]["pendingMilli"] == 4000
+        excess_body = {**receipt_body, "shipmentRef": "QA-2"}
+        excess = write(order + "/receipts", excess_body, employee)
+        assert excess.status_code == 201
+        excess_path = "/receipts/" + excess.json()["id"] + "/approve"
+        assert write(excess_path, {}).json()["detail"]["code"] == "EXCESS_REASON_REQUIRED"
+        assert client.get(base + item, headers=owner).json()["stockMilli"] == 8000
+        assert write(excess_path, {"excessReason": "El dueño acepta el excedente"}).json()["orderStatus"] == "received"
+        assert client.get(base + item, headers=owner).json()["stockMilli"] == 16000
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            next_product = str(conn.execute(
+                """INSERT INTO products (tenant_id, name, unit, price_cents, stock_milli)
+                   VALUES (%s, 'Frijol', 'kg', 200, 2147483647) RETURNING id""", (tenant,),
+            ).fetchone()[0])
+            if next_product < product:
+                # Make the overflow the second product in deterministic lock order.
+                conn.execute("UPDATE products SET stock_milli = %s WHERE id = %s", (2147483000, product))
+                conn.execute("UPDATE products SET stock_milli = %s WHERE id = %s", (1000, next_product))
+        lower, higher = sorted((product, next_product))
+        before_lower = client.get(base + "/products/" + lower, headers=owner).json()["stockMilli"]
+        rollback_lines = [{"productId": pid, "quantityMilli": 1000} for pid in (lower, higher)]
+        rollback_order = "/orders/" + write("/orders", {"supplier": "Prueba atómica", "lines": rollback_lines}).json()["id"]
+        assert write(rollback_order + "/issue", {}).status_code == 200
+        rollback = write(rollback_order + "/receipts", {"shipmentRef": "QA-atómica", "lines": rollback_lines})
+        assert rollback.status_code == 201
+        assert write("/receipts/" + rollback.json()["id"] + "/approve", {}).status_code == 422
+        assert client.get(base + "/products/" + lower, headers=owner).json()["stockMilli"] == before_lower
+        assert client.get(base + rollback_order, headers=owner).json()["receipts"][0]["status"] == "awaiting_approval"
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE memberships SET can_inventory = false WHERE tenant_id = %s AND user_id = %s",
+                         (tenant, employee_id))
+        assert write(item + "/operations", body, employee, retry_key).status_code == 403
+        assert client.get(base.replace(tenant, str(uuid.uuid4())), headers=owner).status_code == 403
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute(
+                """INSERT INTO products (tenant_id, name, unit, price_cents, stock_milli)
+                   SELECT %s, 'Artículo ' || to_char(i, 'FM0000'), 'pieza', 100, 1000
+                   FROM generate_series(1, 2000) AS i""", (tenant,),
+            )
+        page1 = client.get(base, headers=owner, params={"q": " articulo  ", "limit": 50}).json()
+        page2 = client.get(base, headers=owner, params={"q": " articulo  ", "limit": 50, "offset": 50}).json()
+        assert page1["total"] == 2000 and page1["items"][0]["name"] == "Artículo 0001"
+        assert page2["items"][0]["name"] == "Artículo 0051"
+        assert page2["counts"] == page1["counts"]

@@ -43,6 +43,12 @@ Usar únicamente el número mexicano sintético acordado para el laboratorio. La
 
 La aplicación QA conserva sus datos previos al instalar con `-r`. El POS SQLite y la caja PostgreSQL son flujos separados; el servidor clásico guardado en Ajustes no cambia la URL del acceso de dueño.
 
+## Verificación de Inventario
+
+El laboratorio incluye las migraciones 007 y 008 y activa el Inventario y la recepción móvil. El dueño entra por **Inicio → Herramientas → Inventario de la tienda**. Los empleados vinculados entran por **Mi turno → Inventario** cuando la tienda les otorga el permiso. Los APK QA deben apuntar únicamente al laboratorio.
+
+Para probar recuperación, interrumpir la respuesta a una operación después del commit usando un proxy local. Volver a abrir el mismo borrador y confirmar. El resultado debe conservar su movimiento. Probar también un conteo de cero, un conteo en kilos, un cambio en otra terminal y una entrega parcial que solo suma tras la aprobación del dueño.
+
 ## Verificación obtenida
 
 - `GET /api/health` → `{"status":"ok","runtime":"production","pg":"ok"}`.

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -61,6 +62,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun ContinuousScannerScreen(
     onResult: (String) -> Unit,
     onClose: () -> Unit,
+    instruction: String = "Acerca el código; se agrega solo",
+    returnLabel: String = "Toca la X para volver a la venta",
 ) {
     val context = LocalContext.current
     var granted by remember {
@@ -81,13 +84,13 @@ internal fun ContinuousScannerScreen(
             CameraPreview(onResult = onResult)
         }
         Column(
-            Modifier.fillMaxSize().padding(20.dp),
+            Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp),
             verticalArrangement = Arrangement.SpaceBetween,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Escanear producto", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                Text("Acerca el código; se agrega solo", color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                Text(instruction, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
             }
             Box(
                 Modifier
@@ -103,12 +106,12 @@ internal fun ContinuousScannerScreen(
                     }
                 }
             } else {
-                Text("Toca la X para volver a la venta", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+                Text(returnLabel, color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
             }
         }
         IconButton(
             onClick = onClose,
-            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+            modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(8.dp),
         ) {
             Icon(Icons.Outlined.Close, "Cerrar escáner", tint = Color.White)
         }

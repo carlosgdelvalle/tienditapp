@@ -84,7 +84,7 @@ object OwnerQrCrypto {
     }
 }
 
-data class OwnerStore(val tenantId: String, val name: String)
+data class OwnerStore(val tenantId: String, val name: String, val actorId: String? = null)
 
 /** Cliente HTTP para preparar y aprobar el ingreso a la consola. */
 class OwnerQrApi(private val baseUrl: String, private val accessToken: String) {
@@ -118,12 +118,14 @@ class OwnerQrApi(private val baseUrl: String, private val accessToken: String) {
             if (!response.isSuccessful) {
                 throw ApiFailure(response.code, "No se pudo cargar tu tienda.")
             }
-            val items = JSONObject(checkNotNull(response.body).string()).getJSONArray("items")
+            val data = JSONObject(checkNotNull(response.body).string())
+            val items = data.getJSONArray("items")
+            val actor = data.optString("actorId").ifBlank { null }
             return buildList {
                 for (i in 0 until items.length()) {
                     val member = items.getJSONObject(i)
                     if (member.optString("role") == "owner") {
-                        add(OwnerStore(member.getString("tenantId"), member.optString("storeName")))
+                        add(OwnerStore(member.getString("tenantId"), member.optString("storeName"), actor))
                     }
                 }
             }

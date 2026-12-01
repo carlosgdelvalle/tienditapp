@@ -1,6 +1,6 @@
 # Render · staging PostgreSQL desde cero
 
-Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `abarpay-api` ni su disco SQLite de demostración. El runtime PostgreSQL aún no incluye PEY, compras, analítica ni landing.
+Configuración recomendada para un entorno **nuevo y aislado**. No sustituye `abarpay-api` ni su disco SQLite de demostración. El runtime PostgreSQL incluye Inventario y recepción móvil bajo sus indicadores de habilitación. PEY, analítica y landing quedan fuera de este runtime.
 
 Hay dos consolas independientes: `/console` para la administración de cada comercio y `/platform` para el equipo interno de Abarpay. Las cuentas, sesiones, roles y cookies del staff son separados; cada integrante recibe una invitación individual, no una contraseña maestra compartida.
 
@@ -30,7 +30,13 @@ Hay dos consolas independientes: `/console` para la administración de cada come
 | `COOKIE_SAMESITE` | `lax` |
 | `PUBLIC_BASE_URL` | `https://<servicio-staging>.onrender.com` |
 
-No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` a `006_offline_cash.sql`, en orden, con el principal migrador. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` a `008_mobile_receiving.sql`, en orden, con el principal migrador. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+
+## Inventario móvil
+
+- `ABARPAY_INVENTORY_V2=true` habilita el inventario autenticado con migración 007. El inicio del runtime comprueba las políticas RLS de sus tablas antes de servir solicitudes.
+- `ABARPAY_INVENTORY_RECEIVING=true` habilita Compras y recepción junto con Inventario y la migración 008. Activarla después de verificar el recorrido de una entrega parcial y su aprobación repetida.
+- Las dos opciones vienen apagadas en el runtime. El laboratorio local las activa para verificación. Para desactivar una capacidad basta reiniciar con su opción apagada. Se conservan los movimientos, las decisiones y los borradores. Revisar en logs los resultados de operaciones y reintentos, y en Compras las recepciones pendientes.
 
 ## Acceso inicial del equipo Abarpay
 

@@ -1,0 +1,8 @@
+# 2026-12-01 · Android · Inventario y recepción en PostgreSQL
+
+- **Qué cambió.** Inventario de la tienda ofrece indicadores, búsqueda, ficha, historial, conteos y ajustes. Una misma pantalla atiende al dueño y al empleado vinculado. Compras y recepción agrega pedidos, remesas parciales y aprobación del dueño.
+- **Por qué.** Separar el conteo físico de las entradas y salidas y conservar el saldo cuando otro dispositivo registra una venta durante un conteo. [Requisito de producto](../diseno/requisito-inventario-android.md)
+- **Datos y puesta en servicio.** Migraciones 007 y 008. El runtime activa Inventario y recepción por separado. Retirar la opción correspondiente conserva los historiales y borradores. [Runbook de staging](../render-staging.md)
+- **Evidencia PostgreSQL.** Respuesta original al reintentar, revisión ante movimiento intermedio, inventario negativo de venta offline vinculado al folio, 2,000 SKU, aislamiento, revocación, rollback y recepción parcial o con excedente. Las pruebas ejecutan el runtime con rol restringido.
+- **Evidencia Samsung Galaxy A16.** Dueño y empleado al 100 % y 200 %. Conteo explícito a cero. Conteo de 1.250 kg con respuesta interrumpida después del commit, cierre de proceso y recuperación con un solo movimiento. Conflicto comprobado con dos sesiones vinculadas en el mismo teléfono. Pedido de 12 y recepción aprobada de 8 con 4 pendientes. Búsqueda por código escrito y apertura y cierre de cámara comprobados.
+- **Pendiente de aceptación.** Completar lectura con TalkBack y lectura física de código de barras. Los números del piloto operativo siguen por medir. Las pruebas se ejecutaron con datos ficticios en QA local.

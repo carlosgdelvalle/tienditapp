@@ -91,7 +91,8 @@ up() {
 
   for migration in \
     001_schema.sql 002_seed.sql 003_onboarding.sql \
-    004_owner_phone.sql 005_employee_phone.sql 006_offline_cash.sql; do
+    004_owner_phone.sql 005_employee_phone.sql 006_offline_cash.sql \
+    007_mobile_inventory.sql 008_mobile_receiving.sql; do
     container exec "$DB" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
       -v ON_ERROR_STOP=1 -f "/migrations/$migration" >/dev/null
   done
@@ -117,6 +118,8 @@ SQL
     --mount "type=bind,source=$LAB_DIR,target=/run/abarpay-lab" \
     --publish "127.0.0.1:8011:8000" \
     -e ABARPAY_RUNTIME=production \
+    -e ABARPAY_INVENTORY_V2="${ABARPAY_INVENTORY_V2:-true}" \
+    -e ABARPAY_INVENTORY_RECEIVING="${ABARPAY_INVENTORY_RECEIVING:-true}" \
     -e MODO_DEMO=false \
     -e SECURE_COOKIES=false \
     -e ABARPAY_STAGING_SIMULATED_SMS=true \

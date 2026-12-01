@@ -15,7 +15,8 @@ from server.tests.test_employee_phone_pg import (
 )
 
 
-def test_two_tills_keep_their_offline_receipts_and_flag_the_last_unit(runtime):
+def test_two_tills_keep_their_offline_receipts_and_flag_the_last_unit(runtime, monkeypatch):
+    monkeypatch.setattr(runtime.client.app.state, "inventory_v2", True)
     owner = _signup_owner(runtime, store_name="Tienda de caja offline")
     other_owner = _signup_owner(runtime, store_name="Tienda ajena a caja offline")
     employee = _enroll_phone(runtime)
@@ -93,6 +94,13 @@ def test_two_tills_keep_their_offline_receipts_and_flag_the_last_unit(runtime):
             (owner.tenant_id,),
         ).fetchone() == (2, 4200)
 
+    inventory = f"/api/mobile/{owner.tenant_id}/inventory/v2"
+    review = runtime.client.get(inventory, params={"status": "review"}, headers=owner.identity.auth).json()
+    assert review["counts"]["review"] == 1
+    detail = runtime.client.get(inventory + "/products/" + product_id, headers=owner.identity.auth).json()
+    assert len(detail["cases"]) == 1
+    assert detail["cases"][0]["saleId"] in expected_ids
+    assert detail["cases"][0]["movementId"]
     history = owner.client.get("/api/sales").json()["items"]
     assert {sale["saleId"] for sale in history} == set(expected_ids)
     assert other_owner.client.get("/api/sales").json()["items"] == []
