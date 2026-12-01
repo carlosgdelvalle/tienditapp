@@ -104,25 +104,27 @@ internal fun Action(
     subtitle: String? = null,
     primary: Boolean = false,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Card(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (primary) Violet else Color.White,
             contentColor = if (primary) Color.White else Purple,
         ),
     ) {
         Row(
-            Modifier.padding(20.dp).heightIn(min = if (primary) 78.dp else 52.dp),
+            Modifier.padding(horizontal = 16.dp, vertical = 14.dp).heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            androidx.compose.material3.Icon(icon, null, Modifier.size(if (primary) 42.dp else 30.dp))
-            Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
-                Text(title, fontSize = if (primary) 25.sp else 18.sp, fontWeight = FontWeight.Bold)
-                if (subtitle != null) Text(subtitle, fontSize = 12.sp, lineHeight = 16.sp)
+            androidx.compose.material3.Icon(icon, null, Modifier.size(30.dp))
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall)
             }
             androidx.compose.material3.Icon(Icons.Outlined.ChevronRight, null, Modifier.size(20.dp))
         }

@@ -15,6 +15,8 @@ class EmployeePermissionsUiTest : AppUiTest() {
         compose.onNodeWithTag("tab-Inicio").assertExists()
         compose.onNodeWithTag("tab-Fiado").assertExists()
         compose.onNodeWithTag("tab-Cobrar").assertDoesNotExist()
+        compose.onNodeWithTag("inicio-cobrar").assertDoesNotExist()
+        compose.onNodeWithTag("card-cobrado").assertDoesNotExist()
         compose.onNodeWithTag("tab-Inventario").assertDoesNotExist()
         compose.onNodeWithTag("tab-Reportes").assertDoesNotExist()
     }

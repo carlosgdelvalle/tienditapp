@@ -26,7 +26,7 @@ class TasksUiTest : AppUiTest() {
         // El empleado solo ve sus tareas asignadas y activas.
         compose.runOnIdle { model().select(model().ui.value.bootstrap!!.employees.first { it.id == 2 }) }
         compose.waitUntil(15_000) { model().ui.value.employee?.id == 2 && !model().ui.value.busy }
-        compose.onNodeWithText("Tareas del negocio").assertExists()
+        compose.onNodeWithText("Tus tareas de hoy").assertExists()
         compose.onNodeWithText("Contar inventario").assertExists()
         compose.onNodeWithText("Limpiar tienda").assertExists()
         compose.onNodeWithText("Revisar fechas de caducidad").assertDoesNotExist()
@@ -48,6 +48,6 @@ class TasksUiTest : AppUiTest() {
         compose.runOnIdle { model().select(model().ui.value.bootstrap!!.employees.first { it.id == 2 }) }
         compose.waitUntil(15_000) { model().ui.value.employee?.id == 2 && !model().ui.value.busy }
         compose.onNodeWithText("Contar inventario").assertDoesNotExist()
-        compose.onNodeWithText("No tienes tareas asignadas para hoy. El dueño puede asignarte desde su teléfono.").assertExists()
+        compose.onNodeWithText("No tienes tareas asignadas para hoy.").assertExists()
     }
 }

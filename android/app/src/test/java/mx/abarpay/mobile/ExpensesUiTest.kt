@@ -29,7 +29,10 @@ class ExpensesUiTest : AppUiTest() {
         waitReady()
         compose.runOnIdle { model().select(model().ui.value.bootstrap!!.employees.first { it.id == 2 }) }
         compose.waitUntil(15_000) { model().ui.value.employee?.id == 2 && !model().ui.value.busy }
-        compose.onNodeWithTag("registrar-gasto").assertExists()
+        compose.onNodeWithTag("inicio-cobrar").performClick()
+        compose.onNodeWithText("Buscar producto").assertIsDisplayed()
+        compose.onNodeWithTag("tab-Inicio").performClick()
+        scrollToTag("registrar-gasto").assertExists()
         // El dictado solo propone el gasto: nada se guarda hasta confirmar.
         compose.runOnIdle { model().expenseVoice("veinte pesos de gas") }
         compose.waitUntil(15_000) { !model().ui.value.busy && model().ui.value.expenseDraft?.amountCents == 2000L }
