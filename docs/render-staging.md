@@ -30,7 +30,7 @@ Hay dos consolas independientes: `/console` para la administración de cada come
 | `COOKIE_SAMESITE` | `lax` |
 | `PUBLIC_BASE_URL` | `https://<servicio-staging>.onrender.com` |
 
-No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 011, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 012, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
 
 ## CoDi en el demo PostgreSQL
 
@@ -98,3 +98,11 @@ Si se configura acceso telefónico, el runtime retira Auth0 del conjunto de emis
 - `ABARPAY_LOAD_DOTENV=1`: Render debe recibir variables desde su gestor de secretos, no desde un archivo.
 
 Nunca pegar valores secretos en `render.yaml`, documentación, tickets, capturas o chat.
+
+## Inscripción privada del dueño
+
+Configurar `ABARPAY_OWNER_SMS_PROVIDER=private` y aplicar la migración 012. Este modo habilita la vinculación por código privado y el inicio de sesión con la clave del dispositivo. Bloquea el envío por SMS y el alta de comercios desde el API. El comercio y la membresía se preparan con el propietario del esquema antes de emitir el código.
+
+Generar 32 bytes aleatorios en base64url sin relleno y entregar el código al dueño por un canal privado. Guardar solo su SHA-256 (hexadecimal), el UUID del usuario preasignado y un vencimiento breve en `owner_auth.private_enrollments`. El dueño abre **Consola → Entrar a mi tienda** en el Android configurado para este servicio y escribe el código. El intercambio verifica la firma del dispositivo y consume el código en la misma transacción que la vinculación. No publicar el código ni guardarlo en logs.
+
+En el primer arranque de Render, `python -m server.render_cutover` crea en el disco una copia consistente de SQLite y verifica su integridad. El archivo comercial histórico y la copia del personal viven en rutas separadas. Si existe un QR SQLite activo, el arranque se detiene para que se pueda conciliar con el runtime anterior.

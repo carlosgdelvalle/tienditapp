@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +84,19 @@ fun OwnerQrApprovalScreen(
     var signupStore by rememberSaveable { mutableStateOf("") }
     var rawQr by rememberSaveable { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var privateCode by remember { mutableStateOf("") }
+    var privateEnrollment by remember { mutableStateOf(false) }
+    LaunchedEffect(ownerAuth, connected, employeeInvitation) {
+        if (connected && employeeInvitation == null) {
+            try {
+                privateEnrollment = ownerAuth.privateEnrollmentAvailable()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                privateEnrollment = false
+            }
+        }
+    }
     var resendSeconds by remember { mutableStateOf(0) }
     var error by remember { mutableStateOf("") }
     var working by remember { mutableStateOf("") }
@@ -104,7 +118,7 @@ fun OwnerQrApprovalScreen(
     suspend fun openStore() {
         val token = ownerAuth.accessToken()
         if (token == null) {
-            step = "phone"
+            step = if (privateEnrollment && employeeInvitation == null) "private" else "phone"
             return
         }
         if (employeeInvitation != null) {
@@ -158,6 +172,7 @@ fun OwnerQrApprovalScreen(
         error = ""
         when (step) {
             "code" -> { code = ""; step = "phone" }
+            "private" -> { privateCode = ""; step = "ready" }
             "phone" -> if (employeeInvitation != null) step = "invitation" else onClose()
             "confirm", "scanning" -> { rawQr = ""; step = "scanReady" }
             else -> onClose()
@@ -317,6 +332,30 @@ fun OwnerQrApprovalScreen(
                     Text(if (resendSeconds > 0) "Puedes reenviar en ${resendSeconds} s" else "Reenviar código")
                 }
             }
+            "private" -> {
+                Text("Vincula este celular", style = MaterialTheme.typography.headlineSmall)
+                Text("Usa el código privado que recibiste para abrir tu tienda.")
+                OutlinedTextField(
+                    value = privateCode,
+                    onValueChange = { privateCode = it.trim().take(43) },
+                    label = { Text("Código privado") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    enabled = idle,
+                    modifier = Modifier.fillMaxWidth().testTag("private-owner-code"),
+                )
+                Button(
+                    onClick = {
+                        runAction("Vinculando celular…") {
+                            ownerAuth.redeemPrivateEnrollment(privateCode)
+                            privateCode = ""
+                            openStore()
+                        }
+                    },
+                    enabled = idle && privateCode.length == 43,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Vincular celular") }
+            }
             "signup" -> {
                 Text("Configura tu tienda", style = MaterialTheme.typography.headlineSmall)
                 OutlinedTextField(
@@ -342,6 +381,10 @@ fun OwnerQrApprovalScreen(
                 ) { Text("Crear mi tienda") }
             }
             "scanReady" -> {
+                if (privateEnrollment) {
+                    Button(onClick = { step = "cash" }, enabled = idle,
+                        modifier = Modifier.fillMaxWidth()) { Text("Cobrar") }
+                }
                 Text("Abre la consola", style = MaterialTheme.typography.headlineSmall)
                 Text("Abre Abarpay en tu computadora y escanea el código que aparece ahí.")
                 Button(onClick = { error = ""; step = "scanning" },

@@ -1,4 +1,4 @@
-# Aplicar después de importar la base existente; ver docs/despliegue-render.md.
+# Demo PostgreSQL y archivo SQLite; ver docs/render-staging.md.
 services:
   - type: web
     name: abarpay-api
@@ -10,7 +10,7 @@ services:
     numInstances: 1
     autoDeployTrigger: 'off'
     buildCommand: pip install -r server/requirements.txt
-    startCommand: test -s "$ABARPAY_DB" && exec python -m uvicorn server.main:app --host 0.0.0.0 --port "$PORT" --workers 1 --no-access-log
+    startCommand: python -m server.render_cutover && exec python -m uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port "$PORT" --workers 1 --no-access-log
     healthCheckPath: /api/health
     disk:
       name: disk
@@ -23,8 +23,26 @@ services:
         value: /var/data/abarpay.db
       - key: ABARPAY_LOAD_DOTENV
         value: '0'
+      - key: ABARPAY_PLATFORM_DB
+        value: /var/data/platform-auth.db
+      - key: ABARPAY_PLATFORM_SETUP_OPEN
+        value: '0'
+      - key: ABARPAY_RUNTIME
+        value: production
+      - key: ABARPAY_OWNER_SMS_PROVIDER
+        value: private
+      - key: ABARPAY_INVENTORY_V2 # gitleaks:allow (public feature flag name)
+        value: '1'
       - key: MODO_DEMO
-        value: 'true'
+        value: 'false'
+      - key: ABARPAY_PG_DSN
+        sync: false
+      - key: ABARPAY_PG_CODI_TENANT_ID
+        sync: false
+      - key: ABARPAY_PG_PEY_API_KEY
+        sync: false
+      - key: ABARPAY_PG_PEY_WEBHOOK_SECRET
+        sync: false
       - key: PEY_DEMO_CHARGE_CENTS
         value: '1'
       - key: ABARPAY_TZ

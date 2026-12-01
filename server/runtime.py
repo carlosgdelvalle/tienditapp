@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 011_pg_landing.sql,
+runtime concern: apply migrations/001_schema.sql through 012_private_owner_enrollment.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -252,6 +252,7 @@ def invite_page(token: str):
 @signup_router.post("/signup")
 def signup(
     body: ProductionSignupIn,
+    request: Request,
     ctx: IdentityContext = Depends(require_identity),
     service: OnboardingService = Depends(_onboarding_service),
 ) -> dict[str, Any]:
@@ -261,7 +262,7 @@ def signup(
     create merchant tenants.
     """
 
-    if ctx.user.idp not in {"phone", "auth0"}:
+    if request.app.state.private_owner_enrollment or ctx.user.idp not in {"phone", "auth0"}:
         raise HTTPException(
             status_code=403,
             detail="Esta cuenta no puede registrar tiendas.",
@@ -353,6 +354,7 @@ def create_production_app(
     config = auth_config or AuthConfig.from_env(environ)
     if phone_settings:
         config = replace(config, issuers=tuple(i for i in config.issuers if i.kind != "auth0"))
+    private_enrollment = phone_settings is not None and phone_settings.send is None
     if not config.enabled and not phone_settings:
         raise RuntimeError("production runtime requires owner phone sign-in or at least one OIDC issuer")
 
@@ -377,6 +379,10 @@ def create_production_app(
             "SELECT to_regclass('owner_auth.mobile_sessions')"
         ).fetchone()[0]:
             raise RuntimeError("apply 004_owner_phone.sql before enabling owner phone sign-in")
+        if private_enrollment and not verify_conn.execute(
+            "SELECT to_regclass('owner_auth.private_enrollments')"
+        ).fetchone()[0]:
+            raise RuntimeError("apply 012_private_owner_enrollment.sql before enabling private enrollment")
     finally:
         verify_conn.close()
 
@@ -427,6 +433,7 @@ def create_production_app(
         )
         app.state.settings = runtime_settings
         app.state.pool = pool
+        app.state.private_owner_enrollment = private_enrollment
         app.state.codi_tenant = codi_tenant
         app.state.codi_secret = codi_secret
         app.state.codi_provider = codi_provider

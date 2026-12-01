@@ -46,11 +46,13 @@ def normalize_phone(phone: str) -> str:
 @dataclass(frozen=True)
 class PhoneSettings:
     pepper: bytes
-    send: Sender
+    send: Sender | None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> PhoneSettings | None:
         provider = env.get("ABARPAY_OWNER_SMS_PROVIDER", "").strip().lower()
+        if provider == "private":
+            return cls(secrets.token_bytes(32), None)
         if provider == "labsmobile":
             pepper = env.get("ABARPAY_OWNER_CODE_KEY", "").strip().encode()
             username = env.get("ABARPAY_LABSMOBILE_USERNAME", "").strip()
@@ -151,7 +153,7 @@ class PhoneAuth:
                 (challenge_id, device_id, phone, key, self._mac(challenge_id, code) if code else None,
                  300 if phone else 60),
             )
-        if code:
+        if code and self.settings.send is not None:
             try:
                 self.settings.send(phone, code)
             except Exception:
@@ -206,6 +208,33 @@ class PhoneAuth:
         if token is None:
             raise error
         return token
+
+    def redeem_private(self, code: str, device_id: UUID, key: str, signature: str) -> str:
+        error = HTTPException(401, "El código privado venció o no es válido.")
+        digest = sha256_hex(code)
+        if not verify_device_signature(key, f"abarpay-owner-private:{device_id}:{digest}", signature):
+            raise error
+        with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """UPDATE owner_auth.private_enrollments SET used_at = now()
+                   WHERE code_hash = %s AND used_at IS NULL AND expires_at > now()
+                   RETURNING user_id""", (digest,),
+            )
+            invitation = cur.fetchone()
+            if not invitation:
+                raise error
+            user_id = invitation["user_id"]
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('owner-device'))", (str(device_id),))
+            cur.execute(
+                """INSERT INTO owner_auth.credentials (phone, user_id, device_id)
+                   VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING user_id""",
+                (f"private:{user_id}", user_id, device_id),
+            )
+            if cur.fetchone() is None:
+                raise HTTPException(409, "Esta cuenta o este celular ya está vinculado.")
+            cur.execute("SELECT public.save_device(%s, %s, %s, 'Abarpay', now(), now())",
+                        (user_id, str(device_id), key))
+            return self._issue(cur, device_id)
 
     def _enroll(self, cur, phone: str, device_id: UUID, key: str) -> str | None:
         # One first device for a verified number. An SMS on a different device
@@ -288,6 +317,12 @@ class PhoneFinish(DeviceFinish):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
+class PrivateEnroll(DeviceStart):
+    publicKey: str = Field(min_length=256, max_length=1000)
+    enrollmentCode: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    signature: str = Field(min_length=1, max_length=800)
+
+
 class PrivateInputRoute(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
@@ -321,8 +356,29 @@ def _require_invite_matches_phone(
         raise HTTPException(403, "La invitación no es válida o no corresponde a este número.")
 
 
+@router.get("/enrollment")
+def enrollment_options(request: Request):
+    return {"private": request.app.state.owner_phone.settings.send is None}
+
+
+@router.post("/private/redeem")
+def redeem_private(body: PrivateEnroll, request: Request, response: Response):
+    auth = request.app.state.owner_phone
+    if auth.settings.send is not None:
+        raise HTTPException(404, "El acceso privado no está habilitado.")
+    key = load_public_key(body.publicKey)
+    if not isinstance(key, RSAPublicKey) or key.key_size not in (2048, 3072, 4096):
+        raise HTTPException(422, "No se pudo verificar este celular.")
+    pem = key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    response.headers["Cache-Control"] = "no-store"
+    token = auth.redeem_private(body.enrollmentCode, body.deviceId, pem, body.signature)
+    return {"accessToken": token, "expiresIn": TOKEN_SECONDS}
+
+
 @router.post("/phone/start")
 def start_phone(body: PhoneStart, request: Request):
+    if request.app.state.owner_phone.settings.send is None:
+        raise HTTPException(404, "El acceso por SMS no está habilitado.")
     key = load_public_key(body.publicKey)
     if not isinstance(key, RSAPublicKey) or key.key_size not in (2048, 3072, 4096):
         raise HTTPException(422, "No se pudo verificar este celular.")
@@ -343,6 +399,8 @@ def start_device(body: DeviceStart, request: Request):
 
 @router.post("/phone/verify")
 def finish_phone(body: PhoneFinish, request: Request, response: Response):
+    if request.app.state.owner_phone.settings.send is None:
+        raise HTTPException(404, "El acceso por SMS no está habilitado.")
     response.headers["Cache-Control"] = "no-store"
     token = request.app.state.owner_phone.finish(body.challengeId, body.signature, body.code)
     return {"accessToken": token, "expiresIn": TOKEN_SECONDS}

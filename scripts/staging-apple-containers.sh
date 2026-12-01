@@ -92,7 +92,7 @@ up() {
   for migration in \
     001_schema.sql 002_seed.sql 003_onboarding.sql \
     004_owner_phone.sql 005_employee_phone.sql 006_offline_cash.sql \
-    007_mobile_inventory.sql 008_mobile_receiving.sql 009_pg_codi.sql 010_managed_pg.sql 011_pg_landing.sql; do
+    007_mobile_inventory.sql 008_mobile_receiving.sql 009_pg_codi.sql 010_managed_pg.sql 011_pg_landing.sql 012_private_owner_enrollment.sql; do
     container exec "$DB" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
       -v ON_ERROR_STOP=1 -f "/migrations/$migration" >/dev/null
   done

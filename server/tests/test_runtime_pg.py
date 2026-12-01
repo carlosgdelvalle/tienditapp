@@ -173,6 +173,7 @@ def _apply_migrations(dsn: str) -> None:
                 "009_pg_codi.sql",
                 "010_managed_pg.sql",
                 "011_pg_landing.sql",
+                "012_private_owner_enrollment.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1254,3 +1255,53 @@ def test_pg_landing_preserves_interest_retry(migrated_dsn):
         assert client.post(path, data=form).json()["duplicate"] is False
         assert client.post(path, data=form).json()["duplicate"] is True
         assert client.post(path, data={**form, "interest": "apk"}).status_code == 409
+
+
+def test_private_owner_enrollment_consumes_code_and_recovers_device(migrated_dsn, pg_cluster):
+    import psycopg
+
+    from server.identity import sha256_hex
+
+    code, expired = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        tenant, _, user = conn.execute(
+            "SELECT * FROM signup_tenant('phone', %s, '', 'Dueño QA', %s, 'Demo QA', 'Demo QA', 'America/Mexico_City')",
+            (str(uuid.uuid4()), "private-" + uuid.uuid4().hex),
+        ).fetchone()
+        for value, minutes in ((code, 15), (expired, -1)):
+            conn.execute(
+                """INSERT INTO owner_auth.private_enrollments (code_hash, user_id, expires_at)
+                   VALUES (%s, %s, now() + %s * interval '1 minute')""",
+                (sha256_hex(value), user, minutes),
+            )
+
+    app = create_production_app(env={**_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private"})
+    with TestClient(app) as client:
+        assert client.get("/api/auth/owner/enrollment").json() == {"private": True}
+        private, public = _make_device_key()
+        device = str(uuid.uuid4())
+
+        def redeem(value, signing_key=private):
+            signature = sign_device(signing_key, f"abarpay-owner-private:{device}:{sha256_hex(value)}")
+            return client.post("/api/auth/owner/private/redeem", json={
+                "deviceId": device, "publicKey": public, "enrollmentCode": value, "signature": signature,
+            })
+
+        other_key, _ = _make_device_key()
+        assert client.post("/api/auth/owner/phone/start", json={
+            "deviceId": device, "publicKey": public, "phone": "5512340001",
+        }).status_code == 404
+        assert redeem(expired).status_code == 401
+        assert redeem(code, other_key).status_code == 401
+        first = redeem(code)
+        assert first.status_code == 200
+        assert redeem(code).status_code == 401
+        challenge = client.post("/api/auth/owner/device/start", json={"deviceId": device}).json()["challengeId"]
+        signed = client.post("/api/auth/owner/device/verify", json={
+            "challengeId": challenge, "signature": sign_device(private, "abarpay-owner-signin:" + challenge),
+        })
+        assert signed.status_code == 200
+        headers = {"Authorization": "Bearer " + signed.json()["accessToken"]}
+        memberships = client.get("/api/me/memberships", headers=headers).json()["items"]
+        assert [(m["tenantId"], m["role"]) for m in memberships] == [(str(tenant), "owner")]
+        assert client.post("/api/signup", headers=headers, json={"name": "QA", "storeName": "Otra"}).status_code == 403

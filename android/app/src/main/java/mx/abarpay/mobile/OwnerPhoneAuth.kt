@@ -11,11 +11,14 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 interface OwnerAuth {
     fun inventoryActor(baseUrl: String): String? = null
     fun rememberInventoryActor(baseUrl: String, actor: String) {}
+    suspend fun privateEnrollmentAvailable(): Boolean = false
+    suspend fun redeemPrivateEnrollment(code: String) { error("Private enrollment unavailable") }
     suspend fun accessToken(): String?
     suspend fun startEnrollment(phone: String, inviteToken: String? = null): String
     suspend fun verifyEnrollment(challengeId: String, code: String)
@@ -51,6 +54,29 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
                 throw failure
             }
             cache(result)
+        }
+    }
+
+    override suspend fun privateEnrollmentAvailable(): Boolean = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(baseUrl.trimEnd('/') + "/api/auth/owner/enrollment").build()
+        client.newCall(request).execute().use { response ->
+            response.isSuccessful && JSONObject(checkNotNull(response.body).string()).optBoolean("private")
+        }
+    }
+
+    override suspend fun redeemPrivateEnrollment(code: String) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            val pair = OwnerDeviceKey.getOrCreate()
+            val deviceId = ownerDeviceId(app)
+            val digest = MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val signature = OwnerQrCrypto.sign(pair.private, "abarpay-owner-private:$deviceId:$digest")
+            check(prefs.edit().putBoolean("enrollment_attempted", true).commit())
+            val body = JSONObject().put("deviceId", deviceId)
+                .put("publicKey", OwnerQrCrypto.publicKeyPem(pair.public))
+                .put("enrollmentCode", code).put("signature", signature)
+            cache(post("private/redeem", body))
+            Unit
         }
     }
 
