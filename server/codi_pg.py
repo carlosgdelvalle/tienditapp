@@ -241,8 +241,8 @@ def process_webhook(request, config, webhook_id, qr, tx, amount, bank):
             # The callback may beat the QR response. A retry must still be eligible.
             raise HTTPException(404, "QR no registrado.")
         outcome = apply_payment_pg(cur, sale_id=sale["id"], transaction_id=tx, amount_cents=amount, source="webhook")
-        cur.execute("INSERT INTO webhook_events (tenant_id, webhook_id, outcome) VALUES (%s, %s, %s)",
-                    (tenant, webhook_id, outcome))
+        cur.execute("INSERT INTO webhook_events (tenant_id, webhook_id, outcome, sale_id) VALUES (%s, %s, %s, %s)",
+                    (tenant, webhook_id, outcome, sale["id"]))
         return {"ok": True, "outcome": outcome}
 
 

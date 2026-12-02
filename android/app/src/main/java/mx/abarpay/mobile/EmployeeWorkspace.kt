@@ -122,6 +122,21 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             matching.first().copy(canSell = matching.any { it.canSell }, canInventory = matching.any { it.canInventory })
         }
     val access = availableStores.find { it.tenantId == selectedId } ?: availableStores.singleOrNull()
+    val taskTenant = access?.tenantId
+    var tasks by remember(taskTenant, connected) { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(api, taskTenant, stores, connected) {
+        tasks = emptyList()
+        if (connected && taskTenant != null) {
+            try {
+                tasks = api.request("/api/employee/$taskTenant/tasks")
+                    .getJSONArray("items").objects().map { it.getString("title") }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                tasks = emptyList()
+            }
+        }
+    }
     val closeOperation: () -> Unit = { operation = ""; refresh() }
     if (access != null) {
         if (operation == "cash" && access.canSell) {
@@ -156,6 +171,10 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
                 modifier = Modifier.fillMaxWidth().testTag("employee-inventory")) { Text("Inventario") }
             if (access.canFiado) Button(onClick = { operation = "fiado" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-fiado")) { Text("Fiado") }
+            if (tasks.isNotEmpty()) {
+                Text("Tareas de hoy", style = MaterialTheme.typography.titleMedium)
+                tasks.forEach { Text(it) }
+            }
             if (!access.canSell && !access.canInventory && !access.canFiado) {
                 Text("Tu acceso está activo. Pide al dueño que te asigne una tarea.")
             }

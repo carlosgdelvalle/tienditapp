@@ -1,0 +1,290 @@
+'use strict';
+
+window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session}) => {
+  const $ = id => document.getElementById(id);
+  const sections = ['compras', 'tareas', 'soporte', 'ajustes'];
+  const orderLabels = {draft: 'Borrador', issued: 'Emitido', partial: 'Recepción parcial', received: 'Recibido', canceled: 'Cancelado'};
+  const purchases = '/api/owner/purchases';
+  const taskPath = '/api/owner/tasks';
+  const ticketPath = '/api/owner/support/tickets';
+  const showQty = n => quantity.format(n / 1000);
+  const units = item => item.unit || 'pieza';
+  let revision = 0;
+
+  function element(tag, text, children = []) {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    node.append(...children);
+    return node;
+  }
+
+  function button(label, action) {
+    const node = element('button', label);
+    node.type = 'button';
+    node.addEventListener('click', () => action(node));
+    return node;
+  }
+
+  function input(label, config = {}) {
+    const field = Object.assign(element('input'), config);
+    return {field, label: element('label', label, [field])};
+  }
+
+  function select(label, options, value = '') {
+    const field = element('select');
+    for (const [id, name] of options) {
+      const option = element('option', name);
+      option.value = id;
+      field.add(option);
+    }
+    field.value = value;
+    return {field, label: element('label', label, [field])};
+  }
+
+  function form(label, action, fields) {
+    const submit = element('button', label);
+    const result = element('form', null, [...fields, submit]);
+    result.addEventListener('submit', event => {
+      event.preventDefault();
+      action(submit);
+    });
+    return result;
+  }
+
+  function operation(section, action) {
+    const owner = session();
+    return async control => {
+      if (!owner || owner !== session() || control?.disabled) return;
+      if (control) control.disabled = true;
+      status(section + '-status', 'Cargando…');
+      try {
+        await action(() => owner === session() && location.hash === '#/' + section);
+      } catch (error) {
+        if (owner === session()) requestError(section + '-status', error, 'No se pudo completar. Intenta de nuevo.');
+      } finally {
+        if (control) control.disabled = false;
+      }
+    };
+  }
+
+  function write(path, body, method = 'POST') {
+    if (method !== 'POST') return api(path, {method, body});
+    const journal = 'abarpay.module.' + session().tenantId + '.' + path;
+    const payload = JSON.stringify(body);
+    let attempt;
+    try { attempt = JSON.parse(sessionStorage.getItem(journal)); } catch (_) { /* create a new intent */ }
+    const key = attempt?.payload === payload ? attempt.key : crypto.randomUUID();
+    sessionStorage.setItem(journal, JSON.stringify({payload, key}));
+    return api(path, {method, body, key}).then(result => {
+      sessionStorage.removeItem(journal);
+      return result;
+    }).catch(error => {
+      if (error.status && error.status < 500) sessionStorage.removeItem(journal);
+      throw error;
+    });
+  }
+
+  function amount(field, decimals) {
+    const parsed = scaledInput(field, decimals);
+    if (parsed === null || !Number.isSafeInteger(parsed)) throw new Error('Revisa las cantidades.');
+    return parsed;
+  }
+
+  async function loadPurchases(valid) {
+    const [data, catalog] = await Promise.all([api(purchases + '/orders'), api('/api/catalog')]);
+    if (!valid()) return;
+    const panel = $('compras-body');
+    const list = element('ul');
+    for (const order of data.items) {
+      list.append(element('li', null, [button(order.supplier + ' · ' + orderLabels[order.status],
+        operation('compras', check => openOrder(order.id, check)))]));
+    }
+    if (!data.items.length) list.append(element('li', 'Todavía no hay pedidos.'));
+    const supplier = input('Proveedor', {required: true, maxLength: 120});
+    const rows = element('div');
+    const products = (catalog.items || catalog.products || []).filter(p => p.kind === 'producto' && !p.unlimitedStock);
+    const lines = [];
+    function addLine() {
+      if (lines.length >= 100) return;
+      const product = select('Producto', products.map(p => [p.id, p.name + ' (' + units(p) + ')']));
+      product.field.required = true;
+      const qty = input('Cantidad', {required: true, inputMode: 'decimal'});
+      const cost = input('Costo unitario MXN', {inputMode: 'decimal'});
+      const line = {product, qty, cost};
+      const row = element('fieldset', null, [product.label, qty.label, cost.label, button('Quitar línea', () => {
+        if (lines.length === 1) return;
+        lines.splice(lines.indexOf(line), 1);
+        row.remove();
+      })]);
+      lines.push(line);
+      rows.append(row);
+    }
+    addLine();
+    panel.replaceChildren(list, element('h3', 'Nuevo pedido'), products.length ?
+      form('Guardar borrador', operation('compras', async check => {
+        const result = await write(purchases + '/orders', {supplier: supplier.field.value, lines: lines.map(line => ({
+          productId: line.product.field.value, quantityMilli: amount(line.qty.field, 3),
+          unitCostCents: line.cost.field.value.trim() ? amount(line.cost.field, 2) : null,
+        }))});
+        if (check()) await openOrder(result.id, check);
+      }), [supplier.label, rows, button('Agregar línea', addLine)]) :
+      element('p', 'Agrega un producto con inventario para crear un pedido.'));
+    status('compras-status', '');
+  }
+
+  async function openOrder(id, valid) {
+    const order = await api(purchases + '/orders/' + id);
+    if (!valid()) return;
+    const root = purchases + '/orders/' + id;
+    const panel = $('compras-body');
+    const controls = [button('Volver a pedidos', operation('compras', loadPurchases))];
+    if (order.status === 'draft') controls.push(button('Emitir pedido', operation('compras', async check => {
+      await write(root + '/issue', {}); if (check()) await openOrder(id, check);
+    })));
+    if (['draft', 'issued', 'partial'].includes(order.status)) controls.push(button('Cancelar pedido',
+      operation('compras', async check => {
+        if (!confirm('¿Cancelar el pedido y cerrar las cantidades pendientes?')) { status('compras-status', ''); return; }
+        await write(root + '/cancel', {}); if (check()) await openOrder(id, check);
+      })));
+    const lines = element('ul', null, order.items.map(item => element('li',
+      item.name + ' · ' + showQty(item.orderedMilli) + ' pedidas · ' + showQty(item.receivedMilli) +
+      ' recibidas · ' + showQty(item.pendingMilli) + ' pendientes (' + item.unit + ')' +
+      (item.unitCostCents === null ? '' : ' · ' + money(item.unitCostCents) + ' por unidad'))));
+    panel.replaceChildren(element('h3', order.supplier + ' · ' + orderLabels[order.status]), ...controls, lines);
+    if (['issued', 'partial'].includes(order.status)) {
+      const reference = input('Referencia de entrega', {required: true, maxLength: 120});
+      const amounts = order.items.map(item => input('Recibidas de ' + item.name, {inputMode: 'decimal'}));
+      panel.append(form('Registrar entrega para revisión', operation('compras', async check => {
+        const receipt = order.items.map((item, index) => ({
+          productId: item.productId, quantityMilli: amounts[index].field.value.trim() ?
+            amount(amounts[index].field, 3) : 0,
+        })).filter(line => line.quantityMilli > 0);
+        await write(root + '/receipts', {shipmentRef: reference.field.value, lines: receipt});
+        if (check()) await openOrder(id, check);
+      }), [reference.label, ...amounts.map(entry => entry.label)]));
+    }
+    panel.append(element('h3', 'Recepciones'));
+    for (const receipt of order.receipts) {
+      const card = element('section');
+      card.append(element('h4', receipt.shipmentRef + ' · ' +
+        (receipt.status === 'approved' ? 'Aprobada' : 'Por aprobar')));
+      if (receipt.actor) card.append(element('p', 'Registró: ' + receipt.actor));
+      if (receipt.approver) card.append(element('p', 'Aprobó: ' + receipt.approver));
+      if (receipt.excessReason) card.append(element('p', 'Motivo del excedente: ' + receipt.excessReason));
+      const product = new Map(order.items.map(item => [item.productId, item]));
+      card.append(element('ul', null, (receipt.lines || []).map(line =>
+        element('li', product.get(line.productId)?.name + ' · ' + showQty(line.quantityMilli)))));
+      if (receipt.status === 'awaiting_approval') {
+        const reason = input('Motivo si apruebas un excedente', {maxLength: 180});
+        card.append(form('Aprobar recepción', operation('compras', async check => {
+          await write(purchases + '/receipts/' + receipt.id + '/approve', {excessReason: reason.field.value});
+          if (check()) await openOrder(id, check);
+        }), [reason.label]));
+      }
+      panel.append(card);
+    }
+    status('compras-status', '');
+  }
+
+  async function loadTasks(valid) {
+    const [tasks, team] = await Promise.all([api(taskPath), api('/api/tenant/members')]);
+    if (!valid()) return;
+    const employees = team.items.filter(item => item.role === 'employee' && item.active);
+    const choices = [['', 'Sin asignar'], ...employees.map(item => [item.userId, item.name || item.email])];
+    const panel = $('tareas-body');
+    panel.replaceChildren(element('h3', 'Nueva tarea'));
+    function taskForm(task) {
+      const title = input('Tarea', {required: true, maxLength: 120, value: task?.title || ''});
+      const assigned = select('Asignar a', choices, task?.employeeId || '');
+      const active = input('Activa', {type: 'checkbox', checked: task?.active ?? true});
+      return form(task ? 'Guardar tarea' : 'Crear tarea', operation('tareas', async check => {
+        await write(task ? taskPath + '/' + task.id : taskPath, {
+          title: title.field.value, employeeId: assigned.field.value || null, active: active.field.checked,
+        }, task ? 'PATCH' : 'POST');
+        if (check()) await loadTasks(check);
+      }), [title.label, assigned.label, active.label]);
+    }
+    panel.append(taskForm(null), element('h3', 'Tareas de la tienda'));
+    for (const task of tasks.items) panel.append(element('fieldset', null, [element('legend', task.title), taskForm(task)]));
+    status('tareas-status', '');
+  }
+
+  async function loadSupport(valid) {
+    const data = await api(ticketPath);
+    if (!valid()) return;
+    const panel = $('soporte-body');
+    const sale = input('Folio de venta', {required: true, maxLength: 36});
+    const note = input('Describe el problema', {maxLength: 1000});
+    const timeline = element('div');
+    panel.replaceChildren(form('Consultar venta', operation('soporte', async check => {
+      const trace = await api('/api/owner/support/sales/' + encodeURIComponent(sale.field.value.trim()));
+      if (!check()) return;
+      const statusLabels = {paid_pey: 'CoDi confirmado', paid_cash: 'Pagada en efectivo', pending: 'Pendiente',
+        por_conciliar: 'Por conciliar', expired: 'Vencida', failed: 'Fallida', creating_qr: 'Preparando QR'};
+      timeline.replaceChildren(element('h3', 'Seguimiento del folio'),
+        element('p', (statusLabels[trace.sale.status] || trace.sale.status) + ' · ' + money(trace.sale.chargedCents)),
+        ...trace.payments.map(item => element('p', (item.source === 'webhook' ? 'Webhook PEY' :
+          item.source === 'reconcile' ? 'Conciliación' : 'Caja') + ' · ' +
+          money(item.amountCents) + ' · ' + (item.applied ? 'Aplicado' : 'Sin aplicar'))),
+        ...trace.webhooks.map(item => element('p', 'Evento PEY · ' + ({
+          applied: 'Aplicado', amount_mismatch: 'Importe distinto', duplicate_transaction: 'Transacción repetida',
+          extra_payment: 'Pago adicional', late_payment: 'Pago tardío',
+        }[item.outcome] || item.outcome))));
+      status('soporte-status', '');
+    }), [sale.label]), timeline,
+    form('Abrir ticket', operation('soporte', async check => {
+      await write(ticketPath, {saleId: sale.field.value.trim(), note: note.field.value});
+      if (check()) await loadSupport(check);
+    }), [note.label]), element('h3', 'Tickets de la tienda'));
+    for (const ticket of data.items) {
+      const card = element('section', null, [element('h4', ticket.status === 'open' ? 'Abierto' : 'Resuelto'),
+        element('p', ticket.note), element('p', 'Folio ' + (ticket.saleId || 'sin folio'))]);
+      if (ticket.resolution) card.append(element('p', ticket.resolution));
+      if (ticket.status === 'open') {
+        const resolution = input('Resolución', {required: true, maxLength: 1000});
+        card.append(form('Resolver ticket', operation('soporte', async check => {
+          await write(ticketPath + '/' + ticket.id + '/resolve', {resolution: resolution.field.value});
+          if (check()) await loadSupport(check);
+        }), [resolution.label]));
+      }
+      panel.append(card);
+    }
+    status('soporte-status', '');
+  }
+
+  async function loadSettings(valid) {
+    const path = '/api/owner/settings';
+    const profile = await api(path);
+    if (!valid()) return;
+    const name = input('Nombre de la tienda', {required: true, maxLength: 120, value: profile.name});
+    const type = input('Giro', {maxLength: 80, value: profile.businessType});
+    const owner = input('Nombre del dueño', {maxLength: 120, value: profile.ownerName});
+    $('ajustes-body').replaceChildren(form('Guardar perfil', operation('ajustes', async check => {
+      const saved = await write(path, {name: name.field.value, businessType: type.field.value, ownerName: owner.field.value}, 'PATCH');
+      if (check()) {
+        $('store-name').textContent = saved.name;
+        status('ajustes-status', 'Perfil guardado.');
+      }
+    }), [name.label, type.label, owner.label]), element('p', 'Zona horaria: ' + profile.timezone),
+    element('p', profile.codiConfigured ? 'CoDi configurado para esta tienda.' : 'CoDi sin configurar.'),
+    button('Cerrar sesión', () => $('logout').click()));
+    status('ajustes-status', '');
+  }
+
+  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings};
+  return {
+    load(section) {
+      if (!loaders[section]) return false;
+      const current = ++revision;
+      operation(section, valid => loaders[section](() => valid() && current === revision))();
+      return true;
+    },
+    reset() {
+      revision += 1;
+      for (const section of sections) {
+        $(section + '-body').replaceChildren();
+        status(section + '-status', '');
+      }
+    },
+  };
+};

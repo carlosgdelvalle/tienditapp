@@ -175,6 +175,7 @@ def _apply_migrations(dsn: str) -> None:
                 "011_pg_landing.sql",
                 "012_private_owner_enrollment.sql",
                 "013_console_parity.sql",
+                "014_console_operations.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1358,6 +1359,7 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
         "ABARPAY_PG_CODI_CONFIGURATIONS": json.dumps(mappings),
         "ABARPAY_PLATFORM_DB": str(tmp_path / "platform.db"),
+        "ABARPAY_INVENTORY_V2": "1", "ABARPAY_INVENTORY_RECEIVING": "1",
     })
 
     def signed_enrollment(client, role, code):
@@ -1393,7 +1395,7 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
 
         _, a_csrf = browser_owners[0]
         _, b_csrf = browser_owners[1]
-        invitation = a.post(invite_path, headers=a_csrf, json={"name": "Empleado A", "canSell": True})
+        invitation = a.post(invite_path, headers=a_csrf, json={"name": "Empleado A", "canSell": True, "canInventory": True})
         assert invitation.status_code == 201, invitation.text
         invite = invitation.json()
         assert b.get(invite_path).json() == {"items": []}
@@ -1406,18 +1408,20 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         assert employee.post("/api/employee-enrollment/redeem", json=redeem_body).status_code == 200
         assert signed_enrollment(employee, "employee", invite["token"])[0].status_code == 401
         employee_auth = {"Authorization": "Bearer " + joined.json()["accessToken"]}
-        memberships = employee.get("/api/me/memberships", headers=employee_auth).json()["items"]
+        first_member = employee.get("/api/me/memberships", headers=employee_auth).json()
+        memberships = first_member["items"]
         assert [(m["tenantId"], m["role"], m["canSell"]) for m in memberships] == [(fixtures[0][0], "employee", True)]
         assert a.get(invite_path).json()["items"][0]["status"] == "accepted"
         other = b.post(invite_path, headers=b_csrf, json={"name": "Revocado"}).json()
         assert b.delete(invite_path + "/" + other["id"], headers=b_csrf).status_code == 200
         assert signed_enrollment(employee, "employee", other["token"])[0].status_code == 401
 
-        beta_invite = b.post(invite_path, headers=b_csrf, json={"name": "Empleado B", "canSell": True}).json()
+        beta_invite = b.post(invite_path, headers=b_csrf, json={"name": "Empleado B", "canSell": True, "canInventory": True}).json()
         beta_join, _, _, _ = signed_enrollment(employee, "employee", beta_invite["token"])
         assert beta_join.status_code == 200
         beta_auth = {"Authorization": "Bearer " + beta_join.json()["accessToken"]}
-        beta_memberships = employee.get("/api/me/memberships", headers=beta_auth).json()["items"]
+        second_member = employee.get("/api/me/memberships", headers=beta_auth).json()
+        beta_memberships = second_member["items"]
         assert [m["tenantId"] for m in beta_memberships] == [fixtures[1][0]]
         assert employee.get(f"/api/owner/pos/{fixtures[0][0]}/codi", headers=beta_auth).status_code == 403
 
@@ -1454,6 +1458,95 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
                 assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (4000,)
                 assert conn.execute("SELECT count(*) FROM payments WHERE tenant_id=%s AND applied", (tenant,)).fetchone() == (1,)
 
+        orders = "/api/owner/purchases/orders"
+        tasks = "/api/owner/tasks"
+        settings = "/api/owner/settings"
+        tickets = "/api/owner/support/tickets"
+
+        def write(client, path, data, csrf, key=None):
+            return client.post(path, json=data, headers={**csrf, "Idempotency-Key": key or str(uuid.uuid4())})
+
+        for index, (owner, other, csrf, other_csrf, auth, user) in enumerate([
+            (a, b, a_csrf, b_csrf, employee_auth, first_member["actorId"]),
+            (b, a, b_csrf, a_csrf, beta_auth, second_member["actorId"]),
+        ]):
+            tenant, _, product, _ = fixtures[index]
+            other_tenant = fixtures[1-index][0]
+            mobile = f"/api/mobile/{tenant}/inventory/v2"
+            own_order = write(owner, orders, {
+                "supplier": f"Proveedor {index}", "lines": [
+                    {"productId": product, "quantityMilli": 12000, "unitCostCents": 300},
+                ],
+            }, csrf)
+            assert own_order.status_code == 201, own_order.text
+            order_id = own_order.json()["id"]
+            order = orders + "/" + order_id
+            assert other.get(order).status_code == 404
+            assert other.post(order + "/issue", headers=other_csrf).status_code == 404
+            assert owner.post(order + "/issue", headers=csrf).status_code == 200
+            remote_order = employee.get(mobile + "/orders/" + order_id, headers=auth)
+            assert "unitCostCents" not in remote_order.json()["items"][0]
+            shipment = write(employee, mobile + "/orders/" + order_id + "/receipts", {
+                "shipmentRef": f"Paquete {index}", "lines": [{"productId": product, "quantityMilli": 8000}],
+            }, auth)
+            assert shipment.status_code == 201, shipment.text
+            receipt = shipment.json()["id"]
+            approve = "/api/owner/purchases/receipts/" + receipt + "/approve"
+            assert write(other, approve, {}, other_csrf).status_code == 404
+            assert write(employee, mobile + "/receipts/" + receipt + "/approve", {}, auth).status_code == 403
+            key = str(uuid.uuid4())
+            approved = write(owner, approve, {}, csrf, key)
+            assert approved.status_code == 200, approved.text
+            assert approved.json()["orderStatus"] == "partial"
+            assert write(owner, approve, {}, csrf, key).json() == approved.json()
+            assert write(owner, approve, {}, csrf).status_code == 200
+            line = owner.get(order).json()["items"][0]
+            assert (line["receivedMilli"], line["pendingMilli"], line["unitCostCents"]) == (8000, 4000, 300)
+            with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+                assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (12000,)
+                assert conn.execute("SELECT count(*) FROM inventory_movements WHERE receipt_id=%s", (receipt,)).fetchone() == (1,)
+
+            task = write(owner, tasks, {"title": f"Contar {index}", "employeeId": user}, csrf)
+            assert task.status_code == 200, task.text
+            task_id = task.json()["id"]
+            assert other.patch(tasks + "/" + task_id, json={"title": "Intruso"}, headers=other_csrf).status_code == 404
+            assert employee.get(f"/api/employee/{tenant}/tasks", headers=auth).json()["items"][0]["id"] == task_id
+            assert employee.get(f"/api/employee/{other_tenant}/tasks", headers=auth).status_code == 403
+            assert owner.patch(tasks + "/" + task_id, headers=csrf, json={
+                "title": f"Contar {index}", "employeeId": user, "active": False,
+            }).status_code == 200
+            assert employee.get(f"/api/employee/{tenant}/tasks", headers=auth).json()["items"] == []
+
+            sale = charges[index]["saleId"]
+            trace = "/api/owner/support/sales/" + sale
+            assert owner.get(trace).json()["webhooks"][0]["outcome"] == "applied"
+            assert other.get(trace).status_code == 404
+            assert write(other, tickets, {"saleId": sale, "note": "Otro comercio"}, other_csrf).status_code == 404
+            ticket = write(owner, tickets, {"saleId": sale, "note": "Consulta de prueba"}, csrf).json()["id"]
+            resolution = tickets + "/" + ticket + "/resolve"
+            assert write(other, resolution, {"resolution": "Otra tienda"}, other_csrf).status_code == 404
+            assert write(owner, resolution, {"resolution": "Verificado"}, csrf).json()["status"] == "resolved"
+
+            prior_profile = other.get(settings).json()
+            profile = owner.patch(settings, headers=csrf, json={"name": f"Perfil {index}", "businessType": "Papelería"})
+            assert profile.status_code == 200 and profile.json()["name"] == f"Perfil {index}"
+            assert other.get(settings).json() == prior_profile
+
+            lease = employee.post(f"/api/owner/pos/{tenant}/offline-lease", headers=auth)
+            assert lease.status_code == 200, lease.text
+            replace = invite_path + "/replacement/" + user
+            assert other.post(replace, headers=other_csrf).status_code == 404
+            replacement = owner.post(replace, headers=csrf)
+            assert replacement.status_code == 201, replacement.text
+            assert employee.get("/api/me/memberships", headers=auth).status_code == 200
+            new_device, _, _, retry = signed_enrollment(employee, "employee", replacement.json()["token"])
+            assert new_device.status_code == 200, new_device.text
+            assert employee.get("/api/me/memberships", headers=auth).status_code == 401
+            recovered = employee.post("/api/employee-enrollment/redeem", json=retry)
+            assert recovered.status_code == 200
+            new_auth = {"Authorization": "Bearer " + recovered.json()["accessToken"]}
+            assert employee.get("/api/me/memberships", headers=new_auth).json()["actorId"] == user
+
         mgmt = "/api/platform/management/tenants"
         assert a.get(mgmt).status_code == 401
         login = staff.post("/api/platform/auth/login", json={"email": "staff@example.test", "password": staff_password})
@@ -1465,3 +1558,25 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         directory = staff.get(mgmt).json()["items"]
         assert all(any(item["id"] == row[0] and item["codiConfigured"] and item["ownerEnrolled"] for item in directory) for row in fixtures)
         assert staff.get(mgmt, params={"q": fixtures[1][0]}).json()["items"][0]["id"] == fixtures[1][0]
+        origin = {"Origin": "https://testserver"}
+        body = {"name": "Comercio aprovisionado", "ownerName": "Dueño QA", "reason": "Alta de prueba"}
+        assert write(a, mgmt, body, origin).status_code == 401
+        assert write(staff, mgmt, body, {"Origin": "https://other.test"}).status_code == 403
+        provision_key = str(uuid.uuid4())
+        provision = write(staff, mgmt, body, origin, provision_key)
+        assert provision.status_code == 201, provision.text
+        assert write(staff, mgmt, body, origin, provision_key).json() == provision.json()
+        seeded = provision.json()["id"]
+        issuance = staff.post(f"{mgmt}/{seeded}/owner-enrollment", headers=origin, json={"reason": "Vinculación QA"})
+        assert issuance.status_code == 200, issuance.text
+        assert issuance.headers["cache-control"] == "no-store"
+        revoked = staff.request("DELETE", f"{mgmt}/{seeded}/owner-enrollment", headers=origin, json={"reason": "Prueba revocada"})
+        assert revoked.json() == {"revoked": True}
+        assert signed_enrollment(employee, "owner", issuance.json()["code"])[0].status_code == 401
+        issuance = staff.post(f"{mgmt}/{seeded}/owner-enrollment", headers=origin, json={"reason": "Nueva vinculación QA"})
+        enrolled, _, _, _ = signed_enrollment(employee, "owner", issuance.json()["code"])
+        assert enrolled.status_code == 200, enrolled.text
+        assert staff.post(f"{mgmt}/{seeded}/owner-enrollment", headers=origin,
+                          json={"reason": "Vinculación repetida"}).status_code == 409
+        audit = staff.get(f"{mgmt}/{seeded}/audit").json()["items"]
+        assert {entry["action"] for entry in audit} == {"tenant_provisioned", "owner_enrollment_issued", "owner_enrollment_revoked"}

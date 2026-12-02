@@ -70,6 +70,58 @@ def create(body: EmployeeInvite, request: Request, response: Response,
     return {"id": row["id"], "token": token, "expiresAt": row["expires_at"].timestamp()}
 
 
+@router.post("/invitations/replacement/{user_id}", status_code=201, dependencies=[Depends(enabled)])
+def replace_employee(user_id: UUID, request: Request, response: Response,
+                     owner: SessionContext = Depends(require_owner)):
+    token = "private_" + secrets.token_urlsafe(32)
+    with transaction(request, owner.tenant_id, owner.user_id) as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('employee-replacement'))", (str(user_id),))
+        cur.execute(
+            """SELECT m.name,m.can_sell,m.can_fiado,m.can_inventory,c.device_id
+               FROM public.list_tenant_members(%s) m JOIN owner_auth.credentials c USING (user_id)
+               WHERE m.user_id=%s AND owner_auth.replaceable_employee(%s,m.user_id)""",
+            (owner.tenant_id, user_id, owner.tenant_id),
+        )
+        member = cur.fetchone()
+        if member is None:
+            raise HTTPException(404, "Empleado vinculado no encontrado en esta tienda.")
+        # Supersede older links only after the employee exists and is eligible.
+        cur.execute("""UPDATE owner_auth.employee_enrollments SET revoked_at=now()
+                       WHERE replacement_user_id=%s AND accepted_at IS NULL AND revoked_at IS NULL""", (user_id,))
+        cur.execute(
+            """INSERT INTO owner_auth.employee_enrollments
+               (tenant_id,created_by,code_hash,name,can_sell,can_fiado,can_inventory,expires_at,
+                replacement_user_id,replaces_device_id)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,now()+interval '24 hours',%s,%s) RETURNING id,expires_at""",
+            (owner.tenant_id, owner.user_id, sha256_hex(token), member["name"], member["can_sell"],
+             member["can_fiado"], member["can_inventory"], user_id, member["device_id"]),
+        )
+        row = cur.fetchone()
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": row["id"], "token": token, "expiresAt": row["expires_at"].timestamp()}
+
+
+def replace_device(cur, invitation, device_id, pem):
+    user = invitation["replacement_user_id"]
+    old_device = invitation["replaces_device_id"]
+    # Same employee can have several issued links, but only the one bound to
+    # the still-current device can change the account.
+    cur.execute("SELECT device_id FROM owner_auth.credentials WHERE user_id=%s FOR UPDATE", (user,))
+    current = cur.fetchone()
+    cur.execute("SELECT owner_auth.replaceable_employee(%s,%s) AS eligible", (invitation["tenant_id"], user))
+    if not current or current["device_id"] != old_device or not cur.fetchone()["eligible"]:
+        raise HTTPException(409, "La vinculación cambió. Pide otra invitación.")
+    cur.execute("SELECT 1 FROM owner_auth.device_history WHERE device_id=%s", (device_id,))
+    if cur.fetchone() is not None:
+        raise HTTPException(409, "Abre la invitación desde el dispositivo nuevo.")
+    cur.execute("DELETE FROM owner_auth.mobile_sessions WHERE device_id=%s", (old_device,))
+    cur.execute("SELECT public.delete_device(%s,%s)", (user, str(old_device)))
+    cur.execute("SELECT public.revoke_sessions_for_user(%s)", (user,))
+    cur.execute("UPDATE owner_auth.credentials SET device_id=%s WHERE user_id=%s", (device_id, user))
+    cur.execute("SELECT public.save_device(%s,%s,%s,'Abarpay',now(),now())", (user, str(device_id), pem))
+    return user
+
+
 @router.get("/invitations", dependencies=[Depends(enabled)])
 def list_invitations(request: Request, owner: SessionContext = Depends(require_owner)):
     with transaction(request, owner.tenant_id, owner.user_id) as cur:
@@ -145,6 +197,11 @@ def redeem(body: EmployeeRedeem, request: Request, response: Response):
             bound = cur.fetchone()
             if bound is None or bound["user_id"] != row["accepted_by"] or auth._device_key(cur, body.deviceId) != pem:
                 raise invalid
+        elif row["replacement_user_id"] is not None:
+            user = replace_device(cur, row, body.deviceId, pem)
+            set_tenant_context(cur.connection, tenant_id=str(row["tenant_id"]), user_id=str(user))
+            cur.execute("UPDATE owner_auth.employee_enrollments SET accepted_at=now(), accepted_by=%s WHERE id=%s",
+                        (user, row["id"]))
         else:
             cur.execute("SELECT id FROM public.create_user('phone', %s, '', %s)", (str(uuid4()), row["name"]))
             user = cur.fetchone()["id"]

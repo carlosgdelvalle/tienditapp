@@ -38,12 +38,16 @@ Roles (SIMULADO identity, X-Platform-Role header):
 from __future__ import annotations
 
 import os
+import secrets
+from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from .identity import sha256_hex
 
 from .platform_auth import (
     COOKIE_NAME,
@@ -336,6 +340,16 @@ def _envelope(section_id: str, empty: bool) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+class ProvisionTenantIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    ownerName: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class OwnerEnrollmentIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=300)
+
+
 class LoginIn(BaseModel):
     email: str
     password: str
@@ -581,7 +595,7 @@ def register(app: Any) -> None:
 
     @api.get("/management/tenants")
     def management_tenants(request: Request, q: str = "", offset: int = 0) -> JSONResponse:
-        _require_staff(request, store, set(SUPER_ROLES) | {"operations"})
+        staff = _require_staff(request, store, set(SUPER_ROLES) | {"operations"})
         pool = getattr(request.app.state, "pool", None)
         if pool is None:
             raise HTTPException(404, "Management requiere PostgreSQL.")
@@ -603,7 +617,108 @@ def register(app: Any) -> None:
                 for tenant, name, status, timezone, enrolled in rows[:50]
             ],
             "hasMore": len(rows) > 50,
+            "canProvision": request.app.state.private_owner_enrollment and staff.role in SUPER_ROLES and not staff.must_change_password,
         }, headers={"Cache-Control": "no-store"})
+
+    def management_write(request: Request):
+        staff = _require_staff(request, store, set(SUPER_ROLES))
+        if staff.must_change_password:
+            raise HTTPException(403, "Cambia tu contraseña para continuar.")
+        base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
+        if request.headers.get("origin") != base.rstrip("/"):
+            raise HTTPException(403, "Abre Management desde la consola Abarpay.")
+        if not getattr(request.app.state, "private_owner_enrollment", False):
+            raise HTTPException(404, "El aprovisionamiento privado aún no está habilitado.")
+        return staff, request.app.state.pool
+
+    def audit(conn, staff, tenant, action, reason):
+        conn.execute("""INSERT INTO owner_auth.management_audit (staff_id,tenant_id,action,reason)
+                        VALUES (%s,%s,%s,%s)""", (str(staff.id), tenant, action, reason))
+
+    @api.post("/management/tenants", status_code=201)
+    def provision_tenant(body: ProvisionTenantIn, request: Request, key: UUID = Header(alias="Idempotency-Key")):
+        staff, pool = management_write(request)
+        name, owner, reason = body.name.strip(), body.ownerName.strip(), body.reason.strip()
+        if not name or not owner or not reason:
+            raise HTTPException(422, "Completa el comercio, el dueño y el motivo.")
+        slug = "management-" + uuid5(NAMESPACE_URL, f"abarpay:{staff.id}:{key}").hex
+        with pool.connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (slug,))
+            row = conn.execute("SELECT id,name FROM tenants WHERE slug=%s", (slug,)).fetchone()
+            if row:
+                if row[1] != name:
+                    raise HTTPException(409, "La clave corresponde a otro comercio.")
+                return {"id": str(row[0]), "name": row[1]}
+            tenant, _, _ = conn.execute(
+                """SELECT * FROM public.signup_tenant('phone',%s,'',%s,%s,%s,%s,'America/Mexico_City')""",
+                (str(uuid4()), owner, slug, name, name),
+            ).fetchone()
+            audit(conn, staff, tenant, "tenant_provisioned", reason)
+        return {"id": str(tenant), "name": name}
+
+    @api.post("/management/tenants/{tenant_id}/owner-enrollment")
+    def issue_owner_enrollment(tenant_id: UUID, body: OwnerEnrollmentIn, request: Request):
+        staff, pool = management_write(request)
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Escribe el motivo de la inscripción.")
+        code = secrets.token_urlsafe(32)
+        with pool.connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"owner-enrollment:{tenant_id}",))
+            row = conn.execute(
+                """SELECT o.user_id,o.enrolled FROM tenants t
+                   CROSS JOIN LATERAL owner_auth.management_owner(t.id) o
+                   WHERE t.id=%s AND t.status='active'""", (tenant_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "Comercio activo con dueño no encontrado.")
+            user, enrolled = row
+            if enrolled:
+                raise HTTPException(409, "El dueño ya tiene un dispositivo vinculado.")
+            conn.execute("""UPDATE owner_auth.private_enrollments SET expires_at=now()
+                            WHERE user_id=%s AND used_at IS NULL AND expires_at>now()""", (user,))
+            if conn.execute("SELECT enrolled FROM owner_auth.management_owner(%s)", (tenant_id,)).fetchone()[0]:
+                raise HTTPException(409, "El dueño ya tiene un dispositivo vinculado.")
+            expires = conn.execute(
+                """INSERT INTO owner_auth.private_enrollments (code_hash,user_id,expires_at)
+                   VALUES (%s,%s,now()+interval '15 minutes') RETURNING expires_at""", (sha256_hex(code), user),
+            ).fetchone()[0]
+            audit(conn, staff, tenant_id, "owner_enrollment_issued", reason)
+        return JSONResponse(content={"code": code, "expiresAt": expires.isoformat()},
+                            headers={"Cache-Control": "no-store"})
+
+    @api.delete("/management/tenants/{tenant_id}/owner-enrollment")
+    def revoke_owner_enrollment(tenant_id: UUID, body: OwnerEnrollmentIn, request: Request):
+        staff, pool = management_write(request)
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Escribe el motivo de la revocación.")
+        with pool.connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"owner-enrollment:{tenant_id}",))
+            changed = conn.execute(
+                """UPDATE owner_auth.private_enrollments SET expires_at=now()
+                   WHERE user_id=(SELECT user_id FROM owner_auth.management_owner(%s))
+                     AND used_at IS NULL AND expires_at>now() RETURNING 1""", (tenant_id,),
+            ).fetchall()
+            if changed:
+                audit(conn, staff, tenant_id, "owner_enrollment_revoked", reason)
+        return JSONResponse(content={"revoked": bool(changed)}, headers={"Cache-Control": "no-store"})
+
+    @api.get("/management/tenants/{tenant_id}/audit")
+    def management_audit(tenant_id: UUID, request: Request):
+        _require_staff(request, store, set(SUPER_ROLES))
+        pool = getattr(request.app.state, "pool", None)
+        if pool is None:
+            raise HTTPException(404, "Management requiere PostgreSQL.")
+        with pool.connection() as conn:
+            rows = conn.execute(
+                """SELECT staff_id,action,reason,created_at FROM owner_auth.management_audit
+                   WHERE tenant_id=%s ORDER BY created_at DESC LIMIT 50""", (tenant_id,),
+            ).fetchall()
+        return JSONResponse(content={"items": [
+            {"staffId": staff, "action": action, "reason": reason, "createdAt": date.isoformat()}
+            for staff, action, reason, date in rows
+        ]}, headers={"Cache-Control": "no-store"})
 
     # -- catalog and sections -------------------------------------------
     @api.get("/meta")

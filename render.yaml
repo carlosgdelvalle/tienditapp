@@ -33,6 +33,10 @@ services:
         value: private
       - key: ABARPAY_INVENTORY_V2 # gitleaks:allow (public feature flag name)
         value: '1'
+      - key: ABARPAY_INVENTORY_RECEIVING
+        value: '1'
+      - key: PUBLIC_BASE_URL
+        value: https://abarpay-api.onrender.com
       - key: MODO_DEMO
         value: 'false'
       - key: ABARPAY_PG_DSN

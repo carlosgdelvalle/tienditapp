@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from .auth_routes import IdentityContext, require_identity
 from .owner_operations_pg import (
+    _transaction,
     FiadoEntryCreate,
     StockAdjust,
     add_fiado_entry,
@@ -93,3 +94,18 @@ def employee_add_fiado_entry(
     actor: EmployeeContext = Depends(_require_employee("can_fiado")),
 ):
     return add_fiado_entry(request, actor.tenant_id, actor.user_id, customer_id, body, key)
+
+
+@router.get("/{tenant_id}/tasks")
+def employee_tasks(tenant_id: UUID, request: Request, ctx: IdentityContext = Depends(require_identity)):
+    if not isinstance(ctx.token, MobileIdentity):
+        raise HTTPException(403, "Entra desde tu celular vinculado.")
+    service: IdentityService = request.app.state.identity_service
+    if service.select_tenant(ctx.user.id, str(tenant_id)).role != "employee":
+        raise HTTPException(403, "Abre las tareas de tu turno.")
+    with _transaction(request, str(tenant_id), ctx.user.id, snapshot=True) as cur:
+        cur.execute("""SELECT d.id,d.title FROM day_tasks d JOIN memberships m
+                       ON (d.tenant_id,d.assigned_employee_id)=(m.tenant_id,m.user_id)
+                       WHERE d.assigned_employee_id=%s AND d.active AND m.active
+                       ORDER BY d.created_at DESC LIMIT 100""", (ctx.user.id,))
+        return {"items": cur.fetchall()}

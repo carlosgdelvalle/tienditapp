@@ -363,6 +363,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   function syncTeam() {
     const saved = syncForm('team', 'team-form', 'team-edit-status');
     $('team-editor').hidden = !saved && !teamMember;
+    $('replace-team-device').hidden = !privateInvites || !teamMember?.active;
     if (saved) $('team-member').textContent = saved.label;
   }
 
@@ -380,6 +381,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     }
     if (session() !== identity) return;
     privateInvites = true;
+    syncTeam();
     $('team-invite-phone-label').hidden = true;
     $('team-invite-phone').disabled = true;
     $('team-invite-name-label').hidden = false;
@@ -445,6 +447,23 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     const body = Object.fromEntries(Object.entries(teamFields).map(([field, key]) => [key, $(field).checked]));
     saveTeam({url: '/api/tenant/members/' + teamMember.userId, method: 'PATCH', label: memberName(teamMember), body});
   });
+  $('replace-team-device').addEventListener('click', async event => {
+    if (!teamMember || !privateInvites || !teamMember.active) return;
+    const control = event.currentTarget;
+    const identity = session();
+    if (!confirm('Sincroniza las ventas del celular anterior antes de entregar este enlace. El acceso anterior se cerrará cuando se vincule el celular nuevo.')) return;
+    control.disabled = true;
+    try {
+      const invitation = await api('/api/employee-enrollment/invitations/replacement/' + teamMember.userId, {method: 'POST'});
+      if (session() !== identity) return;
+      showInviteLink(invitation, true);
+      await loadPrivateInvites();
+      status('team-invite-status', 'Comparte el enlace privado con la persona desde su nuevo celular.');
+    } catch (error) {
+      if (session() === identity) requestError('team-edit-status', error, 'No se pudo preparar el reemplazo.');
+    } finally { control.disabled = false; }
+  });
+
   $('retry-team').addEventListener('click', () => saveTeam());
   $('cancel-team').addEventListener('click', () => {
     teamMember = null;
@@ -457,6 +476,12 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     $('team-invite-result').hidden = true;
     $('team-invite-url').value = '';
     $('team-invite-expiry').textContent = '';
+  }
+
+  function showInviteLink(invite, isPrivate) {
+    $('team-invite-url').value = new URL((isPrivate ? '/unirse#' : '/invite/') + encodeURIComponent(invite.token), location.origin).href;
+    $('team-invite-expiry').textContent = invite.expiresAt ? 'Vence el ' + formatDate(invite.expiresAt) : '';
+    $('team-invite-result').hidden = false;
   }
 
   $('team-invite-form').addEventListener('submit', async event => {
@@ -482,9 +507,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
       const path = privateInvites ? '/api/employee-enrollment/invitations' : '/api/tenant/members/invite';
       const invite = await api(path, {method: 'POST', body});
       if (session() !== identity) return;
-      $('team-invite-url').value = new URL((privateInvites ? '/unirse#' : '/invite/') + encodeURIComponent(invite.token), location.origin).href;
-      $('team-invite-expiry').textContent = invite.expiresAt ? 'Vence el ' + formatDate(invite.expiresAt) : '';
-      $('team-invite-result').hidden = false;
+      showInviteLink(invite, privateInvites);
       $('team-invite-form').reset();
       if (privateInvites) await loadPrivateInvites();
       status('team-invite-status', 'Invitación lista. Comparte el enlace con la persona invitada.');

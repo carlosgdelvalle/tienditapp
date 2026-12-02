@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .auth_routes import IdentityContext
+from .auth_routes import IdentityContext, SessionContext, require_owner
 from .business_pg import PG_INT_MAX
 from .mobile_inventory_pg import (
     inventory_transaction, mobile_actor, product_row, run_intent, timestamp, validate_qty,
@@ -82,7 +82,7 @@ def orders(request: Request, tenant_id: UUID, ctx: IdentityContext = Depends(rec
     with inventory_transaction(request, tenant_id, ctx) as (cur, role):
         cur.execute(
             """SELECT id, supplier_name, status, created_at FROM purchase_orders
-               WHERE status IN ('issued', 'partial', 'received') OR (%s AND status = 'draft')
+               WHERE status IN ('issued', 'partial', 'received') OR (%s AND status IN ('draft', 'canceled'))
                ORDER BY created_at DESC, id DESC""", (role == "owner",),
         )
         return {"items": [{"id": str(row["id"]), "supplier": row["supplier_name"],
@@ -264,3 +264,74 @@ def approve_receipt(request: Request, tenant_id: UUID, receipt_id: UUID, body: A
         return run_intent(cur, tenant_id, ctx.user.id, key, {
             "action": "approve", "receiptId": str(receipt_id), "excessReason": reason,
         }, apply)
+
+
+@router.post("/orders/{order_id}/cancel")
+def cancel_order(request: Request, tenant_id: UUID, order_id: UUID,
+                 ctx: IdentityContext = Depends(receiving_actor)):
+    with inventory_transaction(request, tenant_id, ctx, write=True, owner=True) as (cur, _):
+        row = order_row(cur, order_id, lock=True)
+        if row["status"] == "received":
+            raise HTTPException(409, "El pedido ya se recibió por completo.")
+        cur.execute("SELECT 1 FROM receipts WHERE purchase_order_id = %s AND status = 'awaiting_approval'", (order_id,))
+        if cur.fetchone():
+            raise HTTPException(409, "Revisa las recepciones pendientes antes de cancelar.")
+        cur.execute("UPDATE purchase_orders SET status='canceled' WHERE id=%s", (order_id,))
+        return {"id": str(order_id), "status": "canceled"}
+
+
+# Browser and Android use the same order/receipt state transitions and ledger.
+console_router = APIRouter(prefix="/api/owner/purchases")
+
+
+def browser_receiving(request: Request, owner: SessionContext = Depends(require_owner)):
+    if not request.app.state.inventory_receiving:
+        raise HTTPException(404, "Compras aún no está habilitado.")
+    user = request.app.state.identity_service.get_user(owner.user_id)
+    if user is None:
+        raise HTTPException(401, "Vuelve a iniciar sesión.")
+    return UUID(owner.tenant_id), IdentityContext(user, owner.session)
+
+
+@console_router.get("/orders")
+def browser_orders(request: Request, actor=Depends(browser_receiving)):
+    return orders(request, *actor)
+
+
+@console_router.post("/orders")
+def browser_create_order(request: Request, body: Order, key: UUID = Header(alias="Idempotency-Key"),
+                         actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    return create_order(request, tenant, body, key, ctx)
+
+
+@console_router.get("/orders/{order_id}")
+def browser_order(request: Request, order_id: UUID, actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    return order_detail(request, tenant, order_id, ctx)
+
+
+@console_router.post("/orders/{order_id}/issue")
+def browser_issue(request: Request, order_id: UUID, actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    return issue_order(request, tenant, order_id, ctx)
+
+
+@console_router.post("/orders/{order_id}/cancel")
+def browser_cancel(request: Request, order_id: UUID, actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    return cancel_order(request, tenant, order_id, ctx)
+
+
+@console_router.post("/orders/{order_id}/receipts")
+def browser_receive(request: Request, order_id: UUID, body: Receipt, key: UUID = Header(alias="Idempotency-Key"),
+                    actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    return create_receipt(request, tenant, order_id, body, key, ctx)
+
+
+@console_router.post("/receipts/{receipt_id}/approve")
+def browser_approve(request: Request, receipt_id: UUID, body: Approval, key: UUID = Header(alias="Idempotency-Key"),
+                    actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    return approve_receipt(request, tenant, receipt_id, body, key, ctx)

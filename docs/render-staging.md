@@ -30,7 +30,7 @@ Hay dos consolas independientes: `/console` para la administración de cada come
 | `COOKIE_SAMESITE` | `lax` |
 | `PUBLIC_BASE_URL` | `https://<servicio-staging>.onrender.com` |
 
-No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 013, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
+No usar el DSN del propietario/migrador para el proceso web. Aplicar `migrations/001_schema.sql` y las migraciones 003 a 014, en orden, con el propietario del esquema. Reservar `002_seed.sql` para pruebas aisladas. La 010 habilita las funciones propietarias bajo RLS sin conceder acceso al principal web. Después crear `abarpay_runtime` con `LOGIN NOSUPERUSER NOBYPASSRLS`, contraseña propia y `GRANT abarpay_app TO abarpay_runtime`.
 
 ## CoDi en el demo PostgreSQL
 
@@ -114,3 +114,13 @@ En el primer arranque de Render, `python -m server.render_cutover` crea en el di
 - Con el modo privado, Equipo emite enlaces de un solo uso con permisos y vencimiento de 24 horas. Android debe incluir el flujo de inscripción privada de empleados. Pegar el enlace solo en el canal privado seleccionado por el dueño.
 - Para los comercios adicionales, guardar `ABARPAY_PG_CODI_CONFIGURATIONS` en el entorno secreto de Render como arreglo JSON. Cada objeto tiene `tenantId`, `id` (UUID de versión), `apiKey`, `webhookSecret` y `active` (opcional, por defecto true). Configurar `/webhooks/pey/<id>` en PEY. Mantener las versiones anteriores con `active=false` mientras se pueden liquidar sus QR. La configuración CDV inicial conserva la ruta `/webhooks/pey`; dejarla disponible junto con sus credenciales durante la transición.
 - En `/platform`, Management ofrece un directorio real y de solo lectura para propietario, administrador y operaciones. Muestra el estado actual del comercio, vinculación del dueño y configuración de CoDi. Los demás paneles internos conservan sus datos SIMULADOS.
+
+## Compras, operación y aprovisionamiento
+
+Aplicar la migración 014 antes de desplegar. Activar `ABARPAY_INVENTORY_RECEIVING=1` junto con Inventario para habilitar Compras en web y Android. El dueño crea y emite pedidos; el personal con permiso de inventario puede registrar recepciones desde el teléfono. Aprobar en cualquiera de los dos clientes actualiza el mismo pedido y el mismo libro de inventario de forma idempotente. El costo se muestra solamente al dueño.
+
+**Tareas**, **Soporte** y **Ajustes** usan la sesión de la tienda. Soporte muestra el estado de la venta, pagos y el resultado de los webhooks posteriores a la migración 014. Los pagos anteriores conservan su origen. Los eventos históricos sin folio vinculado no se asignan por inferencia.
+
+Para reemplazar el dispositivo de un empleado, sincronizar antes las ventas sin conexión. En Equipo, editar el miembro y seleccionar **Vincular nuevo celular**. El enlace privado se usa en el dispositivo nuevo. El anterior sigue vinculado hasta el canje; entonces se revocan sus sesiones y se conserva el historial del empleado. Un enlace nuevo reemplaza el anterior. La operación está acotada a empleados de un solo comercio.
+
+En **Management**, propietario y administrador del equipo Abarpay pueden crear un comercio, emitir y revocar el código inicial del dueño y consultar la auditoría. Operaciones conserva el directorio de solo lectura. Configurar `PUBLIC_BASE_URL` con el origen HTTPS de la consola para verificar el origen de las escrituras. La emisión y la revocación requieren motivo y el código se entrega en privado. La configuración bancaria sigue el procedimiento separado de CoDi.

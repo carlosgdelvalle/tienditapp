@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 013_console_parity.sql,
+runtime concern: apply migrations/001_schema.sql through 014_console_operations.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -52,7 +52,7 @@ from .db_pg import SERVICE_ROLE, create_pool
 from .employee_operations_pg import router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
 from .mobile_inventory_pg import router as mobile_inventory_router
-from .mobile_receiving_pg import router as mobile_receiving_router
+from .mobile_receiving_pg import console_router as browser_receiving_router, router as mobile_receiving_router
 from .owner_phone import PhoneAuth, PhoneSettings, register_phone
 from .owner_operations_pg import router as owner_operations_router
 from .routes_landing import landing_page_response, register as register_landing_routes
@@ -215,6 +215,12 @@ def owner_console_operations():
         media_type="text/javascript",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+@console_router.get("/console/modules.js", include_in_schema=False)
+def owner_console_modules():
+    return FileResponse(SERVER_ROOT / "static" / "owner-modules.js",
+                        media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 @invite_router.get("/invite/{token}", include_in_schema=False)
@@ -400,6 +406,8 @@ def create_production_app(
             "SELECT to_regclass('owner_auth.mobile_sessions')"
         ).fetchone()[0]:
             raise RuntimeError("apply 004_owner_phone.sql before enabling owner phone sign-in")
+        if not verify_conn.execute("SELECT to_regclass('owner_auth.management_audit')").fetchone()[0]:
+            raise RuntimeError("apply 014_console_operations.sql before enabling the console")
         if private_enrollment and not all(verify_conn.execute(
             """SELECT to_regclass('owner_auth.private_enrollments'),
                       to_regclass('owner_auth.employee_enrollments')"""
@@ -495,6 +503,7 @@ def create_production_app(
         app.get("/unirse", include_in_schema=False)(enrollment_page)
         app.include_router(mobile_inventory_router)
         app.include_router(mobile_receiving_router)
+        app.include_router(browser_receiving_router)
         app.add_exception_handler(OnboardingError, _onboarding_error_handler)
         app.include_router(signup_router)
         app.include_router(health_router)

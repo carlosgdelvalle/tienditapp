@@ -353,6 +353,7 @@
       var init = options || {};
       var headers = { Accept: "application/json" };
       if (init.body !== undefined) headers["Content-Type"] = "application/json";
+      if (init.key) headers["Idempotency-Key"] = init.key;
       var response = await fetch(path, {
         method: init.method || "GET",
         headers: headers,
@@ -698,10 +699,21 @@
           data.items.map(item => '<li><strong>' + esc(item.name) + '</strong> · ' + esc(labels[item.status] || item.status) +
             ' · CoDi ' + (item.codiConfigured ? 'configurado' : 'sin configurar') +
             ' · ' + (item.ownerEnrolled ? 'Dueño vinculado' : 'Dueño por vincular') +
-            '<div class="muted">' + esc(item.id) + ' · ' + esc(item.timezone) + '</div></li>').join('') +
+            '<div class="muted">' + esc(item.id) + ' · ' + esc(item.timezone) + '</div>' +
+            (data.canProvision && item.status === "active" && !item.ownerEnrolled ?
+               '<button type="button" data-enroll-owner="' + esc(item.id) + '">Emitir código privado</button> ' +
+              '<button type="button" data-revoke-owner="' + esc(item.id) + '">Revocar código pendiente</button> ' : '') +
+            (data.canProvision ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
+            '</li>').join('') +
           '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
           (offset ? '<button id="merchants-prev">Anterior</button> ' : '') +
-          (data.hasMore ? '<button id="merchants-next">Siguiente</button>' : '');
+          (data.hasMore ? '<button id="merchants-next">Siguiente</button>' : '') +
+          (data.canProvision ? '<h3>Nuevo comercio</h3><form id="merchant-provision">' +
+            '<label>Nombre del comercio <input id="merchant-name" maxlength="120" required></label>' +
+            '<label>Nombre del dueño <input id="merchant-owner" maxlength="120" required></label>' +
+            '<label>Motivo <input id="merchant-reason" maxlength="300" required></label>' +
+            '<button>Crear comercio</button></form><div id="management-result"></div>' +
+            '<p id="management-status" role="status" class="status"></p>' : '');
         $("merchant-query").value = query;
         $("merchant-search").addEventListener("submit", event => {
           event.preventDefault();
@@ -709,6 +721,89 @@
         });
         $("merchants-prev")?.addEventListener("click", () => renderManagement(query, offset - 50));
         $("merchants-next")?.addEventListener("click", () => renderManagement(query, offset + 50));
+        const currentView = () => state.staff === staff && state.activeId === "management";
+        const panel = $("panel");
+        $("merchant-provision")?.addEventListener("submit", async event => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const control = form.querySelector("button");
+          const body = {
+            name: $("merchant-name").value, ownerName: $("merchant-owner").value, reason: $("merchant-reason").value,
+          };
+          const encoded = JSON.stringify(body);
+          if (form.dataset.intent !== encoded) {
+            form.dataset.key = crypto.randomUUID();
+            form.dataset.intent = encoded;
+          }
+          control.disabled = true;
+          try {
+            const created = await api("/api/platform/management/tenants", {method: "POST", body, key: form.dataset.key});
+            if (currentView()) await renderManagement(created.id);
+          } catch (error) {
+            if (currentView()) setStatus("management-status", error.message, "error");
+          } finally { control.disabled = false; }
+        });
+        for (const button of panel.querySelectorAll("[data-enroll-owner]")) {
+          button.addEventListener("click", async () => {
+            const reason = prompt("Motivo para emitir el código. Esto reemplaza cualquier código pendiente.");
+            if (!reason?.trim()) return;
+            button.disabled = true;
+            try {
+              const link = await api("/api/platform/management/tenants/" + button.dataset.enrollOwner +
+                "/owner-enrollment", {method: "POST", body: {reason}});
+              if (!currentView()) return;
+              const field = document.createElement("input");
+              field.readOnly = true;
+              field.value = link.code;
+              field.setAttribute("aria-label", "Código privado de un solo uso");
+              const note = document.createElement("p");
+              note.textContent = "Comparte este código en privado. Vence: " + new Date(link.expiresAt).toLocaleString("es-MX");
+              $("management-result").replaceChildren(note, field);
+              field.focus();
+              field.select();
+              setStatus("management-status", "Código emitido.", "ok");
+            } catch (error) {
+              if (currentView()) setStatus("management-status", error.message, "error");
+            } finally { button.disabled = false; }
+          });
+        }
+        for (const button of panel.querySelectorAll("[data-revoke-owner]")) {
+          button.addEventListener("click", async () => {
+            const reason = prompt("Motivo para revocar el código pendiente.");
+            if (!reason?.trim()) return;
+            button.disabled = true;
+            try {
+              const result = await api("/api/platform/management/tenants/" + button.dataset.revokeOwner +
+                "/owner-enrollment", {method: "DELETE", body: {reason}});
+              if (!currentView()) return;
+              $("management-result").replaceChildren();
+              setStatus("management-status", result.revoked ? "Código revocado." : "No hay un código pendiente.", "ok");
+            } catch (error) {
+              if (currentView()) setStatus("management-status", error.message, "error");
+            } finally { button.disabled = false; }
+          });
+        }
+        for (const button of panel.querySelectorAll("[data-merchant-audit]")) {
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            try {
+              const audit = await api("/api/platform/management/tenants/" + button.dataset.merchantAudit + "/audit");
+              if (!currentView()) return;
+              const labels = {tenant_provisioned: "Comercio creado", owner_enrollment_issued: "Código emitido", owner_enrollment_revoked: "Código revocado"};
+              const list = document.createElement("ul");
+              for (const entry of audit.items) {
+                const row = document.createElement("li");
+                row.textContent = (labels[entry.action] || entry.action) + " · " + entry.reason + " · " +
+                  new Date(entry.createdAt).toLocaleString("es-MX") + " · " + entry.staffId;
+                list.append(row);
+              }
+              $("management-result").replaceChildren(audit.items.length ? list : document.createTextNode("Sin cambios en Management."));
+            } catch (error) {
+              if (currentView()) setStatus("management-status", error.message, "error");
+            } finally { button.disabled = false; }
+          });
+        }
+
       } catch (error) {
         if (state.staff === staff && state.activeId === "management") showMessage("!", error.message, "");
       }

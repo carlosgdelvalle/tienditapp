@@ -322,3 +322,167 @@ def add_fiado_entry_route(
     ctx: SessionContext = Depends(require_owner),
 ):
     return add_fiado_entry(request, ctx.tenant_id, ctx.user_id, customer_id, body, key)
+
+
+class TaskInput(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    employeeId: UUID | None = None
+    active: bool = True
+
+
+@router.get("/tasks")
+def owner_tasks(request: Request, owner: SessionContext = Depends(require_owner)):
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        cur.execute("""SELECT id,title,active,assigned_employee_id AS "employeeId"
+                       FROM day_tasks ORDER BY active DESC, created_at DESC LIMIT 200""")
+        return {"items": cur.fetchall()}
+
+
+def save_task(request, owner, task_id, body, *, create=False):
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(422, "Escribe el título de la tarea.")
+    with _transaction(request, owner.tenant_id, owner.user_id) as cur:
+        if body.employeeId is not None:
+            cur.execute(
+                """SELECT 1 FROM public.list_tenant_members(%s)
+                   WHERE user_id=%s AND role='employee' AND active""", (owner.tenant_id, body.employeeId),
+            )
+            if cur.fetchone() is None:
+                raise HTTPException(422, "Elige un empleado activo de la tienda.")
+        if create:
+            cur.execute(
+                """INSERT INTO day_tasks (id,tenant_id,key,title,assigned_employee_id,active)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
+                (task_id, owner.tenant_id, str(task_id), title, body.employeeId, body.active),
+            )
+        else:
+            cur.execute(
+                "UPDATE day_tasks SET title=%s, assigned_employee_id=%s, active=%s WHERE id=%s",
+                (title, body.employeeId, body.active, task_id),
+            )
+        cur.execute('SELECT id,title,assigned_employee_id AS "employeeId",active FROM day_tasks WHERE id=%s', (task_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise HTTPException(404, "Tarea no encontrada.")
+        return row
+
+
+@router.post("/tasks")
+def create_task(request: Request, body: TaskInput, key: UUID = Header(alias="Idempotency-Key"),
+                owner: SessionContext = Depends(require_owner)):
+    return save_task(request, owner, uuid5(UUID(owner.tenant_id), f"task:{key}"), body, create=True)
+
+
+@router.patch("/tasks/{task_id}")
+def edit_task(request: Request, task_id: UUID, body: TaskInput,
+              owner: SessionContext = Depends(require_owner)):
+    return save_task(request, owner, task_id, body)
+
+
+class SupportInput(BaseModel):
+    saleId: UUID
+    note: str = Field(min_length=1, max_length=1000)
+
+
+class ResolutionInput(BaseModel):
+    resolution: str = Field(min_length=1, max_length=1000)
+
+
+@router.get("/support/tickets")
+def support_list(request: Request, owner: SessionContext = Depends(require_owner)):
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        cur.execute("""SELECT id,sale_id AS "saleId",note,status,resolution,
+                              created_at AS "createdAt",resolved_at AS "resolvedAt"
+                       FROM support_tickets ORDER BY created_at DESC,id DESC LIMIT 100""")
+        return {"items": cur.fetchall()}
+
+
+@router.post("/support/tickets")
+def support_open(request: Request, body: SupportInput, key: UUID = Header(alias="Idempotency-Key"),
+                 owner: SessionContext = Depends(require_owner)):
+    note = body.note.strip()
+    if not note:
+        raise HTTPException(422, "Describe lo que necesitas revisar.")
+    with _transaction(request, owner.tenant_id, owner.user_id) as cur:
+        ticket = _lock_intent(cur, owner.tenant_id, "support", key)
+        cur.execute("SELECT sale_id,note FROM support_tickets WHERE id=%s", (ticket,))
+        prior = cur.fetchone()
+        if prior:
+            if prior["sale_id"] != body.saleId or prior["note"] != note:
+                raise HTTPException(409, "La clave corresponde a otro ticket.")
+            return {"id": ticket}
+        cur.execute("SELECT 1 FROM sales WHERE id=%s", (body.saleId,))
+        if cur.fetchone() is None:
+            raise HTTPException(404, "Venta no encontrada.")
+        cur.execute("""INSERT INTO support_tickets (id,tenant_id,sale_id,note,opened_by)
+                       VALUES (%s,%s,%s,%s,%s)""", (ticket, owner.tenant_id, body.saleId, note, owner.user_id))
+        return {"id": ticket}
+
+
+@router.post("/support/tickets/{ticket_id}/resolve")
+def support_resolve(request: Request, ticket_id: UUID, body: ResolutionInput,
+                    owner: SessionContext = Depends(require_owner)):
+    resolution = body.resolution.strip()
+    if not resolution:
+        raise HTTPException(422, "Escribe cómo se resolvió el ticket.")
+    with _transaction(request, owner.tenant_id, owner.user_id) as cur:
+        cur.execute("""UPDATE support_tickets SET status='resolved',resolution=%s,resolved_by=%s,resolved_at=now()
+                       WHERE id=%s AND status='open'""", (resolution, owner.user_id, ticket_id))
+        cur.execute("SELECT status FROM support_tickets WHERE id=%s", (ticket_id,))
+        if cur.fetchone() is None:
+            raise HTTPException(404, "Ticket no encontrado.")
+        return {"status": "resolved"}
+
+
+@router.get("/support/sales/{sale_id}")
+def support_sale(request: Request, sale_id: UUID, owner: SessionContext = Depends(require_owner)):
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        cur.execute("""SELECT id,status,payment_method AS "paymentMethod",charged_cents AS "chargedCents"
+                       FROM sales WHERE id=%s""", (sale_id,))
+        sale = cur.fetchone()
+        if sale is None:
+            raise HTTPException(404, "Venta no encontrada.")
+        cur.execute("""SELECT source, amount_cents AS "amountCents", applied, received_at AS "receivedAt"
+                       FROM payments WHERE sale_id=%s ORDER BY received_at DESC LIMIT 100""", (sale_id,))
+        payments = cur.fetchall()
+        cur.execute("""SELECT outcome,received_at AS "receivedAt" FROM webhook_events
+                       WHERE sale_id=%s ORDER BY received_at DESC LIMIT 100""", (sale_id,))
+        return {"sale": sale, "payments": payments, "webhooks": cur.fetchall()}
+
+
+class SettingsInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    businessType: str = Field("", max_length=80)
+    ownerName: str = Field("", max_length=120)
+
+
+@router.get("/settings")
+def owner_settings(request: Request, owner: SessionContext = Depends(require_owner)):
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        cur.execute("""SELECT s.name, t.timezone, coalesce(p.business_type,'') AS "businessType",
+                              coalesce(p.owner_name,'') AS "ownerName"
+                       FROM stores s JOIN tenants t ON t.id=s.tenant_id
+                       LEFT JOIN store_settings p ON p.tenant_id=s.tenant_id""")
+        profile = cur.fetchone()
+        if profile is None:
+            raise HTTPException(404, "Tienda no encontrada.")
+        return {**profile, "codiConfigured": UUID(owner.tenant_id) in request.app.state.codi_active}
+
+
+@router.patch("/settings")
+def save_settings(request: Request, body: SettingsInput, owner: SessionContext = Depends(require_owner)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Escribe el nombre de la tienda.")
+    with _transaction(request, owner.tenant_id, owner.user_id) as cur:
+        cur.execute("UPDATE stores SET name=%s WHERE tenant_id=%s RETURNING id", (name, owner.tenant_id))
+        store = cur.fetchone()
+        if store is None:
+            raise HTTPException(404, "Tienda no encontrada.")
+        cur.execute("UPDATE tenants SET name=%s WHERE id=%s", (name, owner.tenant_id))
+        cur.execute("""INSERT INTO store_settings (tenant_id,store_id,business_type,owner_name)
+                       VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id) DO UPDATE
+                       SET business_type=excluded.business_type,owner_name=excluded.owner_name""",
+                    (owner.tenant_id, store["id"], body.businessType.strip(), body.ownerName.strip()))
+    return owner_settings(request, owner)

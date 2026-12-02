@@ -151,6 +151,10 @@
       <a href="#/fiado" data-view="fiado">Fiado</a>
       <a href="#/gastos" data-view="gastos">Gastos</a>
       <a href="#/equipo" data-view="equipo">Equipo</a>
+      <a href="#/compras" data-view="compras">Compras</a>
+      <a href="#/tareas" data-view="tareas">Tareas</a>
+      <a href="#/soporte" data-view="soporte">Soporte</a>
+      <a href="#/ajustes" data-view="ajustes">Ajustes</a>
     </nav>
     <div id="view-inicio" class="stack" hidden>
       <section aria-labelledby="home-title">
@@ -332,13 +336,35 @@
             <button id="cancel-team" type="button" class="secondary">Cancelar</button>
           </div>
         </form>
+        <button id="replace-team-device" type="button" class="secondary" hidden>Vincular nuevo celular</button>
         <button id="retry-team" type="button" hidden>Confirmar permisos pendientes</button>
         <p id="team-edit-status" class="status" role="status"></p>
       </section>
     </div>
+    <section id="view-compras" class="stack" hidden>
+      <h2>Compras</h2>
+      <p id="compras-status" role="status" class="status"></p>
+      <div id="compras-body" class="stack"></div>
+    </section>
+    <section id="view-tareas" class="stack" hidden>
+      <h2>Tareas</h2>
+      <p id="tareas-status" role="status" class="status"></p>
+      <div id="tareas-body" class="stack"></div>
+    </section>
+    <section id="view-soporte" class="stack" hidden>
+      <h2>Soporte</h2>
+      <p id="soporte-status" role="status" class="status"></p>
+      <div id="soporte-body" class="stack"></div>
+    </section>
+    <section id="view-ajustes" class="stack" hidden>
+      <h2>Ajustes</h2>
+      <p id="ajustes-status" role="status" class="status"></p>
+      <div id="ajustes-body" class="stack"></div>
+    </section>
   </div>
 </main>
-<script src="/console/operations.js?v=2"></script>
+<script src="/console/operations.js?v=3"></script>
+<script src="/console/modules.js?v=1"></script>
 <script>
 (() => {
   'use strict';
@@ -369,6 +395,8 @@
     }).format(seconds * 1000),
   });
 
+  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth});
+
   function readStorage(key) {
     try { return JSON.parse(sessionStorage.getItem(key)); }
     catch (_) { return null; }
@@ -392,7 +420,7 @@
     if (response.status === 204) return null;
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new Error(typeof data.detail === 'string' ? data.detail : 'Revisa los datos e intenta de nuevo.');
+      const error = new Error(typeof data.detail === 'string' ? data.detail : data.detail?.message || 'Revisa los datos e intenta de nuevo.');
       error.status = response.status;
       throw error;
     }
@@ -433,6 +461,7 @@
     for (const id of ['recent-sales-status', 'session-status']) status(id, '');
     resetProductForm();
     operations.reset();
+    modules.reset();
     $('login').hidden = false;
     restartChallenge(message);
     $('start-qr').focus();
@@ -571,7 +600,7 @@
       loadRecentSales();
     } else if (current === 'catalogo') loadCatalog();
     else if (current === 'ventas') loadHistory(0);
-    else operations.load(current);
+    else if (!modules.load(current)) operations.load(current);
   }
 
   function requestError(id, error, fallback) {
@@ -748,7 +777,7 @@
 
   function scaledInput(id, digits) {
     const pattern = new RegExp('^(\\d{1,7})(?:[.,](\\d{1,' + digits + '}))?$');
-    const match = pattern.exec($(id).value.trim());
+    const match = pattern.exec((typeof id === "string" ? $(id) : id).value.trim());
     return match ? Number(match[1] + (match[2] || '').padEnd(digits, '0')) : null;
   }
 
