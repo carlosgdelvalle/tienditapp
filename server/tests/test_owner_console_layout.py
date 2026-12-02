@@ -15,11 +15,14 @@ def test_console_identifies_as_admin_and_uses_desktop_sidebar():
     assert "body.authenticated #main-content { max-width: none; margin-left: 15rem;" in CONSOLE
 
 
-def test_console_collapses_sidebar_to_horizontal_navigation_on_small_screens():
+def test_console_collapses_secondary_links_on_small_screens():
     assert "@media (max-width: 56rem)" in CONSOLE
     assert "body.authenticated header { position: static;" in CONSOLE
     assert "body.authenticated #main-content { margin-left: 0;" in CONSOLE
-    assert "overflow-x: auto; flex-direction: row;" in CONSOLE
+    assert "#nav-groups:not(.expanded) { display: none; }" in CONSOLE
+    assert 'aria-controls="nav-groups" aria-expanded="false"' in CONSOLE
+    assert "<summary>Operación</summary>" in CONSOLE
+    assert "<summary>Administración</summary>" in CONSOLE
 
 
 def test_console_activates_admin_shell_only_with_an_owner_session():

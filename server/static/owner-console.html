@@ -23,7 +23,7 @@
   header { background: var(--surface); border-bottom: 1px solid var(--line); }
   .container { max-width: 70rem; margin-inline: auto; padding: 1.25rem clamp(1rem, 3vw, 2rem); }
   .header-inner, .store-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem; }
-  .admin-brand { display: inline-flex; align-items: baseline; gap: .55rem; color: var(--brand-dark); font-size: 1.35rem; font-weight: 800; text-decoration: none; }
+  .admin-brand { display: inline-flex; align-items: baseline; flex-wrap: wrap; max-width: 100%; gap: .55rem; color: var(--brand-dark); font-size: 1.35rem; font-weight: 800; text-decoration: none; }
   .brand-subtitle, .eyebrow { color: var(--soft); font-size: .7rem; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; }
   .store-heading { margin-bottom: 1.15rem; }
   .store-heading h1 { margin: .1rem 0 0; overflow-wrap: anywhere; font-size: 1.65rem; }
@@ -55,17 +55,28 @@
   .error { color: #8e251d; }
   .receipt { border-top: 1px solid var(--line); margin-top: .85rem; padding-top: .85rem; overflow-wrap: anywhere; }
   .code { display: block; width: fit-content; padding: .25rem .65rem; border-radius: .35rem; background: #edf5f0; font-size: 1.35rem; letter-spacing: .13em; }
-  .store-nav { display: flex; gap: .35rem; margin: 0 0 1.15rem; overflow-x: auto; }
-  .store-nav a { display: flex; align-items: center; flex: 0 0 auto; min-height: 2.45rem; padding: .45rem .7rem; border-radius: .4rem; color: var(--brand-dark); font-size: .88rem; font-weight: 700; text-decoration: none; white-space: nowrap; }
+  .store-nav, .nav-primary, .nav-group { display: grid; gap: .35rem; }
+  .store-nav { margin: 0 0 1.15rem; }
+  .store-nav a { display: block; min-height: 2.75rem; padding: .55rem .7rem; border-radius: .4rem; color: var(--brand-dark); font-weight: 700; text-decoration: none; overflow-wrap: anywhere; }
   .store-nav a[aria-current="page"] { background: var(--brand); color: white; }
   .store-nav a:hover:not([aria-current]) { background: #e6efeb; }
+  .nav-group summary { cursor: pointer; padding: .55rem .7rem; font-weight: 750; }
+  #store-menu { display: none; }
+  .collected { background: #e8f6ee; border-color: #c1dfce; }
+  .collected-total { display: block; font-size: clamp(1.8rem, 5vw, 2.75rem); overflow-wrap: anywhere; }
+  .collected p { margin-block: .45rem; }
+  .attention-group + .attention-group { border-top: 1px solid var(--line); padding-top: .65rem; }
+  .attention-group h3 { margin-block: .7rem .4rem; }
+  .attention-group a, .records a { color: var(--brand-dark); }
+  .attention-group .records a { display: block; padding-block: .35rem; }
+  [data-selected-receipt] { border: 2px solid var(--brand); }
   .empty-space:not(:empty) { margin-block: .65rem; }
   .stack { display: grid; gap: 1rem; }
   .row { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .7rem; margin-bottom: .85rem; }
   .metrics div { padding: .75rem; background: #f8fafb; border: 1px solid var(--line); border-radius: .5rem; }
   .metrics dt { color: var(--soft); font-size: .75rem; font-weight: 650; }
-  .metrics dd { margin: .2rem 0 0; font-size: 1.55rem; font-weight: 780; font-variant-numeric: tabular-nums; }
+  .metrics dd { overflow-wrap: anywhere; margin: .2rem 0 0; font-size: 1.55rem; font-weight: 780; font-variant-numeric: tabular-nums; }
   .records { list-style: none; margin: 0; padding: 0; }
   .records li { padding: .62rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   .records li:last-child { border-bottom: 0; }
@@ -76,24 +87,30 @@
   .choice input { width: 1.1rem; height: 1.1rem; min-height: 0; accent-color: var(--brand); }
 
   /* Authenticated desktop: administration shell, not a mobile tab layout. */
-  body.authenticated header { position: fixed; inset: 0 auto 0 0; z-index: 20; width: 15rem; background: var(--sidebar); border: 0; }
+  body.authenticated header { position: fixed; inset: 0 auto auto 0; min-height: 6.4rem; z-index: 20; width: 15rem; background: var(--sidebar); border: 0; }
   body.authenticated header .container { padding: 1.4rem 1rem; }
   body.authenticated .admin-brand { flex-direction: column; align-items: flex-start; gap: .25rem; color: white; }
   body.authenticated .brand-subtitle { color: #a9b8c7; }
-  body.authenticated .store-nav { position: fixed; inset: 6.4rem auto 0 0; z-index: 19; width: 15rem; margin: 0; padding: .75rem; background: var(--sidebar); overflow-y: auto; flex-direction: column; }
+  body.authenticated .store-nav { position: fixed; inset: 6.4rem auto 0 0; z-index: 19; width: 15rem; margin: 0; padding: .75rem; background: var(--sidebar); overflow-y: auto; align-content: start; }
+  body.authenticated .nav-group summary { color: #d5dee7; }
   body.authenticated .store-nav a { color: #d5dee7; padding: .65rem .75rem; }
   body.authenticated .store-nav a[aria-current="page"] { background: var(--sidebar-active); color: white; box-shadow: inset 3px 0 #62c49c; }
   body.authenticated .store-nav a:hover:not([aria-current]) { background: #223345; }
   body.authenticated #main-content { max-width: none; margin-left: 15rem; padding: 1.5rem clamp(1.25rem, 2.5vw, 2.25rem); }
   @media (min-width: 60rem) {
-    body.authenticated #view-inicio { grid-template-columns: minmax(0, 1.35fr) minmax(20rem, 1fr); align-items: start; }
+    body.authenticated #view-inicio { grid-template-columns: minmax(0, 1.35fr) minmax(19rem, 1fr); align-items: start; }
+    #view-inicio > article { grid-column: 1 / -1; }
   }
   @media (max-width: 56rem) {
-    body.authenticated header { position: static; width: auto; background: var(--surface); border-bottom: 1px solid var(--line); }
+    body.authenticated header { position: static; width: auto; min-height: 0; background: var(--surface); border-bottom: 1px solid var(--line); }
     body.authenticated header .container { padding: .85rem 1rem; }
     body.authenticated .admin-brand { flex-direction: row; align-items: baseline; color: var(--brand-dark); }
     body.authenticated .brand-subtitle { color: var(--soft); }
-    body.authenticated .store-nav { position: static; width: auto; margin: 0 0 1rem; padding: 0; background: transparent; overflow-x: auto; flex-direction: row; }
+    body.authenticated .store-nav { position: static; width: auto; margin: 0 0 1rem; padding: 0; background: transparent; overflow: visible; }
+    #store-menu { display: block; }
+    .nav-primary { display: flex; flex-wrap: wrap; align-items: start; }
+    #nav-groups:not(.expanded) { display: none; }
+    body.authenticated .nav-group summary { color: var(--ink); }
     body.authenticated .store-nav a { color: var(--brand-dark); padding: .45rem .65rem; }
     body.authenticated .store-nav a[aria-current="page"] { background: var(--brand); box-shadow: none; }
     body.authenticated #main-content { margin-left: 0; padding: 1rem; }
@@ -144,34 +161,50 @@
     </div>
     <p class="status empty-space" id="session-status" role="status"></p>
     <nav class="store-nav" aria-label="Mi tienda">
-      <a href="#/inicio" data-view="inicio">Inicio</a>
-      <a href="#/catalogo" data-view="catalogo">Catálogo</a>
-      <a href="#/ventas" data-view="ventas">Historial de ventas</a>
-      <a href="#/inventario" data-view="inventario">Inventario</a>
-      <a href="#/fiado" data-view="fiado">Fiado</a>
-      <a href="#/gastos" data-view="gastos">Gastos</a>
-      <a href="#/equipo" data-view="equipo">Equipo</a>
-      <a href="#/compras" data-view="compras">Compras</a>
-      <a href="#/tareas" data-view="tareas">Tareas</a>
-      <a href="#/soporte" data-view="soporte">Soporte</a>
-      <a href="#/ajustes" data-view="ajustes">Ajustes</a>
+      <div class="nav-primary">
+        <a href="#/inicio" data-view="inicio">Inicio</a>
+        <a href="#/ventas" data-view="ventas">Historial de ventas</a>
+        <button type="button" class="secondary" id="store-menu" aria-controls="nav-groups" aria-expanded="false">Más opciones</button>
+      </div>
+      <div id="nav-groups">
+        <details class="nav-group" open>
+          <summary>Operación</summary>
+          <a href="#/catalogo" data-view="catalogo">Catálogo</a>
+          <a href="#/inventario" data-view="inventario">Inventario</a>
+          <a href="#/fiado" data-view="fiado">Fiado</a>
+          <a href="#/compras" data-view="compras">Compras</a>
+          <a href="#/tareas" data-view="tareas">Tareas</a>
+        </details>
+        <details class="nav-group" open>
+          <summary>Administración</summary>
+          <a href="#/gastos" data-view="gastos">Gastos</a>
+          <a href="#/equipo" data-view="equipo">Equipo</a>
+          <a href="#/soporte" data-view="soporte">Soporte</a>
+          <a href="#/ajustes" data-view="ajustes">Ajustes</a>
+        </details>
+      </div>
     </nav>
     <div id="view-inicio" class="stack" hidden>
-      <section aria-labelledby="home-title">
-        <h2 id="home-title">Cierre del día</h2>
-        <p class="status" id="overview-status" role="status"></p>
+      <section class="collected" aria-labelledby="home-title">
+        <h2 id="home-title">Hoy en mi tienda</h2>
         <p class="muted" id="overview-date" hidden></p>
-        <dl class="metrics" id="overview-metrics" hidden>
-          <div><dt>Ventas en efectivo hoy</dt><dd id="overview-sales"></dd></div>
-          <div><dt>Efectivo cobrado hoy</dt><dd id="overview-amount"></dd></div>
-          <div><dt>CoDi confirmado</dt><dd id="overview-codi"></dd></div>
-          <div><dt>CoDi pendientes</dt><dd id="overview-codi-pending"></dd></div>
-          <div><dt>CoDi por conciliar</dt><dd id="overview-codi-review"></dd></div>
-          <div><dt>Fiado generado</dt><dd id="overview-fiado"></dd></div>
-          <div><dt>Abonos a fiado</dt><dd id="overview-abonos"></dd></div>
-          <div><dt>Productos en catálogo</dt><dd id="overview-products"></dd></div>
-        </dl>
+        <p class="status" id="overview-status" role="status"></p>
+        <div id="overview-metrics" hidden>
+          <p>Cobrado por ventas <strong id="overview-collected" class="collected-total"></strong></p>
+          <dl class="metrics">
+            <div><dt>Efectivo cobrado</dt><dd id="overview-amount"></dd></div>
+            <div><dt>CoDi confirmado</dt><dd id="overview-codi"></dd></div>
+            <div><dt>Fiado generado</dt><dd id="overview-fiado"></dd></div>
+            <div><dt>Abonos a fiado</dt><dd id="overview-abonos"></dd></div>
+          </dl>
+        </div>
         <button type="button" class="secondary" id="refresh-overview">Actualizar resumen</button>
+      </section>
+      <section aria-labelledby="attention-title">
+        <h2 id="attention-title">Por revisar</h2>
+        <p class="status" id="attention-status" role="status"></p>
+        <div id="attention-items"></div>
+        <button type="button" class="secondary" id="refresh-attention">Actualizar pendientes</button>
       </section>
 
       <article aria-labelledby="recent-title">
@@ -209,7 +242,10 @@
     </div>
     <section id="view-ventas" aria-labelledby="history-title" class="stack" hidden>
       <h2 id="history-title">Historial de ventas</h2>
-      <div class="row"><button type="button" class="secondary" id="refresh-history">Actualizar historial</button></div>
+      <div class="row">
+        <label>Mostrar <select id="history-filter"><option value="">Todas las ventas</option><option value="por_conciliar">CoDi por conciliar</option><option value="en_espera">CoDi en espera de pago</option></select></label>
+        <button type="button" class="secondary" id="refresh-history">Actualizar historial</button>
+      </div>
       <p class="status" id="history-status" role="status"></p>
       <ol class="records" id="history-items" aria-label="Ventas de la tienda"></ol>
       <div class="row">
@@ -385,8 +421,10 @@
   let historyRequest = 0;
   let recentRequest = 0;
   let overviewRequest = 0;
+  let attentionRequest = 0;
   let historyOffset = 0;
   const historyLimit = 20;
+  const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const views = [...document.querySelectorAll('[data-view]')];
   const operations = window.ownerOperations({
     api, status, requestError, money, quantity, scaledInput, session: () => auth,
@@ -395,7 +433,7 @@
     }).format(seconds * 1000),
   });
 
-  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth});
+  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth, uuidPattern});
 
   function readStorage(key) {
     try { return JSON.parse(sessionStorage.getItem(key)); }
@@ -451,20 +489,25 @@
     sessionStorage.removeItem(authKey);
     $('owner').hidden = true;
     $('store-picker').hidden = true;
+    clearStoreViews();
+    $('login').hidden = false;
+    restartChallenge(message);
+    $('start-qr').focus();
+  }
+
+  function clearStoreViews() {
     catalog = [];
+    $('attention-items').replaceChildren();
     $('history-items').replaceChildren();
     $('catalog-items').replaceChildren();
     $('overview-metrics').hidden = true;
     $('overview-date').hidden = true;
     $('recent-sales-items').replaceChildren();
     $('product-search').value = '';
-    for (const id of ['recent-sales-status', 'session-status']) status(id, '');
+    for (const id of ['overview-status', 'attention-status', 'history-status', 'catalog-status', 'recent-sales-status', 'session-status']) status(id, '');
     resetProductForm();
     operations.reset();
     modules.reset();
-    $('login').hidden = false;
-    restartChallenge(message);
-    $('start-qr').focus();
   }
 
   async function startChallenge() {
@@ -538,14 +581,16 @@
 
   async function loadMemberships() {
     if (!auth?.csrf) return;
+    const activeSession = auth;
     let items = [];
     try {
       const data = await api('/api/me/memberships');
-      items = (data.items || []).filter(item => item.active !== false);
+      items = (data.items || []).filter(item => item.active !== false && item.role === 'owner');
     } catch (_) {
-      $('store-picker').hidden = true;
+      if (auth === activeSession) $('store-picker').hidden = true;
       return;
     }
+    if (auth !== activeSession) return;
     if (items.length < 2) {
       $('store-picker').hidden = true;
       return;
@@ -564,6 +609,7 @@
       status('session-status', 'Cambiando de tienda…');
       try {
         const session = await api('/api/session/store', {method: 'POST', body: {tenantId}});
+        clearStoreViews();
         auth = {tenantId: session.tenant.id, csrf: session.csrfToken};
         sessionStorage.setItem(authKey, JSON.stringify(auth));
         await showStore(session.tenant);
@@ -579,17 +625,23 @@
   }
 
   function viewFromHash() {
-    const id = location.hash.slice(2);
+    const id = location.hash.slice(2).split('?')[0];
     return views.some(link => link.dataset.view === id) ? id : 'inicio';
   }
 
   function showView() {
     if (!auth || $('owner').hidden) return;
     const current = viewFromHash();
+    const search = new URLSearchParams(location.hash.split('?')[1]);
+    setMenu(false);
     for (const link of views) {
       const active = current === link.dataset.view;
       $('view-' + link.dataset.view).hidden = !active;
-      if (active) link.setAttribute('aria-current', 'page');
+      if (active) {
+        link.setAttribute('aria-current', 'page');
+        const group = link.closest('details');
+        if (group) group.open = true;
+      }
       else link.removeAttribute('aria-current');
     }
     const title = $('view-' + current).querySelector('h2');
@@ -597,10 +649,14 @@
     title.focus();
     if (current === 'inicio') {
       loadOverview();
+      loadAttention();
       loadRecentSales();
     } else if (current === 'catalogo') loadCatalog();
-    else if (current === 'ventas') loadHistory(0);
-    else if (!modules.load(current)) operations.load(current);
+    else if (current === 'ventas') {
+      const filter = search.get('filtro');
+      $('history-filter').value = ['por_conciliar', 'en_espera'].includes(filter) ? filter : '';
+      loadHistory(0);
+    } else if (!modules.load(current, search)) operations.load(current);
   }
 
   function requestError(id, error, fallback) {
@@ -617,14 +673,11 @@
       const summary = await api('/api/owner/overview');
       if (auth !== activeSession || request !== overviewRequest) return;
       storeZone = summary.timezone;
-      $('overview-sales').textContent = summary.cashSaleCount;
+      $('overview-collected').textContent = money(summary.cashSalesCents + summary.codiCollectedCents);
       $('overview-amount').textContent = money(summary.cashSalesCents);
       $('overview-codi').textContent = money(summary.codiCollectedCents);
-      $('overview-codi-pending').textContent = String(summary.codiPendingCount);
-      $('overview-codi-review').textContent = String(summary.codiReviewCount);
       $('overview-fiado').textContent = money(summary.fiadoChargedCents);
       $('overview-abonos').textContent = money(summary.fiadoRepaidCents);
-      $('overview-products').textContent = summary.productCount;
       const reportDay = new Intl.DateTimeFormat('es-MX', {dateStyle: 'long', timeZone: 'UTC'});
       $('overview-date').textContent = reportDay.format(new Date(summary.date + 'T12:00:00Z'));
       $('overview-metrics').hidden = false;
@@ -637,6 +690,66 @@
     } finally {
       if (request === overviewRequest) $('refresh-overview').disabled = false;
     }
+  }
+
+  async function loadAttention() {
+    const activeSession = auth;
+    const request = ++attentionRequest;
+    $('refresh-attention').disabled = true;
+    status('attention-status', 'Cargando pendientes…');
+    try {
+      const queue = await api('/api/owner/attention');
+      if (auth !== activeSession || request !== attentionRequest) return;
+      const groups = [
+        [queue.codiReview, 'CoDi por conciliar', '#/ventas?filtro=por_conciliar'],
+        [queue.receipts, 'Recepciones por aprobar', '#/compras?filtro=por_aprobar'],
+        [queue.codiPending, 'CoDi en espera de pago', '#/ventas?filtro=en_espera'],
+      ];
+      const fragment = document.createDocumentFragment();
+      const format = new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short', timeZone: storeZone});
+      for (const [group, label, href] of groups) {
+        if (!group?.count) continue;
+        const block = document.createElement('div');
+        block.className = 'attention-group';
+        const title = document.createElement('h3');
+        title.textContent = label + ' (' + group.count + ')';
+        const list = document.createElement('ul');
+        list.className = 'records';
+        for (const item of group.items) {
+          const row = document.createElement('li');
+          const link = document.createElement('a');
+          link.href = item.orderId
+            ? '#/compras?pedido=' + item.orderId + '&recepcion=' + item.id
+            : '#/soporte?folio=' + item.id + '&estado=' + item.status;
+          link.textContent = item.orderId ? item.shipmentRef + ' · ' + item.supplier
+            : 'Folio ' + item.id + ' · ' + money(item.chargedCents);
+          const date = document.createElement('small');
+          date.textContent = format.format(new Date(item.createdAt));
+          row.append(link, date);
+          list.append(row);
+        }
+        const all = document.createElement('a');
+        all.href = href;
+        all.textContent = 'Ver todos';
+        all.setAttribute('aria-label', 'Ver todos: ' + label);
+        block.append(title, list, all);
+        fragment.append(block);
+      }
+      const hasItems = fragment.hasChildNodes();
+      $('attention-items').replaceChildren(fragment);
+      status('attention-status', hasItems ? '' : 'No hay pendientes por revisar ni pagos CoDi en espera.');
+    } catch (error) {
+      if (auth === activeSession && request === attentionRequest) {
+        requestError('attention-status', error, 'No se pudieron cargar los pendientes. Intenta de nuevo.');
+      }
+    } finally {
+      if (request === attentionRequest) $('refresh-attention').disabled = false;
+    }
+  }
+
+  function setMenu(open) {
+    $('store-menu').setAttribute('aria-expanded', String(open));
+    $('nav-groups').classList.toggle('expanded', open);
   }
 
   async function loadCatalog() {
@@ -758,9 +871,21 @@
     for (const id of buttons) $(id).disabled = true;
     status('history-status', 'Cargando las ventas…');
     try {
-      const history = await api('/api/sales?limit=' + historyLimit + '&offset=' + offset);
+      const filter = $('history-filter').value;
+      const history = await api('/api/sales?limit=' + historyLimit + '&offset=' + offset +
+        (filter ? '&attention=' + encodeURIComponent(filter) : ''));
       if (auth !== activeSession || request !== historyRequest) return;
-      const rows = history.items.map(saleRow);
+      const rows = history.items.map(sale => {
+        const row = saleRow(sale);
+        if (filter) {
+          const link = document.createElement('a');
+          link.href = '#/soporte?folio=' + sale.saleId + '&estado=' + sale.status;
+          link.textContent = 'Consultar folio';
+          link.setAttribute('aria-label', 'Consultar folio ' + sale.saleId);
+          row.append(link);
+        }
+        return row;
+      });
       $('history-items').replaceChildren(...rows);
       historyOffset = offset;
       $('previous-sales').hidden = offset === 0;
@@ -804,6 +929,11 @@
     }
   });
   window.addEventListener('hashchange', showView);
+  $('store-menu').addEventListener('click', () => setMenu($('store-menu').getAttribute('aria-expanded') !== 'true'));
+  $('refresh-attention').addEventListener('click', loadAttention);
+  $('history-filter').addEventListener('change', event => {
+    location.hash = '/ventas' + (event.target.value ? '?filtro=' + event.target.value : '');
+  });
   $('refresh-overview').addEventListener('click', () => { loadOverview(); loadRecentSales(); });
   $('refresh-catalog').addEventListener('click', () => loadCatalog());
   $('refresh-history').addEventListener('click', () => loadHistory(0));

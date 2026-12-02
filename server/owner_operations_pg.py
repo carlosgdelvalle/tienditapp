@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import Literal
 from uuid import UUID, uuid5
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
@@ -389,6 +389,52 @@ class ResolutionInput(BaseModel):
     resolution: str = Field(min_length=1, max_length=1000)
 
 
+def _pending_receipts(cur, limit: int, offset: int):
+    cur.execute("""SELECT r.id, r.purchase_order_id AS "orderId", r.shipment_ref AS "shipmentRef",
+                          r.status, r.created_at AS "createdAt", o.supplier_name AS supplier,
+                          count(*) OVER () AS count
+                   FROM receipts r JOIN purchase_orders o
+                     ON (o.tenant_id, o.id) = (r.tenant_id, r.purchase_order_id)
+                   WHERE r.status = 'awaiting_approval'
+                   ORDER BY r.created_at, r.id LIMIT %s OFFSET %s""", (limit, offset))
+    return cur.fetchall()
+
+
+@router.get("/attention")
+def owner_attention(request: Request, owner: SessionContext = Depends(require_owner)):
+    def group(rows):
+        count = rows[0]["count"] if rows else 0
+        return {"count": count, "items": [{key: value for key, value in row.items() if key != "count"} for row in rows]}
+
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        queues = {}
+        for name, review in (("codiReview", True), ("codiPending", False)):
+            cur.execute("""SELECT id, status, created_at AS "createdAt", charged_cents AS "chargedCents",
+                                  count(*) OVER () AS count
+                           FROM sales WHERE payment_method = 'pey' AND (
+                               (%s AND status = 'por_conciliar') OR
+                               (NOT %s AND status IN ('pending', 'creating_qr') AND expires_at > now())
+                           )
+                           ORDER BY created_at, id LIMIT 5""", (review, review))
+            queues[name] = group(cur.fetchall())
+        if request.app.state.inventory_receiving:
+            queues["receipts"] = group(_pending_receipts(cur, 5, 0))
+        return queues
+
+
+@router.get("/purchases/pending-receipts")
+def owner_pending_receipts(
+    request: Request, owner: SessionContext = Depends(require_owner),
+    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
+):
+    if not request.app.state.inventory_receiving:
+        raise HTTPException(404, "Recepción aún no está habilitada.")
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        rows = _pending_receipts(cur, limit + 1, offset)
+        return {"items": [{key: value for key, value in row.items() if key != "count"} for row in rows[:limit]],
+                "hasMore": len(rows) > limit}
+
+
 @router.get("/support/tickets")
 def support_list(request: Request, owner: SessionContext = Depends(require_owner)):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
@@ -438,7 +484,8 @@ def support_resolve(request: Request, ticket_id: UUID, body: ResolutionInput,
 @router.get("/support/sales/{sale_id}")
 def support_sale(request: Request, sale_id: UUID, owner: SessionContext = Depends(require_owner)):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("""SELECT id,status,payment_method AS "paymentMethod",charged_cents AS "chargedCents"
+        cur.execute("""SELECT id,status,payment_method AS "paymentMethod",charged_cents AS "chargedCents",
+                              expires_at AS "expiresAt"
                        FROM sales WHERE id=%s""", (sale_id,))
         sale = cur.fetchone()
         if sale is None:

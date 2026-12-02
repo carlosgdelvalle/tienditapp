@@ -1458,6 +1458,41 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
                 assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (4000,)
                 assert conn.execute("SELECT count(*) FROM payments WHERE tenant_id=%s AND applied", (tenant,)).fetchone() == (1,)
 
+        attention = "/api/owner/attention"
+        assert staff.get(attention).status_code == 401
+        assert employee.get(attention, headers=employee_auth).status_code in (401, 403)
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            older = conn.execute(
+                """INSERT INTO sales (tenant_id, store_id, employee_id, status, payment_method,
+                                      total_cents, charged_cents, created_at)
+                   SELECT s.tenant_id,s.id,%s,'por_conciliar','pey',1800,1,
+                          now() - n * interval '1 day'
+                   FROM stores s CROSS JOIN generate_series(1, 6) n WHERE s.tenant_id=%s
+                   RETURNING id""", (first_member["actorId"], fixtures[0][0]),
+            ).fetchall()
+            open_qr, expired_qr = [conn.execute(
+                """INSERT INTO sales (tenant_id, store_id, employee_id, status, payment_method,
+                                      total_cents, charged_cents, created_at, expires_at)
+                   SELECT tenant_id,id,%s,'pending','pey',1800,1,
+                          now() - interval '1 day', now() + %s * interval '1 minute'
+                   FROM stores WHERE tenant_id=%s RETURNING id""",
+                (first_member["actorId"], minutes, fixtures[0][0]),
+            ).fetchone()[0] for minutes in (2, -2)]
+        queue = a.get(attention).json()
+        assert queue["codiReview"]["count"] == 6
+        assert [item["id"] for item in queue["codiReview"]["items"]] == [str(row[0]) for row in older[::-1][:5]]
+        assert queue["codiPending"]["count"] == 1
+        assert queue["codiPending"]["items"][0]["id"] == str(open_qr)
+        assert all(group["count"] == 0 for group in b.get(attention).json().values())
+        review = a.get("/api/sales?attention=por_conciliar&limit=5").json()
+        assert review["hasMore"] and [row["saleId"] for row in review["items"]] == [
+            item["id"] for item in queue["codiReview"]["items"]
+        ]
+        assert [item["saleId"] for item in a.get("/api/sales?attention=en_espera").json()["items"]] == [str(open_qr)]
+        assert b.get(f"/api/owner/support/sales/{expired_qr}").status_code == 404
+        assert a.get("/api/owner/support/sales/bad-id").status_code == 422
+        assert a.get("/api/owner/overview").json()["codiReviewCount"] == 0
+
         orders = "/api/owner/purchases/orders"
         tasks = "/api/owner/tasks"
         settings = "/api/owner/settings"
@@ -1491,6 +1526,11 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             }, auth)
             assert shipment.status_code == 201, shipment.text
             receipt = shipment.json()["id"]
+            assert owner.get(attention).json()["receipts"]["count"] == 1
+            assert other.get(attention).json()["receipts"]["count"] == 0
+            pending = owner.get("/api/owner/purchases/pending-receipts").json()
+            assert [(item["id"], item["orderId"]) for item in pending["items"]] == [(receipt, order_id)]
+            assert other.get("/api/owner/purchases/pending-receipts").json()["items"] == []
             approve = "/api/owner/purchases/receipts/" + receipt + "/approve"
             assert write(other, approve, {}, other_csrf).status_code == 404
             assert write(employee, mobile + "/receipts/" + receipt + "/approve", {}, auth).status_code == 403
@@ -1500,6 +1540,7 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             assert approved.json()["orderStatus"] == "partial"
             assert write(owner, approve, {}, csrf, key).json() == approved.json()
             assert write(owner, approve, {}, csrf).status_code == 200
+            assert owner.get(attention).json()["receipts"] == {"count": 0, "items": []}
             line = owner.get(order).json()["items"][0]
             assert (line["receivedMilli"], line["pendingMilli"], line["unitCostCents"]) == (8000, 4000, 300)
             with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:

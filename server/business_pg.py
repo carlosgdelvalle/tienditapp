@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, time, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -302,14 +302,21 @@ class PostgresBusinessStore:
             "fiadoChargedCents": credit, "fiadoRepaidCents": repayments,
         }
 
-    def list_sales(self, tenant_id: str, limit: int, offset: int) -> dict[str, Any]:
+    def list_sales(self, tenant_id: str, limit: int, offset: int, attention: str | None = None) -> dict[str, Any]:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
+                filters = {
+                    "por_conciliar": "WHERE payment_method = 'pey' AND status = 'por_conciliar'",
+                    "en_espera": ("WHERE payment_method = 'pey' AND status IN ('pending', 'creating_qr') "
+                                  "AND expires_at > now()"),
+                }
+                where = filters.get(attention, "")
+                order = "created_at, id" if attention else "created_at DESC, id DESC"
                 cur.execute(
-                    """SELECT id, created_at, status, payment_method, total_cents, charged_cents,
+                    f"""SELECT id, created_at, status, payment_method, total_cents, charged_cents,
                               cash_received_cents, change_cents FROM sales
-                       ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s""",
+                       {where} ORDER BY {order} LIMIT %s OFFSET %s""",
                     (limit + 1, offset),
                 )
                 rows = cur.fetchall()
@@ -736,8 +743,9 @@ def sale_history(
     store: PostgresBusinessStore = Depends(_store),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    attention: Literal["por_conciliar", "en_espera"] | None = None,
 ):
-    return store.list_sales(ctx.tenant_id, limit, offset)
+    return store.list_sales(ctx.tenant_id, limit, offset, attention)
 
 
 @router.get("/sales/{sale_id}")

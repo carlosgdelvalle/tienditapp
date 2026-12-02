@@ -1,6 +1,6 @@
 'use strict';
 
-window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session}) => {
+window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern}) => {
   const $ = id => document.getElementById(id);
   const sections = ['compras', 'tareas', 'soporte', 'ajustes'];
   const orderLabels = {draft: 'Borrador', issued: 'Emitido', partial: 'Recepción parcial', received: 'Recibido', canceled: 'Cancelado'};
@@ -55,16 +55,35 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     const owner = session();
     return async control => {
       if (!owner || owner !== session() || control?.disabled) return;
+      const hash = location.hash;
+      const valid = () => owner === session() && location.hash === hash;
       if (control) control.disabled = true;
       status(section + '-status', 'Cargando…');
       try {
-        await action(() => owner === session() && location.hash === '#/' + section);
+        await action(valid);
       } catch (error) {
-        if (owner === session()) requestError(section + '-status', error, 'No se pudo completar. Intenta de nuevo.');
+        if (valid()) requestError(section + '-status', error, 'No se pudo completar. Intenta de nuevo.');
       } finally {
         if (control) control.disabled = false;
       }
     };
+  }
+
+  function link(label, href) {
+    return Object.assign(element('a', label), {href});
+  }
+
+  function unavailable() {
+    return Object.assign(new Error('Este pendiente ya no está disponible en esta tienda.'), {status: 404});
+  }
+
+  async function pendingRecord(path) {
+    try {
+      return await api(path);
+    } catch (error) {
+      if (error.status === 404) throw unavailable();
+      throw error;
+    }
   }
 
   function write(path, body, method = 'POST') {
@@ -90,14 +109,31 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     return parsed;
   }
 
+  async function loadPendingReceipts(valid, offset) {
+    const limit = 20;
+    const path = purchases + '/pending-receipts?limit=' + limit + '&offset=' + offset;
+    const data = await api(path);
+    if (!valid()) return;
+    const list = element('ul', null, data.items.map(receipt => element('li', null, [
+      link(receipt.shipmentRef + ' · ' + receipt.supplier,
+        '#/compras?pedido=' + receipt.orderId + '&recepcion=' + receipt.id),
+    ])));
+    list.className = 'records';
+    const page = pos => '#/compras?filtro=por_aprobar&desde=' + pos;
+    const panel = $('compras-body');
+    panel.replaceChildren(link('Todos los pedidos', '#/compras'), element('h3', 'Recepciones por aprobar'), list);
+    if (offset) panel.append(link('Anteriores', page(Math.max(0, offset - limit))));
+    if (data.hasMore) panel.append(link('Siguientes', page(offset + limit)));
+    status('compras-status', data.items.length ? '' : 'No hay recepciones por aprobar en esta página.');
+  }
+
   async function loadPurchases(valid) {
     const [data, catalog] = await Promise.all([api(purchases + '/orders'), api('/api/catalog')]);
     if (!valid()) return;
     const panel = $('compras-body');
     const list = element('ul');
     for (const order of data.items) {
-      list.append(element('li', null, [button(order.supplier + ' · ' + orderLabels[order.status],
-        operation('compras', check => openOrder(order.id, check)))]));
+      list.append(element('li', null, [link(order.supplier + ' · ' + orderLabels[order.status], '#/compras?pedido=' + order.id)]));
     }
     if (!data.items.length) list.append(element('li', 'Todavía no hay pedidos.'));
     const supplier = input('Proveedor', {required: true, maxLength: 120});
@@ -120,24 +156,28 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       rows.append(row);
     }
     addLine();
-    panel.replaceChildren(list, element('h3', 'Nuevo pedido'), products.length ?
+    panel.replaceChildren(link('Recepciones por aprobar', '#/compras?filtro=por_aprobar'), list, element('h3', 'Nuevo pedido'), products.length ?
       form('Guardar borrador', operation('compras', async check => {
         const result = await write(purchases + '/orders', {supplier: supplier.field.value, lines: lines.map(line => ({
           productId: line.product.field.value, quantityMilli: amount(line.qty.field, 3),
           unitCostCents: line.cost.field.value.trim() ? amount(line.cost.field, 2) : null,
         }))});
-        if (check()) await openOrder(result.id, check);
+        if (check()) location.hash = '/compras?pedido=' + result.id;
       }), [supplier.label, rows, button('Agregar línea', addLine)]) :
       element('p', 'Agrega un producto con inventario para crear un pedido.'));
     status('compras-status', '');
   }
 
-  async function openOrder(id, valid) {
-    const order = await api(purchases + '/orders/' + id);
+  async function openOrder(id, valid, receiptId = null) {
+    const path = purchases + '/orders/' + id;
+    const order = await (receiptId ? pendingRecord(path) : api(path));
+    if (receiptId && !order.receipts.some(receipt => receipt.id === receiptId && receipt.status === 'awaiting_approval')) {
+      throw unavailable();
+    }
     if (!valid()) return;
     const root = purchases + '/orders/' + id;
     const panel = $('compras-body');
-    const controls = [button('Volver a pedidos', operation('compras', loadPurchases))];
+    const controls = [link('Volver a pedidos', '#/compras')];
     if (order.status === 'draft') controls.push(button('Emitir pedido', operation('compras', async check => {
       await write(root + '/issue', {}); if (check()) await openOrder(id, check);
     })));
@@ -166,6 +206,11 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     panel.append(element('h3', 'Recepciones'));
     for (const receipt of order.receipts) {
       const card = element('section');
+      if (receipt.id === receiptId) {
+        card.dataset.selectedReceipt = '';
+        card.tabIndex = -1;
+        card.setAttribute('aria-label', 'Recepción seleccionada ' + receipt.shipmentRef);
+      }
       card.append(element('h4', receipt.shipmentRef + ' · ' +
         (receipt.status === 'approved' ? 'Aprobada' : 'Por aprobar')));
       if (receipt.actor) card.append(element('p', 'Registró: ' + receipt.actor));
@@ -178,12 +223,16 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
         const reason = input('Motivo si apruebas un excedente', {maxLength: 180});
         card.append(form('Aprobar recepción', operation('compras', async check => {
           await write(purchases + '/receipts/' + receipt.id + '/approve', {excessReason: reason.field.value});
-          if (check()) await openOrder(id, check);
+          if (check()) {
+            if (receiptId) location.replace('#/compras?pedido=' + id);
+            else await openOrder(id, check);
+          }
         }), [reason.label]));
       }
       panel.append(card);
     }
     status('compras-status', '');
+    panel.querySelector('[data-selected-receipt]')?.focus();
   }
 
   async function loadTasks(valid) {
@@ -209,15 +258,21 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('tareas-status', '');
   }
 
-  async function loadSupport(valid) {
+  async function loadSupport(valid, folio = null, expected = null) {
     const data = await api(ticketPath);
     if (!valid()) return;
     const panel = $('soporte-body');
-    const sale = input('Folio de venta', {required: true, maxLength: 36});
+    const sale = input('Folio de venta', {required: true, maxLength: 36, value: folio || ''});
     const note = input('Describe el problema', {maxLength: 1000});
     const timeline = element('div');
-    panel.replaceChildren(form('Consultar venta', operation('soporte', async check => {
-      const trace = await api('/api/owner/support/sales/' + encodeURIComponent(sale.field.value.trim()));
+    async function showTrace(check, id, expectedStatus = null) {
+      if (!uuidPattern.test(id)) throw Object.assign(new Error('Revisa el folio de venta.'), {status: 422});
+      const path = '/api/owner/support/sales/' + id;
+      const trace = await (expectedStatus ? pendingRecord(path) : api(path));
+      const isOpen = ['pending', 'creating_qr'].includes(trace.sale.status)
+        && Date.parse(trace.sale.expiresAt) > Date.now();
+      if (expectedStatus === 'por_conciliar' && trace.sale.status !== expectedStatus ||
+          expectedStatus === 'en_espera' && !isOpen) throw unavailable();
       if (!check()) return;
       const statusLabels = {paid_pey: 'CoDi confirmado', paid_cash: 'Pagada en efectivo', pending: 'Pendiente',
         por_conciliar: 'Por conciliar', expired: 'Vencida', failed: 'Fallida', creating_qr: 'Preparando QR'};
@@ -231,7 +286,10 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
           extra_payment: 'Pago adicional', late_payment: 'Pago tardío',
         }[item.outcome] || item.outcome))));
       status('soporte-status', '');
-    }), [sale.label]), timeline,
+      if (expectedStatus) { timeline.tabIndex = -1; timeline.focus(); }
+    }
+    panel.replaceChildren(form('Consultar venta', operation('soporte', check =>
+      showTrace(check, sale.field.value.trim())), [sale.label]), timeline,
     form('Abrir ticket', operation('soporte', async check => {
       await write(ticketPath, {saleId: sale.field.value.trim(), note: note.field.value});
       if (check()) await loadSupport(check);
@@ -250,6 +308,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       panel.append(card);
     }
     status('soporte-status', '');
+    if (folio) await showTrace(valid, folio, expected);
   }
 
   async function loadSettings(valid) {
@@ -273,10 +332,28 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
 
   const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings};
   return {
-    load(section) {
+    load(section, search) {
       if (!loaders[section]) return false;
       const current = ++revision;
-      operation(section, valid => loaders[section](() => valid() && current === revision))();
+      $(section + '-body').replaceChildren();
+      operation(section, async stillHere => {
+        const valid = () => stillHere() && current === revision;
+        if (section === 'compras' && search.has('pedido')) {
+          const id = search.get('pedido');
+          const receiptId = search.get('recepcion');
+          if (!uuidPattern.test(id) || (receiptId !== null && !uuidPattern.test(receiptId))) throw unavailable();
+          await openOrder(id, valid, receiptId);
+        } else if (section === 'compras' && search.get('filtro') === 'por_aprobar') {
+          const offset = Number(search.get('desde'));
+          await loadPendingReceipts(valid, Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
+        } else if (section === 'soporte' && search.has('folio')) {
+          const folio = search.get('folio');
+          if (!uuidPattern.test(folio)) throw unavailable();
+          const state = search.get('estado');
+          await loadSupport(valid, folio, state === 'por_conciliar' ? state
+            : ['pending', 'creating_qr'].includes(state) ? 'en_espera' : null);
+        } else await loaders[section](valid);
+      })();
       return true;
     },
     reset() {
