@@ -969,6 +969,31 @@
               '</select></label><label>Mensaje<textarea name="message" maxlength="1000"></textarea></label><button>Guardar acción</button></form>';
             $("staff-ticket-title").focus();
             setStatus("staff-support-status", "");
+            if (ticket.paymentMethod === "pey") {
+              if (ticket.lastSuccessfulCheckAt) {
+                const checked = document.createElement("p");
+                checked.textContent = "Última consulta a PEY · " + new Date(ticket.lastSuccessfulCheckAt).toLocaleString("es-MX");
+                detail.append(checked);
+              }
+              const reconcile = button("Revisar con PEY", async () => {
+                reconcile.disabled = true;
+                try {
+                  const result = await api(path + "/reconcile", {method: "POST", body: {reason}});
+                  if (!selected()) return;
+                  await showTicket(reason);
+                  if (!selected()) return;
+                  setStatus("staff-support-status", {
+                    checked: "Consulta a PEY completada.",
+                    unavailable: "No se pudo verificar con PEY.",
+                    rate_limited: "Ya hay una consulta reciente. Intenta en unos segundos.",
+                    not_applicable: "No hay un cobro pendiente con QR para consultar."
+                  }[result.verification], result.verification === "unavailable" ? "error" : "");
+                } catch (error) {
+                  if (selected()) setStatus("staff-support-status", error.message, "error");
+                } finally { reconcile.disabled = false; }
+              });
+              detail.append(reconcile);
+            }
             const actionForm = $("staff-ticket-action");
             actionForm.elements.assignee.value = ticket.assignedStaffId || "";
             let attempt;

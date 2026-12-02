@@ -410,7 +410,7 @@ def create_production_app(
         _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders", "support_ticket_events"))
         if codi_tenant or parsed_codi:
             verify_conn.execute(
-                "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_configuration_id FROM sales LIMIT 0"
+                "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_last_verified_at, pey_configuration_id FROM sales LIMIT 0"
             )
         if phone_settings and not verify_conn.execute(
             "SELECT to_regclass('owner_auth.mobile_sessions')"

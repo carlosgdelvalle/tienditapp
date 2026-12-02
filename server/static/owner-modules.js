@@ -309,6 +309,22 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
           applied: 'Aplicado', amount_mismatch: 'Importe distinto', duplicate_transaction: 'Transacción repetida',
           extra_payment: 'Pago adicional', late_payment: 'Pago tardío',
         }[item.outcome] || item.outcome))));
+      const checkedAt = trace.sale.lastSuccessfulCheckAt;
+      const verification = element('p', checkedAt
+        ? 'Última consulta a PEY · ' + new Date(checkedAt).toLocaleString('es-MX') : '');
+      if (trace.sale.paymentMethod === 'pey' && ['pending', 'expired', 'por_conciliar'].includes(trace.sale.status)) {
+        timeline.append(button('Revisar con PEY', operation('soporte', async check => {
+          const checked = await api(path + '/reconcile', {method: 'POST'});
+          if (!check()) return;
+          await showTrace(check, id);
+          if (!check()) return;
+          const messages = {checked: 'Consulta a PEY completada.', unavailable: 'PEY no respondió. Estado pendiente de verificación.',
+            rate_limited: 'Ya hay una consulta reciente. Intenta en unos segundos.',
+            not_applicable: 'El cobro no tiene un QR disponible para consulta.'};
+          status('soporte-status', messages[checked.verification]);
+        })));
+      }
+      if (checkedAt) timeline.append(verification);
       status('soporte-status', '');
       if (expectedStatus) { timeline.tabIndex = -1; timeline.focus(); }
     }

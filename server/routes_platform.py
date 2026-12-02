@@ -691,9 +691,12 @@ def register(app: Any) -> None:
             raise HTTPException(422, "Describe el motivo de acceso.")
         with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             set_tenant_context(conn, tenant_id=str(tenant_id), user_id="")
-            cur.execute("""SELECT id,note,sale_id AS "saleId",status,category,severity,resolution,
-                                  assigned_staff_id AS "assignedStaffId"
-                           FROM support_tickets WHERE tenant_id=%s AND id=%s""", (tenant_id, ticket_id))
+            cur.execute("""SELECT t.id,t.note,t.sale_id AS "saleId",t.status,t.category,t.severity,t.resolution,
+                                  t.assigned_staff_id AS "assignedStaffId", s.payment_method AS "paymentMethod",
+                                  s.pey_last_verified_at AS "lastSuccessfulCheckAt"
+                           FROM support_tickets t LEFT JOIN sales s
+                           ON (s.tenant_id,s.id)=(t.tenant_id,t.sale_id)
+                           WHERE t.tenant_id=%s AND t.id=%s""", (tenant_id, ticket_id))
             ticket = cur.fetchone()
             if not ticket:
                 raise HTTPException(404, "Ticket no encontrado.")
@@ -754,6 +757,28 @@ def register(app: Any) -> None:
                            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                         (event_id, tenant_id, ticket_id, staff.id, body.action, message, body.staffId))
         return {"id": event_id}
+
+    @api.post("/management/tenants/{tenant_id}/support/{ticket_id}/reconcile")
+    def staff_check_charge(tenant_id: UUID, ticket_id: UUID, body: TicketAccess, request: Request):
+        from .codi_pg import reconcile_charge, reconciliation_summary
+
+        staff, pool = management_reader(request)
+        require_platform_origin(request)
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Describe el motivo de conciliación.")
+        with pool.connection() as conn:
+            set_tenant_context(conn, tenant_id=str(tenant_id), user_id="")
+            row = conn.execute("""SELECT s.id FROM support_tickets t JOIN sales s
+                                  ON (t.tenant_id,t.sale_id)=(s.tenant_id,s.id)
+                                  WHERE t.tenant_id=%s AND t.id=%s AND s.payment_method='pey'""",
+                               (tenant_id, ticket_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "No hay un cobro CoDi vinculado a este ticket.")
+            conn.execute("""INSERT INTO owner_auth.management_audit (staff_id,tenant_id,action,reason)
+                            VALUES (%s,%s,'codi_reconciliation_requested',%s)""",
+                         (staff.id, tenant_id, reason))
+        return reconciliation_summary(reconcile_charge(request, tenant_id, row[0]))
 
     def management_write(request: Request):
         staff = _require_staff(request, store, set(SUPER_ROLES))

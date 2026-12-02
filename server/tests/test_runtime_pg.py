@@ -1347,9 +1347,20 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
     monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_EMAIL", "staff@example.test")
     monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_PASSWORD", staff_password)
 
+    historical_config = uuid.uuid4()
+    historical_secret = "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
+    checked_keys = []
+
     def provider(key):
         label = key.removeprefix("SIMULADO-")
         def receive(request):
+            if request.method == "GET":
+                checked_keys.append(label)
+                if len(checked_keys) == 1:
+                    raise httpx.ReadTimeout("SIMULADO", request=request)
+                return httpx.Response(200, json={"items": [
+                    {"transactionId": "simulated-historical-tx", "status": "paid", "amount": 0.01},
+                ]})
             app_keys[label].append(json.loads(request.content))
             return httpx.Response(201, json={"id": f"QR-{label}-{len(app_keys[label])}", "qrImage": "YWJj"})
         return PeyClient(key, transport=httpx.MockTransport(receive))
@@ -1360,6 +1371,8 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         for (tenant, config, _, _), label, secret in zip(fixtures, ("Aurora", "Beta"), (TEST_SECRET, webhook_secret))
     ]
     mappings[0]["verifiedAccountLast4"] = "1234"
+    mappings.append({"tenantId": fixtures[0][0], "id": str(historical_config),
+                     "apiKey": "SIMULADO-Historica", "webhookSecret": historical_secret, "active": False})
     app = create_production_app(env={
         **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
         "ABARPAY_PG_CODI_CONFIGURATIONS": json.dumps(mappings),
@@ -1719,6 +1732,33 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
                 "SELECT count(*) FROM support_ticket_events WHERE ticket_id=%s AND action='view'", (access_ticket,),
             ).fetchone() == (1,)
         origin = {"Origin": "https://testserver"}
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            legacy_qr = conn.execute("""
+                INSERT INTO sales (tenant_id,store_id,employee_id,status,payment_method,total_cents,charged_cents,
+                                   pey_configuration_id,pey_qr_id,expires_at)
+                SELECT s.tenant_id,s.id,%s,'por_conciliar','pey',1800,1,%s,'SIMULADO-historico',now()-interval '1 hour'
+                FROM stores s WHERE s.tenant_id=%s RETURNING id
+            """, (first_member["actorId"], historical_config, fixtures[0][0])).fetchone()[0]
+        verify = f"/api/owner/support/sales/{legacy_qr}/reconcile"
+        assert b.post(verify, headers=b_csrf).status_code == 404
+        timeout = a.post(verify, headers=a_csrf).json()
+        assert timeout == {"status": "por_conciliar", "verification": "unavailable", "lastSuccessfulCheckAt": None}
+        assert a.post(verify, headers=a_csrf).json()["verification"] == "rate_limited"
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE sales SET pey_last_checked_at=now()-interval '10 seconds' WHERE id=%s", (legacy_qr,))
+        linked_ticket = write(a, tickets, {"saleId": str(legacy_qr), "note": "Verificar CoDi histórico"}, a_csrf).json()["id"]
+        checked = staff.post(mgmt + f"/{fixtures[0][0]}/support/{linked_ticket}/reconcile",
+                             json={"reason": "Conciliación de prueba"}, headers=origin).json()
+        assert checked["status"] == "paid_pey" and checked["verification"] == "checked" and checked["lastSuccessfulCheckAt"]
+        assert checked_keys == ["Historica", "Historica"]
+        callback, callback_headers = sign_webhook({
+            "type": "codi.qr.payment_received", "codiQrId": "SIMULADO-historico",
+            "transactionId": "simulated-historical-tx", "amount": 0.01,
+        }, "historical-late", secret=historical_secret)
+        assert staff.post("/webhooks/pey/" + str(historical_config), content=callback,
+                          headers=callback_headers).json()["outcome"] == "duplicate_transaction"
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute("SELECT count(*) FROM payments WHERE sale_id=%s AND applied", (legacy_qr,)).fetchone() == (1,)
         body = {"name": "Comercio aprovisionado", "ownerName": "Dueño QA", "reason": "Alta de prueba"}
         assert write(a, mgmt, body, origin).status_code == 401
         assert write(staff, mgmt, body, {"Origin": "https://other.test"}).status_code == 403

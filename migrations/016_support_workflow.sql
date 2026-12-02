@@ -1,5 +1,7 @@
 BEGIN;
 
+ALTER TABLE public.sales ADD COLUMN IF NOT EXISTS pey_last_verified_at timestamptz;
+
 ALTER TABLE public.support_tickets
     ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT 'payments'
         CHECK (category IN ('access', 'payments', 'inventory', 'purchases')),

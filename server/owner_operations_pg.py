@@ -663,7 +663,7 @@ def support_resolve(request: Request, ticket_id: UUID, body: ResolutionInput,
 def support_sale(request: Request, sale_id: UUID, owner: SessionContext = Depends(require_owner)):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
         cur.execute("""SELECT id,status,payment_method AS "paymentMethod",charged_cents AS "chargedCents",
-                              expires_at AS "expiresAt"
+                              expires_at AS "expiresAt", pey_last_verified_at AS "lastSuccessfulCheckAt"
                        FROM sales WHERE id=%s""", (sale_id,))
         sale = cur.fetchone()
         if sale is None:

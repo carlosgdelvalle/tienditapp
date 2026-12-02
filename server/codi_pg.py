@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .auth_routes import IdentityContext
+from .auth_routes import IdentityContext, SessionContext, require_owner
 from .business_pg import PG_INT_MAX, _require_mobile_cash_actor, _sale_dict
 from .db_pg import set_tenant_context
 from .parser import line_total_cents
@@ -57,8 +57,9 @@ def configured(request, tenant):
 
 def read_sale(cur, sale_id, actor):
     cur.execute(
-        "SELECT * FROM sales WHERE id = %s AND employee_id = %s AND payment_method = 'pey'",
-        (sale_id, actor),
+        """SELECT * FROM sales WHERE id = %s AND payment_method = 'pey'
+           AND (%s::uuid IS NULL OR employee_id = %s)""",
+        (sale_id, actor, actor),
     )
     sale = cur.fetchone()
     if sale is None:
@@ -184,9 +185,22 @@ def create_charge(
 @router.get(BASE + "/{sale_id}")
 def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
                  actor: IdentityContext = Depends(_require_mobile_cash_actor)):
-    user = actor.user.id
+    detail = reconcile_charge(request, tenant_id, sale_id, actor.user.id, actor.user.id)
+    return {key: value for key, value in detail.items() if key not in {"verification", "lastSuccessfulCheckAt"}}
+
+
+@router.post("/api/owner/support/sales/{sale_id}/reconcile")
+def owner_check_charge(request: Request, sale_id: UUID, owner: SessionContext = Depends(require_owner)):
+    return reconciliation_summary(reconcile_charge(request, UUID(owner.tenant_id), sale_id, owner.user_id))
+
+
+def reconciliation_summary(detail):
+    return {key: detail[key] for key in ("status", "verification", "lastSuccessfulCheckAt")}
+
+
+def reconcile_charge(request, tenant_id, sale_id, user=None, sale_employee=None):
     with transaction(request, tenant_id, user) as cur:
-        sale = read_sale(cur, sale_id, user)
+        sale = read_sale(cur, sale_id, sale_employee)
         cur.execute(
             """UPDATE sales SET pey_last_checked_at = now() WHERE id = %s
                AND status IN ('pending','expired','por_conciliar') AND pey_qr_id IS NOT NULL
@@ -196,13 +210,21 @@ def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
         poll = cur.fetchone() is not None
     config = request.app.state.codi_configurations.get(sale["pey_configuration_id"])
     reconciled = False
+    verification = "rate_limited" if sale["pey_qr_id"] and sale["status"] in {
+        "pending", "expired", "por_conciliar",
+    } else "not_applicable"
+    if poll:
+        verification = "unavailable"
     if poll and config is not None and config.tenant == tenant_id:
         try:
             items = config.provider.qr_transactions(sale["pey_qr_id"])
             reconciled = True
+            verification = "checked"
         except (PeyError, PeyTimeout):
             items = []
         with transaction(request, tenant_id, user) as cur:
+            if reconciled:
+                cur.execute("UPDATE sales SET pey_last_verified_at = now() WHERE id = %s", (sale_id,))
             candidates = []
             bank = sale["pey_bank_account_id"]
             for item in items:
@@ -221,7 +243,9 @@ def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
                WHERE id = %s AND (status = 'creating_qr' OR (status = 'pending' AND %s))
                  AND expires_at < now()""", (sale_id, reconciled),
         )
-        return serialize(cur, read_sale(cur, sale_id, user))
+        current = read_sale(cur, sale_id, sale_employee)
+        return {**serialize(cur, current), "verification": verification,
+                "lastSuccessfulCheckAt": current["pey_last_verified_at"]}
 
 
 def process_webhook(request, config, webhook_id, qr, tx, amount, bank):
