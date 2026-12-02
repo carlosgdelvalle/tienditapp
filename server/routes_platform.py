@@ -410,9 +410,10 @@ class TicketAccess(BaseModel):
 
 
 class TicketAction(BaseModel):
-    action: Literal["assign", "note", "update", "resolve", "reopen"]
+    action: Literal["assign", "prioritize", "note", "update", "resolve", "reopen"]
     message: str = Field("", max_length=1000)
     staffId: str | None = Field(None, max_length=32)
+    severity: int | None = Field(None, ge=1, le=3)
 
 
 def register(app: Any) -> None:
@@ -658,7 +659,7 @@ def register(app: Any) -> None:
     @api.get("/management/support")
     def support_queue(
         request: Request, status: Literal["open", "resolved"] = "open",
-        tenant: UUID | None = None,
+        tenant: UUID | None = None, business: str | None = Query(None, max_length=120),
         category: Literal["access", "payments", "inventory", "purchases"] | None = None,
         severity: int | None = Query(None, ge=1, le=3),
         offset: int = Query(0, ge=0, le=10000), limit: int = Query(25, ge=1, le=50),
@@ -666,8 +667,8 @@ def register(app: Any) -> None:
         _, pool = management_reader(request)
         with pool.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM owner_auth.support_queue(%s,%s,%s,%s::smallint,%s,%s)",
-                (status, tenant, category, severity, limit + 1, offset),
+                "SELECT * FROM owner_auth.support_queue(%s,%s,%s,%s,%s::smallint,%s,%s)",
+                (status, tenant, business.strip() if business else None, category, severity, limit + 1, offset),
             ).fetchall()
         return JSONResponse({
             "simulado": False, "hasMore": len(rows) > limit,
@@ -702,7 +703,7 @@ def register(app: Any) -> None:
                 raise HTTPException(404, "Ticket no encontrado.")
             cur.execute("""INSERT INTO support_ticket_events (id,tenant_id,ticket_id,staff_id,action,message)
                            VALUES (%s,%s,%s,%s,'view',%s)""", (uuid4(), tenant_id, ticket_id, staff.id, reason))
-            cur.execute("""SELECT staff_id AS "staffId",action,message,assigned_staff_id AS "assignedStaffId",
+            cur.execute("""SELECT staff_id AS "staffId",action,message,severity,assigned_staff_id AS "assignedStaffId",
                                   created_at AS "createdAt"
                            FROM support_ticket_events WHERE tenant_id=%s AND ticket_id=%s AND action<>'view'
                            ORDER BY created_at DESC,id DESC LIMIT 100""", (tenant_id, ticket_id))
@@ -722,6 +723,8 @@ def register(app: Any) -> None:
         message = body.message.strip()
         if body.action != "assign" and (not message or body.staffId is not None):
             raise HTTPException(422, "Describe la acción.")
+        if (body.action == "prioritize") != (body.severity is not None):
+            raise HTTPException(422, "Selecciona la prioridad al cambiarla.")
         if body.action == "assign" and body.staffId is not None:
             assignee = store.get_staff(body.staffId)
             if not assignee or not assignee.active or assignee.must_change_password or assignee.role not in SUPER_ROLES | {"operations"}:
@@ -733,10 +736,12 @@ def register(app: Any) -> None:
             ticket = cur.fetchone()
             if not ticket:
                 raise HTTPException(404, "Ticket no encontrado.")
-            cur.execute("SELECT action,message,assigned_staff_id FROM support_ticket_events WHERE id=%s", (event_id,))
+            cur.execute("SELECT action,message,assigned_staff_id,severity FROM support_ticket_events WHERE id=%s", (event_id,))
             prior = cur.fetchone()
             if prior:
-                if (prior["action"], prior["message"], prior["assigned_staff_id"]) != (body.action, message, body.staffId):
+                if (prior["action"], prior["message"], prior["assigned_staff_id"], prior["severity"]) != (
+                    body.action, message, body.staffId, body.severity,
+                ):
                     raise HTTPException(409, "La clave corresponde a otra acción.")
                 return {"id": event_id}
             if body.action == "resolve":
@@ -752,10 +757,13 @@ def register(app: Any) -> None:
             elif body.action == "assign":
                 cur.execute("UPDATE support_tickets SET assigned_staff_id=%s WHERE tenant_id=%s AND id=%s",
                             (body.staffId, tenant_id, ticket_id))
+            elif body.action == "prioritize":
+                cur.execute("UPDATE support_tickets SET severity=%s WHERE tenant_id=%s AND id=%s",
+                            (body.severity, tenant_id, ticket_id))
             cur.execute("""INSERT INTO support_ticket_events
-                           (id,tenant_id,ticket_id,staff_id,action,message,assigned_staff_id)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                        (event_id, tenant_id, ticket_id, staff.id, body.action, message, body.staffId))
+                           (id,tenant_id,ticket_id,staff_id,action,message,assigned_staff_id,severity)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (event_id, tenant_id, ticket_id, staff.id, body.action, message, body.staffId, body.severity))
         return {"id": event_id}
 
     @api.post("/management/tenants/{tenant_id}/support/{ticket_id}/reconcile")
@@ -902,7 +910,7 @@ def register(app: Any) -> None:
                 },
             )
         if section_id == "salud" and getattr(request.app.state, "pool", None) is not None:
-            return support_queue(request, "open", None, None, None, 0, 25)
+            return support_queue(request, "open", None, None, None, None, 0, 25)
         empty = fixture.strip().lower() == "empty"
         return JSONResponse(content=_envelope(section_id, empty))
 

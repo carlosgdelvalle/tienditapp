@@ -883,7 +883,7 @@
     }
 
     const supportCategories = {access: "Acceso", payments: "Pagos", inventory: "Inventario", purchases: "Compras"};
-    const supportActions = {assign: "Asignación", note: "Nota interna", update: "Actualización",
+    const supportActions = {assign: "Asignación", prioritize: "Cambio de prioridad", note: "Nota interna", update: "Actualización",
       resolve: "Resolución", reopen: "Reapertura"};
     let supportRevision = 0;
 
@@ -899,7 +899,7 @@
         if (!current()) return;
         const panel = $("panel");
         panel.innerHTML = '<h2>Cola de soporte</h2><form id="support-filters" class="row">' +
-          '<label>Estado<select name="status"><option value="open">Abiertos</option><option value="resolved">Resueltos</option></select></label>' +
+          '<label>Negocio<input name="business" type="search" maxlength="120"></label><label>Estado<select name="status"><option value="open">Abiertos</option><option value="resolved">Resueltos</option></select></label>' +
           '<label>Motivo<select name="category"><option value="">Todos</option>' +
           Object.entries(supportCategories).map(([key, value]) => '<option value="' + key + '">' + value + '</option>').join("") +
           '</select></label><label>Prioridad<select name="severity"><option value="">Todas</option>' +
@@ -962,11 +962,13 @@
               '<ul>' + events.map(entry => '<li>' + supportActions[entry.action] + ' · ' + esc(entry.message || "") +
                 ' · ' + esc(new Date(entry.createdAt).toLocaleString("es-MX")) + '</li>').join("") + '</ul>' +
               '<form id="staff-ticket-action"><label>Acción<select name="action"><option value="assign">Asignar</option>' +
-              '<option value="note">Nota interna</option><option value="update">Actualización para el negocio</option>' +
+              '<option value="prioritize">Cambiar prioridad</option><option value="note">Nota interna</option><option value="update">Actualización para el negocio</option>' +
               (ticket.status === "open" ? '<option value="resolve">Resolver</option>' : '<option value="reopen">Reabrir</option>') +
               '</select></label><label>Responsable<select name="assignee"><option value="">Sin asignar</option>' +
               assignees.map(person => '<option value="' + esc(person.id) + '">' + esc(person.name) + '</option>').join("") +
-              '</select></label><label>Mensaje<textarea name="message" maxlength="1000"></textarea></label><button>Guardar acción</button></form>';
+              '</select></label><label>Prioridad<select name="priority"><option value="1">Alta</option>' +
+              '<option value="2">Media</option><option value="3">Baja</option></select></label>' +
+              '<label>Mensaje<textarea name="message" maxlength="1000"></textarea></label><button>Guardar acción</button></form>';
             $("staff-ticket-title").focus();
             setStatus("staff-support-status", "");
             if (ticket.paymentMethod === "pey") {
@@ -996,6 +998,15 @@
             }
             const actionForm = $("staff-ticket-action");
             actionForm.elements.assignee.value = ticket.assignedStaffId || "";
+            actionForm.elements.priority.value = ticket.severity;
+            const actionChanged = () => {
+              const action = actionForm.elements.action.value;
+              actionForm.elements.assignee.closest("label").hidden = action !== "assign";
+              actionForm.elements.priority.closest("label").hidden = action !== "prioritize";
+              actionForm.elements.message.required = action !== "assign";
+            };
+            actionForm.elements.action.addEventListener("change", actionChanged);
+            actionChanged();
             let attempt;
             actionForm.addEventListener("submit", async event => {
               event.preventDefault();
@@ -1003,7 +1014,9 @@
               if (control.disabled) return;
               const values = new FormData(actionForm);
               const action = values.get("action");
-              const body = {action, message: values.get("message"), staffId: action === "assign" ? values.get("assignee") || null : null};
+              const body = {action, message: values.get("message"),
+                staffId: action === "assign" ? values.get("assignee") || null : null,
+                severity: action === "prioritize" ? Number(values.get("priority")) : null};
               const serialized = JSON.stringify(body);
               if (attempt?.body !== serialized) attempt = {body: serialized, key: crypto.randomUUID()};
               control.disabled = true;

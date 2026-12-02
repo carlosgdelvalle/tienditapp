@@ -1717,6 +1717,11 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         assert opened.json()["ticket"]["note"] == "Sin cámara"
         assert opened.json()["ticket"]["saleId"] is None
         assert write(staff, case + "/actions", {"action": "note", "message": "Interna"}, origin).status_code == 200
+        assert write(staff, case + "/actions", {
+            "action": "prioritize", "message": "Acceso bloqueado", "severity": 1,
+        }, origin).status_code == 200
+        filtered = staff.get(queue, params={"business": "Perfil 1", "severity": 1}).json()["items"]
+        assert [entry["id"] for entry in filtered] == [access_ticket]
         action = {"action": "resolve", "message": "Acceso explicado"}
         action_key = str(uuid.uuid4())
         closed = write(staff, case + "/actions", action, origin, action_key)
