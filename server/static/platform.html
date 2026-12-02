@@ -882,10 +882,166 @@
       }
     }
 
+    const supportCategories = {access: "Acceso", payments: "Pagos", inventory: "Inventario", purchases: "Compras"};
+    const supportActions = {assign: "Asignación", prioritize: "Cambio de prioridad", note: "Nota interna", update: "Actualización",
+      resolve: "Resolución", reopen: "Reapertura"};
+    let supportRevision = 0;
+
+    async function renderSupportQueue(filters = new URLSearchParams(), offset = 0) {
+      const staff = state.staff;
+      const revision = ++supportRevision;
+      const current = () => state.staff === staff && state.activeId === "salud" && revision === supportRevision;
+      showLoading();
+      try {
+        const query = new URLSearchParams(filters);
+        query.set("offset", offset);
+        const queue = await api("/api/platform/management/support?" + query);
+        if (!current()) return;
+        const panel = $("panel");
+        panel.innerHTML = '<h2>Cola de soporte</h2><form id="support-filters" class="row">' +
+          '<label>Negocio<input name="business" type="search" maxlength="120"></label><label>Estado<select name="status"><option value="open">Abiertos</option><option value="resolved">Resueltos</option></select></label>' +
+          '<label>Motivo<select name="category"><option value="">Todos</option>' +
+          Object.entries(supportCategories).map(([key, value]) => '<option value="' + key + '">' + value + '</option>').join("") +
+          '</select></label><label>Prioridad<select name="severity"><option value="">Todas</option>' +
+          '<option value="1">Alta</option><option value="2">Media</option><option value="3">Baja</option></select></label>' +
+          '<button>Filtrar</button></form><ul id="support-list"></ul><div id="support-pages" class="row"></div>' +
+          '<p id="staff-support-status" class="status" role="status"></p><div id="staff-ticket"></div>';
+        const form = $("support-filters");
+        for (const [name, value] of filters) form.elements.namedItem(name).value = value;
+        form.addEventListener("submit", event => {
+          event.preventDefault();
+          renderSupportQueue(new URLSearchParams([...new FormData(form)].filter(([, value]) => value)));
+        });
+        function button(label, onClick) {
+          const control = document.createElement("button");
+          control.type = "button";
+          control.textContent = label;
+          control.addEventListener("click", onClick);
+          return control;
+        }
+        if (!queue.items.length) setStatus("staff-support-status", "No hay tickets en esta vista.");
+        for (const item of queue.items) {
+          const row = document.createElement("li");
+          const ageHours = Math.max(0, Math.floor((Date.now() - Date.parse(item.createdAt)) / 3600000));
+          row.textContent = item.business + " · " + supportCategories[item.category] + " · " +
+            ["", "Alta", "Media", "Baja"][item.severity] + " · " + ageHours + " h · " +
+            (item.assignedStaffId ? (item.assignedStaffId === staff.id ? "Asignado a mí" : "Asignado") : "Sin asignar") + " ";
+          row.append(button("Abrir ticket", () => openTicket(item)));
+          $("support-list").append(row);
+        }
+        if (offset) $("support-pages").append(button("Anteriores", () => renderSupportQueue(filters, offset - 25)));
+        if (queue.hasMore) $("support-pages").append(button("Siguientes", () => renderSupportQueue(filters, offset + 25)));
+
+        let selectedRevision = 0;
+        function openTicket(item) {
+          const revision = ++selectedRevision;
+          const selected = () => current() && revision === selectedRevision;
+          const path = "/api/platform/management/tenants/" + item.tenantId + "/support/" + item.id;
+          const detail = $("staff-ticket");
+          detail.innerHTML = '<h3 id="staff-ticket-title" tabindex="-1">Acceso al ticket</h3><form id="staff-ticket-access">' +
+            '<label>Motivo de acceso<textarea name="reason" maxlength="300" required></textarea></label><button>Ver detalle</button></form>';
+          $("staff-ticket-title").focus();
+          $("staff-ticket-access").addEventListener("submit", async event => {
+            event.preventDefault();
+            const reason = new FormData(event.currentTarget).get("reason");
+            const control = event.submitter;
+            if (control.disabled) return;
+            control.disabled = true;
+            try { await showTicket(reason); }
+            catch (error) { if (selected()) setStatus("staff-support-status", error.message, "error"); }
+            finally { control.disabled = false; }
+          });
+
+          async function showTicket(reason) {
+            const {ticket, events, assignees} = await api(path + "/view", {method: "POST", body: {reason}});
+            if (!selected()) return;
+            detail.innerHTML = '<h3 id="staff-ticket-title" tabindex="-1">Ticket · ' + esc(item.business) + '</h3>' +
+              '<p>' + esc(ticket.note) + '</p>' + (ticket.saleId ? '<p>Folio ' + esc(ticket.saleId) + '</p>' : '') +
+              '<p>' + (ticket.status === "open" ? "Abierto" : "Resuelto") + '</p>' +
+              (ticket.resolution && !events.some(entry => entry.action === "resolve") ? '<p>' + esc(ticket.resolution) + '</p>' : '') +
+              '<ul>' + events.map(entry => '<li>' + supportActions[entry.action] + ' · ' + esc(entry.message || "") +
+                ' · ' + esc(new Date(entry.createdAt).toLocaleString("es-MX")) + '</li>').join("") + '</ul>' +
+              '<form id="staff-ticket-action"><label>Acción<select name="action"><option value="assign">Asignar</option>' +
+              '<option value="prioritize">Cambiar prioridad</option><option value="note">Nota interna</option><option value="update">Actualización para el negocio</option>' +
+              (ticket.status === "open" ? '<option value="resolve">Resolver</option>' : '<option value="reopen">Reabrir</option>') +
+              '</select></label><label>Responsable<select name="assignee"><option value="">Sin asignar</option>' +
+              assignees.map(person => '<option value="' + esc(person.id) + '">' + esc(person.name) + '</option>').join("") +
+              '</select></label><label>Prioridad<select name="priority"><option value="1">Alta</option>' +
+              '<option value="2">Media</option><option value="3">Baja</option></select></label>' +
+              '<label>Mensaje<textarea name="message" maxlength="1000"></textarea></label><button>Guardar acción</button></form>';
+            $("staff-ticket-title").focus();
+            setStatus("staff-support-status", "");
+            if (ticket.paymentMethod === "pey") {
+              if (ticket.lastSuccessfulCheckAt) {
+                const checked = document.createElement("p");
+                checked.textContent = "Última consulta a PEY · " + new Date(ticket.lastSuccessfulCheckAt).toLocaleString("es-MX");
+                detail.append(checked);
+              }
+              const reconcile = button("Revisar con PEY", async () => {
+                reconcile.disabled = true;
+                try {
+                  const result = await api(path + "/reconcile", {method: "POST", body: {reason}});
+                  if (!selected()) return;
+                  await showTicket(reason);
+                  if (!selected()) return;
+                  setStatus("staff-support-status", {
+                    checked: "Consulta a PEY completada.",
+                    unavailable: "No se pudo verificar con PEY.",
+                    rate_limited: "Ya hay una consulta reciente. Intenta en unos segundos.",
+                    not_applicable: "No hay un cobro pendiente con QR para consultar."
+                  }[result.verification], result.verification === "unavailable" ? "error" : "");
+                } catch (error) {
+                  if (selected()) setStatus("staff-support-status", error.message, "error");
+                } finally { reconcile.disabled = false; }
+              });
+              detail.append(reconcile);
+            }
+            const actionForm = $("staff-ticket-action");
+            actionForm.elements.assignee.value = ticket.assignedStaffId || "";
+            actionForm.elements.priority.value = ticket.severity;
+            const actionChanged = () => {
+              const action = actionForm.elements.action.value;
+              actionForm.elements.assignee.closest("label").hidden = action !== "assign";
+              actionForm.elements.priority.closest("label").hidden = action !== "prioritize";
+              actionForm.elements.message.required = action !== "assign";
+            };
+            actionForm.elements.action.addEventListener("change", actionChanged);
+            actionChanged();
+            let attempt;
+            actionForm.addEventListener("submit", async event => {
+              event.preventDefault();
+              const control = event.submitter;
+              if (control.disabled) return;
+              const values = new FormData(actionForm);
+              const action = values.get("action");
+              const body = {action, message: values.get("message"),
+                staffId: action === "assign" ? values.get("assignee") || null : null,
+                severity: action === "prioritize" ? Number(values.get("priority")) : null};
+              const serialized = JSON.stringify(body);
+              if (attempt?.body !== serialized) attempt = {body: serialized, key: crypto.randomUUID()};
+              control.disabled = true;
+              try {
+                await api(path + "/actions", {method: "POST", body, key: attempt.key});
+                if (selected()) await renderSupportQueue(filters, offset);
+              } catch (error) {
+                if (selected()) setStatus("staff-support-status", error.message, "error");
+              } finally { control.disabled = false; }
+            });
+          }
+        }
+      } catch (error) {
+        if (current() && error.status === 404) {
+          $("simulation-badge").hidden = false;
+          renderSection();
+        } else if (current()) showMessage("!", error.message, "");
+      }
+    }
+
     function render() {
       $("simulation-badge").hidden = ["salud", "management", "equipo"].includes(state.activeId);
       if (state.activeId === "equipo") renderTeam();
-      else if (["management", "salud"].includes(state.activeId)) renderManagement();
+      else if (state.activeId === "management") renderManagement();
+      else if (state.activeId === "salud") renderSupportQueue();
       else renderSection();
     }
 

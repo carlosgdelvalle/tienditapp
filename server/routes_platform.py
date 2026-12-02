@@ -1,38 +1,7 @@
-"""FastAPI router for the SaaS platform console (SIMULADO).
+"""Internal staff console with separate credentials and role-based tenant operations.
 
-Serves the dedicated SaaS platform console at /platform, separate from the
-merchant's /console and /api/console. It exposes a single register(app) so
-server/main.py stays untouched: the coordinator wires one line,
-routes_platform.register(app), after building the app (next to the other
-register_* calls in create_app).
-
-Scope (docs/produccion/07-consola-saas-y-datos.md and d3-comercial.md):
-
-* Four sections - Salud (operations/support), Crecimiento (growth/marketing),
-  Ingresos (revenue/finance), Datos (community/partners/analyst).
-* Access separation on the server: every section endpoint requires a
-  SIMULADO 'X-Platform-Role' header and rejects roles that cannot see the
-  section (401 when missing, 403 when insufficient). Hiding a button only
-  improves presentation; the server still authorizes.
-* Every response is labeled SIMULADO ('simulado: true') and backed by the
-  28-day fixture snapshot from d3-comercial.md. There are no real aggregate
-  data sources yet: 'lastCalcAt' is null and the Datos section's publishable
-  cells are suppressed.
-
-Endpoints:
-
-  GET /platform                     serve platform.html
-  GET /platform/                    redirect to /platform
-  GET /api/platform/meta            section catalog (roles) - no auth
-  GET /api/platform/{section}       role-gated SIMULADO fixture
-                                    (?fixture=empty returns the empty state)
-
-Roles (SIMULADO identity, X-Platform-Role header):
-  staff       SaaS staff - every section (demo default)
-  operations  Salud
-  marketing   Crecimiento
-  finance     Ingresos
-  analyst     Datos
+Salud uses live PostgreSQL support data. Commercial demo sections retain
+their labeled fixtures.
 """
 
 from __future__ import annotations
@@ -41,11 +10,12 @@ import os
 import secrets
 from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from psycopg.rows import dict_row
 
 from .db_pg import set_tenant_context
 from .identity import sha256_hex
@@ -435,6 +405,17 @@ def _require_staff(
 # ---------------------------------------------------------------------------
 
 
+class TicketAccess(BaseModel):
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class TicketAction(BaseModel):
+    action: Literal["assign", "prioritize", "note", "update", "resolve", "reopen"]
+    message: str = Field("", max_length=1000)
+    staffId: str | None = Field(None, max_length=32)
+    severity: int | None = Field(None, ge=1, le=3)
+
+
 def register(app: Any) -> None:
     settings = getattr(app.state, "settings", None)
     db_path = Path(
@@ -675,11 +656,141 @@ def register(app: Any) -> None:
                       for ticket, sale, created, status in rows[:50]],
         }, headers={"Cache-Control": "no-store"})
 
-    def management_write(request: Request):
-        staff = _require_staff(request, store, set(SUPER_ROLES))
+    @api.get("/management/support")
+    def support_queue(
+        request: Request, status: Literal["open", "resolved"] = "open",
+        tenant: UUID | None = None, business: str | None = Query(None, max_length=120),
+        category: Literal["access", "payments", "inventory", "purchases"] | None = None,
+        severity: int | None = Query(None, ge=1, le=3),
+        offset: int = Query(0, ge=0, le=10000), limit: int = Query(25, ge=1, le=50),
+    ):
+        _, pool = management_reader(request)
+        with pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM owner_auth.support_queue(%s,%s,%s,%s,%s::smallint,%s,%s)",
+                (status, tenant, business.strip() if business else None, category, severity, limit + 1, offset),
+            ).fetchall()
+        return JSONResponse({
+            "simulado": False, "hasMore": len(rows) > limit,
+            "items": [{"id": str(ticket), "tenantId": str(tenant_id), "business": name,
+                       "category": cause, "severity": priority, "status": state,
+                       "assignedStaffId": assigned, "createdAt": created.isoformat()}
+                      for ticket, tenant_id, name, cause, priority, state, assigned, created in rows[:limit]],
+        }, headers={"Cache-Control": "no-store"})
+
+    def require_platform_origin(request: Request):
         base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
         if request.headers.get("origin") != base.rstrip("/"):
-            raise HTTPException(403, "Abre Management desde la consola Abarpay.")
+            raise HTTPException(403, "Abre esta operación desde la consola Abarpay.")
+
+    @api.post("/management/tenants/{tenant_id}/support/{ticket_id}/view")
+    def staff_view_ticket(tenant_id: UUID, ticket_id: UUID, body: TicketAccess, request: Request):
+        staff, pool = management_reader(request)
+        require_platform_origin(request)
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Describe el motivo de acceso.")
+        with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            set_tenant_context(conn, tenant_id=str(tenant_id), user_id="")
+            cur.execute("""SELECT t.id,t.note,t.sale_id AS "saleId",t.status,t.category,t.severity,t.resolution,
+                                  t.assigned_staff_id AS "assignedStaffId", s.payment_method AS "paymentMethod",
+                                  s.pey_last_verified_at AS "lastSuccessfulCheckAt"
+                           FROM support_tickets t LEFT JOIN sales s
+                           ON (s.tenant_id,s.id)=(t.tenant_id,t.sale_id)
+                           WHERE t.tenant_id=%s AND t.id=%s""", (tenant_id, ticket_id))
+            ticket = cur.fetchone()
+            if not ticket:
+                raise HTTPException(404, "Ticket no encontrado.")
+            cur.execute("""INSERT INTO support_ticket_events (id,tenant_id,ticket_id,staff_id,action,message)
+                           VALUES (%s,%s,%s,%s,'view',%s)""", (uuid4(), tenant_id, ticket_id, staff.id, reason))
+            cur.execute("""SELECT staff_id AS "staffId",action,message,severity,assigned_staff_id AS "assignedStaffId",
+                                  created_at AS "createdAt"
+                           FROM support_ticket_events WHERE tenant_id=%s AND ticket_id=%s AND action<>'view'
+                           ORDER BY created_at DESC,id DESC LIMIT 100""", (tenant_id, ticket_id))
+            events = cur.fetchall()
+        return {"ticket": ticket, "events": events,
+                "assignees": [{"id": person["id"], "name": person["name"]} for person in store.list_staff()
+                              if person["active"] and not person["mustChangePassword"]
+                              and person["role"] in SUPER_ROLES | {"operations"}]}
+
+    @api.post("/management/tenants/{tenant_id}/support/{ticket_id}/actions")
+    def staff_act_on_ticket(
+        tenant_id: UUID, ticket_id: UUID, body: TicketAction, request: Request,
+        key: UUID = Header(alias="Idempotency-Key"),
+    ):
+        staff, pool = management_reader(request)
+        require_platform_origin(request)
+        message = body.message.strip()
+        if body.action != "assign" and (not message or body.staffId is not None):
+            raise HTTPException(422, "Describe la acción.")
+        if (body.action == "prioritize") != (body.severity is not None):
+            raise HTTPException(422, "Selecciona la prioridad al cambiarla.")
+        if body.action == "assign" and body.staffId is not None:
+            assignee = store.get_staff(body.staffId)
+            if not assignee or not assignee.active or assignee.must_change_password or assignee.role not in SUPER_ROLES | {"operations"}:
+                raise HTTPException(422, "Selecciona una persona activa de soporte.")
+        event_id = uuid5(NAMESPACE_URL, f"support:{tenant_id}:{ticket_id}:{staff.id}:{key}")
+        with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            set_tenant_context(conn, tenant_id=str(tenant_id), user_id="")
+            cur.execute("SELECT status FROM support_tickets WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant_id, ticket_id))
+            ticket = cur.fetchone()
+            if not ticket:
+                raise HTTPException(404, "Ticket no encontrado.")
+            cur.execute("SELECT action,message,assigned_staff_id,severity FROM support_ticket_events WHERE id=%s", (event_id,))
+            prior = cur.fetchone()
+            if prior:
+                if (prior["action"], prior["message"], prior["assigned_staff_id"], prior["severity"]) != (
+                    body.action, message, body.staffId, body.severity,
+                ):
+                    raise HTTPException(409, "La clave corresponde a otra acción.")
+                return {"id": event_id}
+            if body.action == "resolve":
+                if ticket["status"] != "open":
+                    raise HTTPException(409, "El ticket ya está resuelto.")
+                cur.execute("""UPDATE support_tickets SET status='resolved',resolution=%s,resolved_by=NULL,resolved_at=now()
+                               WHERE tenant_id=%s AND id=%s""", (message, tenant_id, ticket_id))
+            elif body.action == "reopen":
+                if ticket["status"] != "resolved":
+                    raise HTTPException(409, "El ticket ya está abierto.")
+                cur.execute("""UPDATE support_tickets SET status='open',resolution=NULL,resolved_by=NULL,resolved_at=NULL
+                               WHERE tenant_id=%s AND id=%s""", (tenant_id, ticket_id))
+            elif body.action == "assign":
+                cur.execute("UPDATE support_tickets SET assigned_staff_id=%s WHERE tenant_id=%s AND id=%s",
+                            (body.staffId, tenant_id, ticket_id))
+            elif body.action == "prioritize":
+                cur.execute("UPDATE support_tickets SET severity=%s WHERE tenant_id=%s AND id=%s",
+                            (body.severity, tenant_id, ticket_id))
+            cur.execute("""INSERT INTO support_ticket_events
+                           (id,tenant_id,ticket_id,staff_id,action,message,assigned_staff_id,severity)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (event_id, tenant_id, ticket_id, staff.id, body.action, message, body.staffId, body.severity))
+        return {"id": event_id}
+
+    @api.post("/management/tenants/{tenant_id}/support/{ticket_id}/reconcile")
+    def staff_check_charge(tenant_id: UUID, ticket_id: UUID, body: TicketAccess, request: Request):
+        from .codi_pg import reconcile_charge, reconciliation_summary
+
+        staff, pool = management_reader(request)
+        require_platform_origin(request)
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Describe el motivo de conciliación.")
+        with pool.connection() as conn:
+            set_tenant_context(conn, tenant_id=str(tenant_id), user_id="")
+            row = conn.execute("""SELECT s.id FROM support_tickets t JOIN sales s
+                                  ON (t.tenant_id,t.sale_id)=(s.tenant_id,s.id)
+                                  WHERE t.tenant_id=%s AND t.id=%s AND s.payment_method='pey'""",
+                               (tenant_id, ticket_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "No hay un cobro CoDi vinculado a este ticket.")
+            conn.execute("""INSERT INTO owner_auth.management_audit (staff_id,tenant_id,action,reason)
+                            VALUES (%s,%s,'codi_reconciliation_requested',%s)""",
+                         (staff.id, tenant_id, reason))
+        return reconciliation_summary(reconcile_charge(request, tenant_id, row[0]))
+
+    def management_write(request: Request):
+        staff = _require_staff(request, store, set(SUPER_ROLES))
+        require_platform_origin(request)
         if not getattr(request.app.state, "private_owner_enrollment", False):
             raise HTTPException(404, "El aprovisionamiento privado aún no está habilitado.")
         return staff, request.app.state.pool
@@ -798,6 +909,8 @@ def register(app: Any) -> None:
                     "requiredRole": section["role"],
                 },
             )
+        if section_id == "salud" and getattr(request.app.state, "pool", None) is not None:
+            return support_queue(request, "open", None, None, None, None, 0, 25)
         empty = fixture.strip().lower() == "empty"
         return JSONResponse(content=_envelope(section_id, empty))
 

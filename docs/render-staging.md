@@ -134,3 +134,9 @@ Aplicar la migración 015 antes de publicar esta entrega. Agrega el registro de 
 - **Fiado.** El dueño registra el consentimiento y abre WhatsApp tras revisar el mensaje. La aplicación sólo registra el envío cuando el dueño lo marca. El registro no almacena el mensaje ni confirma su entrega.
 - **Compras.** Se considera sin avance un pedido con saldo pendiente y siete días desde su emisión o última recepción, lo que haya ocurrido después.
 - **Salud.** El personal autorizado ve un listado real de comercios y tickets abiertos. El detalle del ticket muestra folio, estado y antigüedad. Notas de clientes y datos bancarios quedan fuera de la vista de staff.
+
+## Verificación operativa de cobros y soporte
+
+Aplicar la migración 016 antes de iniciar la revisión de folios, soporte y conciliación. La consulta desde el folio conserva el importe y el identificador del QR. Para el equipo interno, la consulta queda vinculada al ticket y deja el motivo en la auditoría.
+
+**Cambio de destino CoDi.** Confirmar el destino con el dueño desde su canal autenticado y guardar en la auditoría interna la referencia de esa confirmación y los últimos cuatro dígitos verificados. Guardar los secretos exclusivamente en el gestor de Render. Asociar la configuración a ese comercio, preparar el webhook de la nueva versión y conservar la versión anterior inactiva para revisar sus folios existentes. Verificar la selección de cuenta con dos comercios y PEY SIMULADO antes de solicitar la publicación. Cualquier verificación con dinero real sigue el procedimiento humano de $0.01 MXN. Si falla la activación, restaurar la versión anterior como destino de cobros nuevos y conservar el historial de las dos configuraciones.

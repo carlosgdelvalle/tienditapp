@@ -177,6 +177,7 @@ def _apply_migrations(dsn: str) -> None:
                 "013_console_parity.sql",
                 "014_console_operations.sql",
                 "015_console_followup.sql",
+                "016_support_workflow.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1346,9 +1347,20 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
     monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_EMAIL", "staff@example.test")
     monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_PASSWORD", staff_password)
 
+    historical_config = uuid.uuid4()
+    historical_secret = "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
+    checked_keys = []
+
     def provider(key):
         label = key.removeprefix("SIMULADO-")
         def receive(request):
+            if request.method == "GET":
+                checked_keys.append(label)
+                if len(checked_keys) == 1:
+                    raise httpx.ReadTimeout("SIMULADO", request=request)
+                return httpx.Response(200, json={"items": [
+                    {"transactionId": "simulated-historical-tx", "status": "paid", "amount": 0.01},
+                ]})
             app_keys[label].append(json.loads(request.content))
             return httpx.Response(201, json={"id": f"QR-{label}-{len(app_keys[label])}", "qrImage": "YWJj"})
         return PeyClient(key, transport=httpx.MockTransport(receive))
@@ -1359,6 +1371,8 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         for (tenant, config, _, _), label, secret in zip(fixtures, ("Aurora", "Beta"), (TEST_SECRET, webhook_secret))
     ]
     mappings[0]["verifiedAccountLast4"] = "1234"
+    mappings.append({"tenantId": fixtures[0][0], "id": str(historical_config),
+                     "apiKey": "SIMULADO-Historica", "webhookSecret": historical_secret, "active": False})
     app = create_production_app(env={
         **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
         "ABARPAY_PG_CODI_CONFIGURATIONS": json.dumps(mappings),
@@ -1680,7 +1694,76 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         assert readiness[fixtures[1][0]]["openTicketCount"] == 0
         assert all(readiness[row[0]]["employeeLinked"] and readiness[row[0]]["lastVerifiedPaymentAt"] for row in fixtures)
         assert staff.get(mgmt, params={"q": fixtures[1][0]}).json()["items"][0]["id"] == fixtures[1][0]
+        assert a.get("/api/sales", params={"folio": charges[0]["saleId"]}).json()["items"][0]["saleId"] == charges[0]["saleId"]
+        assert b.get("/api/sales", params={"folio": charges[0]["saleId"]}).json()["items"] == []
+        assert a.get("/api/sales", params={"folio": "malformed"}).status_code == 422
+        assert a.get("/api/sales/" + charges[0]["saleId"]).json()["items"][0]["unitPriceCents"] == 1800
+        assert b.get("/api/sales/" + charges[0]["saleId"]).status_code == 404
+        access_ticket = write(b, tickets, {"category": "access", "note": "Sin cámara"}, b_csrf).json()["id"]
+        queue = "/api/platform/management/support"
+        assert a.get(queue).status_code == 401
+        result = staff.get(queue, params={"category": "access", "limit": 1})
+        assert result.status_code == 200, result.text
+        item = result.json()["items"][0]
+        assert item["id"] == access_ticket and item["tenantId"] == fixtures[1][0]
+        assert "note" not in item and "saleId" not in item
+        assert staff.get("/api/platform/salud").json()["simulado"] is False
         origin = {"Origin": "https://testserver"}
+        case = mgmt + f"/{fixtures[1][0]}/support/{access_ticket}"
+        assert staff.post(case + "/view", json={"reason": "Atender acceso"}).status_code == 403
+        assert staff.post(case.replace(fixtures[1][0], fixtures[0][0]) + "/view",
+                          json={"reason": "Atender acceso"}, headers=origin).status_code == 404
+        opened = staff.post(case + "/view", json={"reason": "Atender acceso"}, headers=origin)
+        assert opened.json()["ticket"]["note"] == "Sin cámara"
+        assert opened.json()["ticket"]["saleId"] is None
+        assert write(staff, case + "/actions", {"action": "note", "message": "Interna"}, origin).status_code == 200
+        assert write(staff, case + "/actions", {
+            "action": "prioritize", "message": "Acceso bloqueado", "severity": 1,
+        }, origin).status_code == 200
+        filtered = staff.get(queue, params={"business": "Perfil 1", "severity": 1}).json()["items"]
+        assert [entry["id"] for entry in filtered] == [access_ticket]
+        action = {"action": "resolve", "message": "Acceso explicado"}
+        action_key = str(uuid.uuid4())
+        closed = write(staff, case + "/actions", action, origin, action_key)
+        assert closed.status_code == 200, closed.text
+        assert write(staff, case + "/actions", action, origin, action_key).json() == closed.json()
+        assert write(staff, case + "/actions", {**action, "message": "Diferente"}, origin, action_key).status_code == 409
+        ticket = next(row for row in b.get(tickets).json()["items"] if row["id"] == access_ticket)
+        assert ticket["status"] == "resolved"
+        assert [event["message"] for event in ticket["updates"]] == ["Acceso explicado"]
+        assert write(staff, case + "/actions", {"action": "reopen", "message": "Nueva duda"}, origin).status_code == 200
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM support_ticket_events WHERE ticket_id=%s AND action='view'", (access_ticket,),
+            ).fetchone() == (1,)
+        origin = {"Origin": "https://testserver"}
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            legacy_qr = conn.execute("""
+                INSERT INTO sales (tenant_id,store_id,employee_id,status,payment_method,total_cents,charged_cents,
+                                   pey_configuration_id,pey_qr_id,expires_at)
+                SELECT s.tenant_id,s.id,%s,'por_conciliar','pey',1800,1,%s,'SIMULADO-historico',now()-interval '1 hour'
+                FROM stores s WHERE s.tenant_id=%s RETURNING id
+            """, (first_member["actorId"], historical_config, fixtures[0][0])).fetchone()[0]
+        verify = f"/api/owner/support/sales/{legacy_qr}/reconcile"
+        assert b.post(verify, headers=b_csrf).status_code == 404
+        timeout = a.post(verify, headers=a_csrf).json()
+        assert timeout == {"status": "por_conciliar", "verification": "unavailable", "lastSuccessfulCheckAt": None}
+        assert a.post(verify, headers=a_csrf).json()["verification"] == "rate_limited"
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE sales SET pey_last_checked_at=now()-interval '10 seconds' WHERE id=%s", (legacy_qr,))
+        linked_ticket = write(a, tickets, {"saleId": str(legacy_qr), "note": "Verificar CoDi histórico"}, a_csrf).json()["id"]
+        checked = staff.post(mgmt + f"/{fixtures[0][0]}/support/{linked_ticket}/reconcile",
+                             json={"reason": "Conciliación de prueba"}, headers=origin).json()
+        assert checked["status"] == "paid_pey" and checked["verification"] == "checked" and checked["lastSuccessfulCheckAt"]
+        assert checked_keys == ["Historica", "Historica"]
+        callback, callback_headers = sign_webhook({
+            "type": "codi.qr.payment_received", "codiQrId": "SIMULADO-historico",
+            "transactionId": "simulated-historical-tx", "amount": 0.01,
+        }, "historical-late", secret=historical_secret)
+        assert staff.post("/webhooks/pey/" + str(historical_config), content=callback,
+                          headers=callback_headers).json()["outcome"] == "duplicate_transaction"
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute("SELECT count(*) FROM payments WHERE sale_id=%s AND applied", (legacy_qr,)).fetchone() == (1,)
         body = {"name": "Comercio aprovisionado", "ownerName": "Dueño QA", "reason": "Alta de prueba"}
         assert write(a, mgmt, body, origin).status_code == 401
         assert write(staff, mgmt, body, {"Origin": "https://other.test"}).status_code == 403

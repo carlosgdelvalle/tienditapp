@@ -208,6 +208,13 @@
 <main class="container" id="main-content" tabindex="-1">
   <section id="login" aria-labelledby="login-title">
     <h1 id="login-title">Entrar a mi negocio</h1>
+    <details>
+      <summary>¿Necesitas ayuda para entrar?</summary>
+      <p>Si es tu primera vez, vincula el celular del dueño con el código privado que te entregó Abarpay.</p>
+      <p>Si estás en el mismo celular o la cámara no está disponible, muestra el QR y copia el enlace de acceso. En la app Abarpay, abre <strong>Consola</strong> y toca <strong>Pegar enlace de acceso</strong>.</p>
+      <p>Si perdiste el celular vinculado, solicita ayuda a Abarpay.</p>
+      <p><a href="mailto:carlosgdelvalle@outlook.com?subject=Abarpay">Contacto de Abarpay</a></p>
+    </details>
     <ol>
       <li>En la app Abarpay, abre <strong>Consola</strong>.</li>
       <li>Toca <strong>Escanear código QR</strong> y apunta a esta pantalla.</li>
@@ -222,6 +229,14 @@
       <img id="owner-qr" width="224" height="224" alt="Código QR para abrir tu negocio con la app Abarpay" hidden>
       <p>Código para comprobar el acceso en tu teléfono</p>
       <output class="code" id="matching-code"></output>
+      <details>
+        <summary>Entrar sin cámara</summary>
+        <p>Usa el enlace en el celular vinculado. Conserva abierta esta página y verifica el código de arriba antes de aprobar. Evita compartir el enlace.</p>
+        <label for="owner-access-link">Enlace de acceso temporal</label>
+        <input id="owner-access-link" type="text" readonly autocomplete="off" spellcheck="false">
+        <button id="copy-owner-access-link" type="button" class="secondary">Copiar enlace de acceso</button>
+        <p id="copy-owner-access-status" role="status"></p>
+      </details>
     </div>
   </section>
 
@@ -392,6 +407,10 @@
         <label>Mostrar <select id="history-filter"><option value="">Todas las ventas</option><option value="por_conciliar">CoDi por conciliar</option><option value="en_espera">CoDi en espera de pago</option></select></label>
         <button type="button" class="secondary" id="refresh-history">Actualizar historial</button>
       </div>
+      <form id="history-search" class="row">
+        <label>Folio de venta <input id="history-folio" type="search" maxlength="36" autocomplete="off"></label>
+        <button>Buscar folio</button>
+      </form>
       <p class="status" id="history-status" role="status"></p>
       <ol class="records" id="history-items" aria-label="Ventas del negocio"></ol>
       <div class="row">
@@ -644,6 +663,9 @@
     qrUrl = undefined;
     $('owner-qr').hidden = true;
     $('owner-qr').removeAttribute('src');
+    $('matching-code').textContent = '';
+    $('owner-access-link').value = '';
+    status('copy-owner-access-status', '');
     $('challenge').hidden = true;
     $('cancel-qr').hidden = true;
   }
@@ -702,6 +724,7 @@
       $('owner-qr').src = qrUrl;
       $('owner-qr').hidden = false;
       $('matching-code').textContent = challenge.code;
+      $('owner-access-link').value = typeof challenge.qr === 'string' ? challenge.qr : '';
       $('challenge').hidden = false;
       status('login-status', 'Esperando tu aprobación en el teléfono…');
       pollTimer = setTimeout(() => poll(challenge, attempt), 750);
@@ -709,6 +732,21 @@
       if (attempt === qrAttempt) restartChallenge('No se pudo mostrar el código. Revisa tu conexión e intenta de nuevo.');
     }
   }
+
+  $('copy-owner-access-link').addEventListener('click', async () => {
+    const attempt = qrAttempt;
+    const field = $('owner-access-link');
+    if (!field.value) return;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      if (attempt === qrAttempt) status('copy-owner-access-status', 'Enlace copiado. Pégalo en la app Abarpay.');
+    } catch (_) {
+      if (attempt !== qrAttempt) return;
+      field.focus();
+      field.select();
+      status('copy-owner-access-status', 'Copia el enlace seleccionado.');
+    }
+  });
 
   async function poll(challenge, attempt) {
     if (attempt !== qrAttempt) return;
@@ -833,6 +871,7 @@
     else if (current === 'ventas') {
       const filter = search.get('filtro');
       $('history-filter').value = ['por_conciliar', 'en_espera'].includes(filter) ? filter : '';
+      $('history-folio').value = search.get('folio') || '';
       loadHistory(0);
     } else if (!modules.load(current, search)) operations.load(current);
   }
@@ -1103,26 +1142,35 @@
     for (const id of buttons) $(id).disabled = true;
     status('history-status', 'Cargando las ventas…');
     try {
+      const params = new URLSearchParams({limit: historyLimit, offset});
+      const search = new URLSearchParams(location.hash.split('?')[1]);
+      const folio = search.get('folio');
       const filter = $('history-filter').value;
-      const history = await api('/api/sales?limit=' + historyLimit + '&offset=' + offset +
-        (filter ? '&attention=' + encodeURIComponent(filter) : ''));
+      if (folio) {
+        if (!uuidPattern.test(folio)) {
+          $('history-items').replaceChildren();
+          status('history-status', 'Revisa el folio de venta.', true);
+          return;
+        }
+        params.set('folio', folio);
+      }
+      if (filter) params.set('attention', filter);
+      const history = await api('/api/sales?' + params);
       if (auth !== activeSession || request !== historyRequest) return;
       const rows = history.items.map(sale => {
         const row = saleRow(sale);
-        if (filter) {
-          const link = document.createElement('a');
-          link.href = '#/soporte?folio=' + sale.saleId + '&estado=' + sale.status;
-          link.textContent = 'Consultar folio';
-          link.setAttribute('aria-label', 'Consultar folio ' + sale.saleId);
-          row.append(link);
-        }
+        const link = document.createElement('a');
+        link.href = '#/soporte?folio=' + sale.saleId + (filter ? '&estado=' + sale.status : '');
+        link.textContent = 'Consultar folio';
+        link.setAttribute('aria-label', 'Consultar folio ' + sale.saleId);
+        row.append(link);
         return row;
       });
       $('history-items').replaceChildren(...rows);
       historyOffset = offset;
       $('previous-sales').hidden = offset === 0;
       $('next-sales').hidden = !history.hasMore;
-      status('history-status', rows.length ? '' : 'Todavía no hay ventas.');
+      status('history-status', rows.length ? '' : folio ? 'No encontramos ese folio en este negocio.' : 'Todavía no hay ventas.');
     } catch (error) {
       if (auth === activeSession && request === historyRequest) {
         requestError('history-status', error, 'No se pudo actualizar el historial. Intenta de nuevo.');
@@ -1174,6 +1222,13 @@
     renderRecentSales();
   });
   $('refresh-attention').addEventListener('click', loadAttention);
+  $('history-search').addEventListener('submit', event => {
+    event.preventDefault();
+    const folio = $('history-folio').value.trim();
+    const next = '#/ventas' + (folio ? '?folio=' + encodeURIComponent(folio) : '');
+    if (next === location.hash) loadHistory(0);
+    else location.hash = next;
+  });
   $('history-filter').addEventListener('change', event => {
     location.hash = '/ventas' + (event.target.value ? '?filtro=' + event.target.value : '');
   });
