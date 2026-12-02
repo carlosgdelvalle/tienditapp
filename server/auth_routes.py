@@ -396,25 +396,26 @@ def approve_challenge(
     service: IdentityService = Depends(_service),
 ):
     try:
-        device_id = body.deviceId
-        if isinstance(ctx.token, MobileIdentity) and device_id != ctx.token.device_id:
-            raise IdentityError("Este dispositivo no está vinculado", status_code=403)
-        if device_id is None:
-            devices = service.list_devices(ctx.user.id)
-            if len(devices) != 1:
-                raise IdentityError(
-                    "Especifica el dispositivo que aprueba", status_code=400
-                )
-            device_id = devices[0].device_id
-        challenge = service.approve_challenge(
-            user_id=ctx.user.id,
-            device_id=device_id,
-            challenge_id=challenge_id,
-            signature_b64=body.deviceSignature,
-            code=body.code,
-            tenant_id=body.tenantId,
-            token_issued_at=ctx.token.issued_at,
-        )
+        with service.access_transaction(ctx.user.id):
+            device_id = body.deviceId
+            if isinstance(ctx.token, MobileIdentity) and device_id != ctx.token.device_id:
+                raise IdentityError("Este dispositivo no está vinculado", status_code=403)
+            if device_id is None:
+                devices = service.list_devices(ctx.user.id)
+                if len(devices) != 1:
+                    raise IdentityError(
+                        "Especifica el dispositivo que aprueba", status_code=400
+                    )
+                device_id = devices[0].device_id
+            challenge = service.approve_challenge(
+                user_id=ctx.user.id,
+                device_id=device_id,
+                challenge_id=challenge_id,
+                signature_b64=body.deviceSignature,
+                code=body.code,
+                tenant_id=body.tenantId,
+                token_issued_at=ctx.token.issued_at,
+            )
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {
@@ -434,7 +435,11 @@ def exchange_challenge(
 ):
     browser_token = request.cookies.get(CHALLENGE_COOKIE_NAME)
     try:
-        session = service.exchange_challenge(challenge_id, browser_token)
+        challenge = service.get_challenge(challenge_id)
+        with service.access_transaction(challenge.approver_user_id):
+            if challenge.approver_user_id is None:
+                raise IdentityError("El reto aún no ha sido aprobado", status_code=409)
+            session = service.exchange_challenge(challenge_id, browser_token)
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -488,10 +493,11 @@ def session_store(
     if not isinstance(ctx.token, (ValidatedToken, SessionRecord)):
         raise HTTPException(403, "Abre la consola con el código QR.")
     try:
-        old_token = request.cookies.get(SESSION_COOKIE_NAME)
-        session = service.create_session(
-            ctx.user.id, body.tenantId, rotate_from=old_token
-        )
+        old_token = ctx.token.token if isinstance(ctx.token, SessionRecord) else request.cookies.get(SESSION_COOKIE_NAME)
+        with service.access_transaction(ctx.user.id):
+            if isinstance(ctx.token, SessionRecord) and service.verify_session(old_token) is None:
+                raise IdentityError("Sesión inválida o vencida", status_code=401)
+            session = service.create_session(ctx.user.id, body.tenantId, rotate_from=old_token)
         assert session.tenant_id is not None
         tenant = service.tenant_payload(session.tenant_id)
     except IdentityError as exc:

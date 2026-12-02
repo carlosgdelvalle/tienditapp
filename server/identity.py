@@ -26,6 +26,7 @@ import hmac
 import secrets
 import threading
 import time
+from contextlib import nullcontext
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from typing import Any, Callable
@@ -780,6 +781,10 @@ class IdentityService:
 
     def now(self) -> float:
         return self._now()
+
+    def access_transaction(self, user_id: str | None):
+        lock = getattr(self._store, "access_transaction", None)
+        return lock(user_id) if lock and user_id else nullcontext()
 
     # -- devices -----------------------------------------------------------
     def list_devices(self, user_id: str) -> list[Device]:

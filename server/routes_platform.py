@@ -41,7 +41,7 @@ import os
 import secrets
 from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 
 from .db_pg import set_tenant_context
 from .identity import sha256_hex
+from .owner_transfer_pg import review_recovery
 
 from .platform_auth import (
     COOKIE_NAME,
@@ -639,6 +640,7 @@ def register(app: Any) -> None:
             "items": items,
             "hasMore": len(rows) > 50,
             "canProvision": request.app.state.private_owner_enrollment and staff.role in SUPER_ROLES and not staff.must_change_password,
+            "canRecoverOwner": staff.role in SUPER_ROLES and getattr(request.app.state, "owner_phone", None) is not None,
         }, headers={"Cache-Control": "no-store"})
 
     @api.get("/management/tenants/{tenant_id}/support")
@@ -679,6 +681,26 @@ def register(app: Any) -> None:
     def audit(conn, staff, tenant, action, reason):
         conn.execute("""INSERT INTO owner_auth.management_audit (staff_id,tenant_id,action,reason)
                         VALUES (%s,%s,%s,%s)""", (str(staff.id), tenant, action, reason))
+
+    @api.post("/management/tenants/{tenant_id}/owner-recovery/{transfer_id}/{action}")
+    def owner_recovery(
+        tenant_id: UUID, transfer_id: UUID, action: Literal["verify", "approve"],
+        body: OwnerEnrollmentIn, request: Request,
+    ):
+        staff = _require_staff(request, store, set(SUPER_ROLES))
+        if staff.must_change_password:
+            raise HTTPException(403, "Cambia tu contraseña para continuar.")
+        base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
+        if request.headers.get("origin") != base.rstrip("/"):
+            raise HTTPException(403, "Abre Management desde la consola Abarpay.")
+        pool = getattr(request.app.state, "pool", None)
+        if pool is None or getattr(request.app.state, "owner_phone", None) is None:
+            raise HTTPException(404, "Management requiere PostgreSQL.")
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Registra el motivo de la revisión.")
+        with pool.connection() as conn:
+            return review_recovery(conn, tenant_id, transfer_id, staff.id, action, reason)
 
     @api.post("/management/tenants", status_code=201)
     def provision_tenant(body: ProvisionTenantIn, request: Request, key: UUID = Header(alias="Idempotency-Key")):

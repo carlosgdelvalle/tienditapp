@@ -714,6 +714,14 @@
             (canProvision && item.status === "active" && !item.ownerEnrolled ?
                '<button type="button" data-enroll-owner="' + esc(item.id) + '">Emitir código privado</button> ' +
               '<button type="button" data-revoke-owner="' + esc(item.id) + '">Revocar código pendiente</button> ' : '') +
+            (view === "management" && data.canRecoverOwner && item.ownerEnrolled && item.status === "active" ?
+              '<details><summary>Recuperar acceso del dueño</summary><form data-owner-recovery="' + esc(item.id) + '">' +
+              '<p>Solicita el folio que aparece en el celular nuevo. El código de recuperación se introduce solamente en la app. ' +
+              'Una persona verifica la evidencia del alta y otra autoriza el cambio.</p>' +
+              '<label>Folio de recuperación <input name="folio" required maxlength="36" autocomplete="off"></label>' +
+              '<label>Motivo <input name="reason" required maxlength="300" autocomplete="off"></label>' +
+              '<button name="action" value="verify">Verificar evidencia</button>' +
+              '<button name="action" value="approve">Autorizar cambio</button></form></details>' : '') +
             (canProvision ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
             '</li>').join('') +
           '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
@@ -733,6 +741,34 @@
         $("merchants-prev")?.addEventListener("click", () => renderManagement(query, offset - 50));
         $("merchants-next")?.addEventListener("click", () => renderManagement(query, offset + 50));
         const panel = $("panel");
+        for (const form of panel.querySelectorAll("[data-owner-recovery]")) {
+          form.addEventListener("submit", async event => {
+            event.preventDefault();
+            const action = event.submitter?.value;
+            if (!["verify", "approve"].includes(action)) return;
+            const folio = form.elements.folio.value.trim();
+            const reason = form.elements.reason.value.trim();
+            if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(folio) || !reason) {
+              setStatus("management-status", "Revisa el folio y escribe el motivo.", "error");
+              return;
+            }
+            const controls = Array.from(form.querySelectorAll("button"));
+            controls.forEach(button => { button.disabled = true; });
+            try {
+              await api("/api/platform/management/tenants/" + form.dataset.ownerRecovery +
+                "/owner-recovery/" + encodeURIComponent(folio) + "/" + action, {method: "POST", body: {reason}});
+              if (!currentView()) return;
+              form.reset();
+              setStatus("management-status", action === "verify" ?
+                "Evidencia verificada. Otra persona puede autorizar con el mismo folio." :
+                "Cambio autorizado. El dueño tiene hasta 10 minutos para terminar en el celular nuevo.", "ok");
+            } catch (error) {
+              if (currentView()) setStatus("management-status", error.message, "error");
+            } finally {
+              controls.forEach(button => { button.disabled = false; });
+            }
+          });
+        }
         $("merchant-provision")?.addEventListener("submit", async event => {
           event.preventDefault();
           const form = event.currentTarget;

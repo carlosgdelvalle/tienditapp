@@ -78,6 +78,13 @@ def actor_context(user_id: str) -> Iterator[None]:
         _ACTOR.reset(token)
 
 
+_ACCESS_CONNECTION = contextvars.ContextVar("abarpay_access_connection", default=None)
+
+
+def lock_owner_access(conn, user_id: str) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"owner-access:{user_id}",))
+
+
 def _to_epoch(value: datetime | None) -> float | None:
     if value is None:
         return None
@@ -194,6 +201,16 @@ class PostgresIdentityStore(IdentityStore):
     def close(self) -> None:
         if self._owns_pool:
             self._pool.close()
+
+    @contextmanager
+    def access_transaction(self, user_id: str):
+        with self._pool.connection() as conn:
+            lock_owner_access(conn, user_id)
+            token = _ACCESS_CONNECTION.set((self, conn))
+            try:
+                yield
+            finally:
+                _ACCESS_CONNECTION.reset(token)
 
     # ------------------------------------------------------------------ users
     def find_user(self, idp: str, external_sub: str) -> User | None:
@@ -512,7 +529,6 @@ class PostgresIdentityStore(IdentityStore):
                     ),
                 )
                 row = cur.fetchone()
-            conn.commit()
         return _challenge_from_row(row) if row else None
 
     # ---------------------------------------------------------------- sessions
@@ -531,7 +547,6 @@ class PostgresIdentityStore(IdentityStore):
                         _from_epoch(session.expires_at),
                     ),
                 )
-            conn.commit()
 
     def get_session(self, token: str) -> SessionRecord | None:
         with self._conn() as conn:
@@ -548,7 +563,6 @@ class PostgresIdentityStore(IdentityStore):
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT public.revoke_session(%s)", (sha256_hex(token),))
-            conn.commit()
 
     def revoke_sessions_for_user(self, user_id: str) -> None:
         with self._conn() as conn:
@@ -646,6 +660,10 @@ class PostgresIdentityStore(IdentityStore):
     # --------------------------------------------------------------- helpers
     @contextmanager
     def _conn(self) -> Iterator[psycopg.Connection]:
+        current = _ACCESS_CONNECTION.get()
+        if current is not None and current[0] is self:
+            yield current[1]
+            return
         with self._pool.connection() as conn:
             yield conn
 

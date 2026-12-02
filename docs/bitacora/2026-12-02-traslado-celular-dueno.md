@@ -1,0 +1,7 @@
+# Traslado y recuperación del celular del dueño
+
+- En el celular nuevo, abre Consola y genera un folio. En el celular anterior, entra a Consola → Cambiar mi celular, verifica el folio y autoriza. Termina en el celular nuevo.
+- Si el celular anterior se perdió, abre Consola → Perdí mi celular y pega el código de recuperación emitido junto con el alta original. Comparte únicamente el folio con Abarpay. En Management, dos cuentas distintas de dueño o administrador verifican y autorizan el mismo folio para el negocio correcto. Ambos pasos exigen un motivo y quedan en auditoría.
+- Se guarda la huella del código de recuperación. La app muestra el código una vez, tras el alta verificada. Las vinculaciones anteriores a este cambio pueden trasladarse desde su celular actual. Para recuperación asistida necesitan evidencia emitida durante el alta original. El equipo no puede agregar evidencia después del alta.
+- El canje exige una firma del celular nuevo. La autorización vale hasta diez minutos. El canje conserva la identidad y las membresías. La misma transacción sustituye la clave y revoca las sesiones y aprobaciones web anteriores. Un intento repetido no vuelve a ejecutar el cambio.
+- Aplicar la migración aditiva 018 antes de iniciar esta revisión. PostgreSQL aislado con el rol restringido verificó ambos recorridos en dos negocios, aislamiento, dos identidades internas, rechazo de otro dispositivo, revocación y concurrencia. Esta evidencia corresponde a dispositivos criptográficos de prueba.

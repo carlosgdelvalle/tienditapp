@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 interface OwnerAuth {
@@ -22,6 +23,13 @@ interface OwnerAuth {
     suspend fun accessToken(): String?
     suspend fun startEnrollment(phone: String, inviteToken: String? = null): String
     suspend fun verifyEnrollment(challengeId: String, code: String)
+    fun takeEnrollmentRecoveryCode(): String? = null
+    fun pendingTransfer(): String? = null
+    fun pendingTransferIsAssisted(): Boolean = false
+    suspend fun startTransfer(recoveryCode: String?): String = error("Transfer unavailable")
+    suspend fun approveTransfer(requestId: String, tenantId: String) { error("Transfer unavailable") }
+    suspend fun redeemTransfer(requestId: String) { error("Transfer unavailable") }
+    fun clearPendingTransfer() {}
 }
 
 internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : OwnerAuth {
@@ -32,6 +40,55 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
     private val mutex = Mutex()
     private var token: String? = null
     private var expiresAt = 0L
+    private var enrollmentRecoveryCode: String? = null
+    private val transferKey = "owner-transfer:${baseUrl.trimEnd('/')}"
+
+    override fun takeEnrollmentRecoveryCode(): String? =
+        enrollmentRecoveryCode.also { enrollmentRecoveryCode = null }
+
+    override fun pendingTransfer(): String? = prefs.getString(transferKey, null)
+
+    override fun pendingTransferIsAssisted(): Boolean = prefs.getBoolean("$transferKey:assisted", false)
+
+    override fun clearPendingTransfer() {
+        prefs.edit().remove(transferKey).remove("$transferKey:assisted").commit()
+    }
+
+    override suspend fun startTransfer(recoveryCode: String?): String = withContext(Dispatchers.IO) {
+        val requestId = pendingTransfer() ?: UUID.randomUUID().toString()
+        check(prefs.edit().putString(transferKey, requestId)
+            .putBoolean("$transferKey:assisted", recoveryCode != null).commit())
+        val device = ownerDeviceId(app)
+        val key = OwnerDeviceKey.getOrCreate()
+        val digest = recoveryCode?.let(::digest).orEmpty()
+        val signature = OwnerQrCrypto.sign(key.private, "abarpay-owner-transfer-start:$requestId:$device:$digest")
+        post("transfer/start", JSONObject().put("requestId", requestId).put("deviceId", device)
+            .put("publicKey", OwnerQrCrypto.publicKeyPem(key.public)).put("signature", signature)
+            .put("recoveryCode", recoveryCode))
+        requestId
+    }
+
+    override suspend fun approveTransfer(requestId: String, tenantId: String) {
+        val bearer = accessToken() ?: throw ApiFailure(401, "Entra con tu celular vinculado.")
+        withContext(Dispatchers.IO) {
+            val id = UUID.fromString(requestId).toString()
+            val signature = OwnerQrCrypto.sign(OwnerDeviceKey.getOrCreate().private,
+                "abarpay-owner-transfer-approve:$id:$tenantId")
+            postPath("/api/auth/owner/transfer/$id/approve",
+                JSONObject().put("tenantId", tenantId).put("signature", signature), bearer)
+        }
+    }
+
+    override suspend fun redeemTransfer(requestId: String) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            val id = UUID.fromString(requestId).toString()
+            val signature = OwnerQrCrypto.sign(OwnerDeviceKey.getOrCreate().private,
+                "abarpay-owner-transfer-redeem:$id")
+            check(prefs.edit().putBoolean("enrollment_attempted", true).commit())
+            cache(post("transfer/$id/redeem", JSONObject().put("signature", signature)))
+            clearPendingTransfer()
+        }
+    }
 
     override fun inventoryActor(baseUrl: String): String? =
         prefs.getString("inventory-actor:${baseUrl.trimEnd('/')}", null)
@@ -68,16 +125,15 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
         withContext(Dispatchers.IO) {
             val pair = OwnerDeviceKey.getOrCreate()
             val deviceId = ownerDeviceId(app)
-            val digest = MessageDigest.getInstance("SHA-256").digest(code.toByteArray())
-                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val digest = digest(code)
             val role = if (employee) "employee" else "owner"
             val signature = OwnerQrCrypto.sign(pair.private, "abarpay-$role-private:$deviceId:$digest")
             check(prefs.edit().putBoolean("enrollment_attempted", true).commit())
             val body = JSONObject().put("deviceId", deviceId)
                 .put("publicKey", OwnerQrCrypto.publicKeyPem(pair.public))
-                .put("enrollmentCode", code).put("signature", signature)
+                .put("enrollmentCode", code).put("signature", signature).put("includeRecoveryCode", !employee)
             val path = if (employee) "/api/employee-enrollment/redeem" else "/api/auth/owner/private/redeem"
-            cache(postPath(path, body))
+            cacheEnrollment(postPath(path, body))
             Unit
         }
     }
@@ -101,7 +157,7 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
                     .remove("inventory-actor:${baseUrl.trimEnd('/')}").commit()
                 token = null
                 expiresAt = 0
-                cache(verify("phone", challengeId, code))
+                cacheEnrollment(verify("phone", challengeId, code))
             }
         }
     }
@@ -111,7 +167,7 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
         val key = OwnerDeviceKey.getOrCreate()
         val signature = OwnerQrCrypto.sign(key.private, "abarpay-owner-$operation:$challengeId")
         val body = JSONObject().put("challengeId", challengeId).put("signature", signature)
-        if (code != null) body.put("code", code)
+        if (code != null) body.put("code", code).put("includeRecoveryCode", true)
         return post("$method/verify", body)
     }
 
@@ -122,10 +178,20 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
         return received
     }
 
+    private fun cacheEnrollment(result: JSONObject) {
+        cache(result)
+        enrollmentRecoveryCode = result.optString("recoveryCode").takeIf { it.isNotBlank() }
+    }
+
+    private fun digest(value: String): String =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
     private fun post(path: String, body: JSONObject): JSONObject = postPath("/api/auth/owner/" + path, body)
 
-    private fun postPath(path: String, body: JSONObject): JSONObject {
+    private fun postPath(path: String, body: JSONObject, bearer: String? = null): JSONObject {
         val request = Request.Builder().url(baseUrl.trimEnd('/') + path)
+            .apply { if (bearer != null) header("Authorization", "Bearer $bearer") }
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
@@ -137,7 +203,11 @@ internal class OwnerPhoneAuth(context: Context, private val baseUrl: String) : O
                     429 -> "Espera un momento antes de volver a intentar."
                     else -> "El servicio no respondió. Intenta de nuevo."
                 }
-                throw ApiFailure(response.code, message)
+                val detail = if (path.contains("/transfer/")) {
+                    runCatching { JSONObject(response.body?.string().orEmpty()).optString("detail") }
+                        .getOrNull()?.takeIf { it.isNotBlank() }
+                } else null
+                throw ApiFailure(response.code, detail ?: message)
             }
             return JSONObject(checkNotNull(response.body).string())
         }

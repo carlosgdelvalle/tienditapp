@@ -177,6 +177,7 @@ def _apply_migrations(dsn: str) -> None:
                 "013_console_parity.sql",
                 "014_console_operations.sql",
                 "015_console_followup.sql",
+                "018_owner_phone_transfer.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1702,3 +1703,170 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
                           json={"reason": "Vinculación repetida"}).status_code == 409
         audit = staff.get(f"{mgmt}/{seeded}/audit").json()["items"]
         assert {entry["action"] for entry in audit} == {"tenant_provisioned", "owner_enrollment_issued", "owner_enrollment_revoked"}
+
+
+def test_owner_phone_transfer_and_two_staff_recovery(migrated_dsn, pg_cluster, tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    import psycopg
+
+    from server.identity import sha256_hex
+    from server.platform_auth import PlatformAuth
+
+    staff_db = str(tmp_path / "staff.sqlite")
+    monkeypatch.setenv("ABARPAY_PLATFORM_DB", staff_db)
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    staff = PlatformAuth(staff_db)
+    password = secrets.token_urlsafe(24)
+    first = staff.create_owner(email="one@example.test", name="QA Uno", password=password)
+    invite, _ = staff.invite(email="two@example.test", name="QA Dos", role="admin", actor=first)
+    staff.accept_invite(invite, name="QA Dos", password=password)
+    app = create_production_app(env={
+        **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private", "ABARPAY_PLATFORM_DB": staff_db,
+    })
+    base = "/api/auth/owner"
+    fixtures = []
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        for name in ("Traslado QA Uno", "Traslado QA Dos"):
+            code = secrets.token_urlsafe(32)
+            tenant, _, user = conn.execute(
+                "SELECT * FROM signup_tenant('phone',%s,'',%s,%s,%s,%s,'America/Mexico_City')",
+                (str(uuid.uuid4()), name, uuid.uuid4().hex, name, name),
+            ).fetchone()
+            conn.execute("""INSERT INTO owner_auth.private_enrollments(code_hash,user_id,expires_at)
+                            VALUES (%s,%s,now()+interval '10 minutes')""", (sha256_hex(code), user))
+            fixtures.append((str(tenant), str(user), code))
+
+    def device():
+        key, public = _make_device_key()
+        return str(uuid.uuid4()), key, public
+
+    def headers(result):
+        assert result.status_code == 200
+        return {"Authorization": "Bearer " + result.json()["accessToken"]}
+
+    def sign_in(client, handset):
+        device_id, key, _ = handset
+        challenge = client.post(base + "/device/start", json={"deviceId": device_id}).json()["challengeId"]
+        return client.post(base + "/device/verify", json={
+            "challengeId": challenge, "signature": sign_device(key, f"abarpay-owner-signin:{challenge}"),
+        })
+
+    def browser_challenge(browser, auth, handset, tenant, *, exchange):
+        device_id, key, _ = handset
+        created = browser.post("/api/auth/challenge", json={"intent": "browser_login"}).json()
+        qr = parse_qr(created["qr"])
+        path = "/api/auth/challenge/" + qr["id"]
+        payload = NL.join([qr["id"], qr["nonce"], str(qr["exp"]), qr["intent"], tenant])
+        approved = browser.post(path + "/approve", json={
+            "deviceId": device_id, "tenantId": tenant, "code": qr["code"],
+            "deviceSignature": sign_device(key, payload),
+        }, headers=auth)
+        assert approved.status_code == 200
+        if exchange:
+            assert browser.post(path + "/exchange").status_code == 200
+        return path
+
+    def start(client, handset, recovery=None):
+        device_id, key, public = handset
+        request_id = str(uuid.uuid4())
+        digest = sha256_hex(recovery) if recovery else ""
+        body = {
+            "requestId": request_id, "deviceId": device_id, "publicKey": public,
+            "signature": sign_device(key, f"abarpay-owner-transfer-start:{request_id}:{device_id}:{digest}"),
+        }
+        if recovery:
+            body["recoveryCode"] = recovery
+        return client.post(base + "/transfer/start", json=body), request_id
+
+    def redeem(client, request_id, key):
+        return client.post(f"{base}/transfer/{request_id}/redeem", json={
+            "signature": sign_device(key, f"abarpay-owner-transfer-redeem:{request_id}"),
+        })
+
+    def assert_owner(client, auth, tenant, user):
+        identity = client.get("/api/me/memberships", headers=auth)
+        assert identity.status_code == 200
+        body = identity.json()
+        assert body["actorId"] == user
+        assert [(row["tenantId"], row["role"]) for row in body["items"]] == [(tenant, "owner")]
+
+    def staff_review(client, tenant, request_id, action, origin="https://testserver"):
+        return client.post(f"/api/platform/management/tenants/{tenant}/owner-recovery/{request_id}/{action}",
+                           json={"reason": "Revisión QA"}, headers={"Origin": origin})
+
+    with ExitStack() as stack:
+        def client():
+            return stack.enter_context(TestClient(app, base_url="https://testserver"))
+
+        mobile, one, two = client(), client(), client()
+        for person, email in ((one, "one@example.test"), (two, "two@example.test")):
+            login = person.post("/api/platform/auth/login", json={"email": email, "password": password})
+            assert login.status_code == 200
+        for index, (tenant, user, initial_code) in enumerate(fixtures):
+            other = fixtures[1 - index][0]
+            old = device()
+            enroll = mobile.post(base + "/private/redeem", json={
+                "deviceId": old[0], "publicKey": old[2], "enrollmentCode": initial_code,
+                "signature": sign_device(old[1], f"abarpay-owner-private:{old[0]}:{sha256_hex(initial_code)}"),
+                "includeRecoveryCode": True,
+            })
+            old_auth = headers(enroll)
+            evidence = enroll.json()["recoveryCode"]
+            assert enroll.headers["cache-control"] == "no-store"
+            assert start(mobile, device(), initial_code)[0].status_code == 403
+            assert start(mobile, device(), secrets.token_urlsafe(32))[0].status_code == 403
+            old_browser, outstanding = client(), client()
+            browser_challenge(old_browser, old_auth, old, tenant, exchange=True)
+            pending = browser_challenge(outstanding, old_auth, old, tenant, exchange=False)
+            new = device()
+            created, transfer = start(mobile, new)
+            assert created.status_code == 200
+            assert redeem(mobile, transfer, new[1]).status_code == 409
+            for business, expected in ((other, 403), (tenant, 200)):
+                approval = mobile.post(f"{base}/transfer/{transfer}/approve", headers=old_auth, json={
+                    "tenantId": business,
+                    "signature": sign_device(old[1], f"abarpay-owner-transfer-approve:{transfer}:{business}"),
+                })
+                assert approval.status_code == expected
+            assert_owner(mobile, old_auth, tenant, user)
+            assert redeem(mobile, transfer, old[1]).status_code == 404
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda _: redeem(mobile, transfer, new[1]), range(2)))
+            assert sorted(r.status_code for r in results) == [200, 409]
+            new_auth = headers(next(r for r in results if r.status_code == 200))
+            assert_owner(mobile, new_auth, tenant, user)
+            assert mobile.get("/api/me/memberships", headers=old_auth).status_code == 401
+            assert sign_in(mobile, old).status_code == 401
+            assert old_browser.get("/api/tenant").status_code == 401
+            assert outstanding.get(pending).json()["status"] == "denied"
+            assert outstanding.post(pending + "/exchange").status_code == 409
+
+            next_phone = device()
+            recovered_browser, recovered_outstanding = client(), client()
+            browser_challenge(recovered_browser, new_auth, new, tenant, exchange=True)
+            recovery_pending = browser_challenge(recovered_outstanding, new_auth, new, tenant, exchange=False)
+            recovery_start, recovery = start(mobile, next_phone, evidence)
+            assert recovery_start.status_code == 200
+            assert staff_review(one, other, recovery, "verify").status_code == 404
+            assert staff_review(one, tenant, recovery, "verify", origin="https://invalid.example").status_code == 403
+            assert staff_review(one, tenant, recovery, "approve").status_code == 409
+            assert staff_review(one, tenant, recovery, "verify").json()["status"] == "verified"
+            assert staff_review(one, tenant, recovery, "approve").status_code == 409
+            assert redeem(mobile, recovery, next_phone[1]).status_code == 409
+            assert staff_review(two, tenant, recovery, "approve").json()["status"] == "approved"
+            assert redeem(mobile, recovery, new[1]).status_code == 404
+            assert_owner(mobile, headers(redeem(mobile, recovery, next_phone[1])), tenant, user)
+            assert redeem(mobile, recovery, next_phone[1]).status_code == 409
+            assert mobile.get("/api/me/memberships", headers=new_auth).status_code == 401
+            assert sign_in(mobile, new).status_code == 401
+            assert recovered_browser.get("/api/tenant").status_code == 401
+            assert recovered_outstanding.get(recovery_pending).json()["status"] == "denied"
+            assert_owner(mobile, headers(sign_in(mobile, next_phone)), tenant, user)
+            with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+                receipt = conn.execute("""SELECT recovery_hash FROM owner_auth.enrollment_evidence
+                                          WHERE user_id=%s""", (user,)).fetchone()[0]
+                assert receipt == sha256_hex(evidence)
+                approvals = conn.execute("""SELECT staff_id FROM owner_auth.management_audit
+                                             WHERE tenant_id=%s AND action LIKE 'owner_recovery_%%'""", (tenant,)).fetchall()
+                assert len({row[0] for row in approvals}) == 2
