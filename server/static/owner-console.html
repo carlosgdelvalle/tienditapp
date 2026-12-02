@@ -249,6 +249,7 @@
       </div>
       <div id="nav-groups">
         <a href="#/cierre" data-view="cierre">Cierre histórico</a>
+        <a href="#/caja" data-view="caja">Entregas de caja</a>
         <a href="#/gastos" data-view="gastos">Gastos</a>
         <a href="#/fiado" data-view="fiado">Fiado</a>
         <details class="nav-group" open>
@@ -398,6 +399,11 @@
         <button type="button" class="secondary" id="previous-sales" hidden>Anteriores</button>
         <button type="button" class="secondary" id="next-sales" hidden>Siguientes</button>
       </div>
+    </section>
+    <section id="view-caja" class="stack" aria-labelledby="caja-title" hidden>
+      <h2 id="caja-title">Entregas de caja</h2>
+      <p id="caja-status" class="status" role="status"></p>
+      <div id="caja-body" class="stack"></div>
     </section>
     <div id="view-inventario" class="stack" hidden>
       <div class="columns">
@@ -571,7 +577,7 @@
   </div>
 </main>
 <script src="/console/operations.js?v=4"></script>
-<script src="/console/modules.js?v=2"></script>
+<script src="/console/modules.js?v=3"></script>
 <script>
 (() => {
   'use strict';
@@ -605,7 +611,9 @@
     }).format(seconds * 1000),
   });
 
-  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth, uuidPattern});
+  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth, uuidPattern,
+    formatTimestamp: value => new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short',
+      timeZone: storeZone}).format(new Date(value))});
 
   function readStorage(key) {
     try { return JSON.parse(sessionStorage.getItem(key)); }

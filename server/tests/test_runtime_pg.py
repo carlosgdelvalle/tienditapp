@@ -178,6 +178,7 @@ def _apply_migrations(dsn: str) -> None:
                 "014_console_operations.sql",
                 "015_console_followup.sql",
                 "018_owner_phone_transfer.sql",
+                "019_pg_till_handover.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1870,3 +1871,162 @@ def test_owner_phone_transfer_and_two_staff_recovery(migrated_dsn, pg_cluster, t
                 approvals = conn.execute("""SELECT staff_id FROM owner_auth.management_audit
                                              WHERE tenant_id=%s AND action LIKE 'owner_recovery_%%'""", (tenant,)).fetchall()
                 assert len({row[0] for row in approvals}) == 2
+
+
+def test_postgres_cash_handover_keeps_late_sales_separate_for_two_businesses(migrated_dsn, pg_cluster, tmp_path):
+    from contextlib import ExitStack
+
+    import psycopg
+
+    from server.identity import sha256_hex
+
+    app = create_production_app(env={
+        **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
+        "ABARPAY_PLATFORM_DB": str(tmp_path / "staff.db"),
+    })
+    fixtures = []
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        for label in ("Caja Norte SIMULADO", "Caja Sur SIMULADO"):
+            tenant, store, user = conn.execute(
+                "SELECT * FROM signup_tenant('phone',%s,'',%s,%s,%s,%s,'America/Mexico_City')",
+                (str(uuid.uuid4()), label, uuid.uuid4().hex, label, label),
+            ).fetchone()
+            code = secrets.token_urlsafe(32)
+            conn.execute("""INSERT INTO owner_auth.private_enrollments(code_hash,user_id,expires_at)
+                            VALUES (%s,%s,now()+interval '10 minutes')""", (sha256_hex(code), user))
+            fixtures.append((str(tenant), store, user, code))
+
+    def enroll(client, role, code):
+        key, public = _make_device_key()
+        device = str(uuid.uuid4())
+        path = "/api/auth/owner/private/redeem" if role == "owner" else "/api/employee-enrollment/redeem"
+        response = client.post(path, json={
+            "deviceId": device, "publicKey": public, "enrollmentCode": code,
+            "signature": sign_device(key, f"abarpay-{role}-private:{device}:{sha256_hex(code)}"),
+        })
+        assert response.status_code == 200
+        return key, device, {"Authorization": "Bearer " + response.json()["accessToken"]}
+
+    def browser_login(client, tenant, code):
+        key, device, auth = enroll(client, "owner", code)
+        created = client.post("/api/auth/challenge", json={"intent": "browser_login"}).json()
+        qr = parse_qr(created["qr"])
+        path = "/api/auth/challenge/" + qr["id"]
+        payload = NL.join([qr["id"], qr["nonce"], str(qr["exp"]), qr["intent"], tenant])
+        assert client.post(path + "/approve", headers=auth, json={
+            "deviceId": device, "tenantId": tenant, "code": qr["code"],
+            "deviceSignature": sign_device(key, payload),
+        }).status_code == 200
+        session = client.post(path + "/exchange")
+        assert session.status_code == 200
+        return {"X-CSRF-Token": session.json()["csrfToken"]}
+
+    def write(client, path, body, headers, key=None):
+        return client.post(path, json=body, headers={**headers, "Idempotency-Key": key or str(uuid.uuid4())})
+
+    with ExitStack() as stack:
+        def client():
+            return stack.enter_context(TestClient(app, base_url="https://testserver"))
+
+        cashiers = client()
+        owners = [client(), client()]
+        auths, csrf_tokens, products = [], [], []
+        for owner, (tenant, _, _, owner_code) in zip(owners, fixtures):
+            csrf = browser_login(owner, tenant, owner_code)
+            invite = owner.post("/api/employee-enrollment/invitations", headers=csrf, json={
+                "name": "Caja de prueba", "canSell": True,
+            })
+            assert invite.status_code == 201, invite.text
+            _, _, auth = enroll(cashiers, "employee", invite.json()["token"])
+            assert cashiers.get("/api/owner/till", headers=auth).status_code in {401, 403}
+            product = owner.post("/api/catalog", headers=csrf, json={
+                "name": "Artículo SIMULADO", "unit": "pieza", "priceCents": 8000, "stockMilli": 12000,
+            })
+            assert product.status_code == 200, product.text
+            auths.append(auth)
+            csrf_tokens.append(csrf)
+            products.append(product.json()["id"])
+
+        paths = [f"/api/mobile/{fixture[0]}/till" for fixture in fixtures]
+        pos = [f"/api/owner/pos/{fixture[0]}" for fixture in fixtures]
+        opens = []
+        for index in range(2):
+            initial = {"openingFloatCents": 0 if index == 0 else 3500}
+            key = str(uuid.uuid4())
+            opened = write(cashiers, paths[index] + "/open", initial, auths[index], key)
+            assert opened.status_code == 200, opened.text
+            assert write(cashiers, paths[index] + "/open", initial, auths[index], key).json() == opened.json()
+            assert write(cashiers, paths[index] + "/open", initial, auths[index]).status_code == 409
+            opens.append(opened.json()["shift"]["id"])
+        assert cashiers.get(paths[0], headers=auths[1]).status_code == 403
+        main, other = [f"{path}/shifts/{shift}" for path, shift in zip(paths, opens)]
+        assert write(cashiers, f"{paths[1]}/shifts/{opens[0]}/count", {"countedCents": 0}, auths[1]).status_code == 404
+
+        # Hold a sale recorded in the open shift until after acceptance. Use
+        # the first full second after the lease because handsets send seconds.
+        lease = cashiers.post(pos[0] + "/offline-lease", headers=auths[0]).json()
+        happened = lease["issuedAt"] + 1
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            tenant, store, user, _ = fixtures[0]
+            conn.execute("""INSERT INTO sales (tenant_id,store_id,employee_id,status,payment_method,total_cents,charged_cents,paid_at)
+                            VALUES (%s,%s,%s,'paid_pey','pey',1400,1400,now())""", (tenant, store, user))
+        sale = {"items": [{"productId": products[0], "qtyMilli": 1000}],
+                "cashReceivedCents": 10000, "expectedTotalCents": 8000}
+        for _ in range(3):
+            assert write(cashiers, pos[0] + "/sales", sale, auths[0]).json()["changeCents"] == 2000
+        for direction, tender, amount in (("in", "cash", 1000), ("out", "cash", 1000), ("in", "transfer", 1200)):
+            assert write(cashiers, main + "/movements", {
+                "direction": direction, "tender": tender, "amountCents": amount, "reason": "Registrado SIMULADO",
+            }, auths[0]).status_code == 200
+
+        time.sleep(max(0, happened - time.time() + 0.01))
+        count = {"countedCents": 22000}
+        key = str(uuid.uuid4())
+        frozen = write(cashiers, main + "/count", count, auths[0], key)
+        assert frozen.status_code == 200, frozen.text
+        assert frozen.json()["shift"]["status"] == "counted"
+        assert not {"expectedCents", "varianceCents", "countedCents"}.intersection(frozen.json()["shift"])
+        assert write(cashiers, main + "/count", count, auths[0], key).json() == frozen.json()
+        assert write(cashiers, main + "/count", {"countedCents": 1}, auths[0], key).status_code == 409
+        assert write(cashiers, paths[0] + "/open", {"openingFloatCents": 0}, auths[0]).status_code == 409
+        assert owners[0].get("/api/owner/till").json()["items"] == []
+        assert write(cashiers, main + "/deliver", {}, auths[0]).json()["shift"]["status"] == "delivered"
+
+        owner_path = "/api/owner/till/shifts/" + opens[0]
+        initial = owners[0].get("/api/owner/till").json()["items"][0]
+        assert (initial["countedCents"], initial["expectedCents"], initial["varianceCents"]) == (22000, 24000, -2000)
+        assert initial["openedBy"] == initial["countedBy"] == initial["deliveredBy"]
+        assert initial["lateCount"] == 0
+        review = {"decision": "accepted", "reason": "Se verificó el faltante", "lateCount": 0}
+        assert write(owners[0], owner_path + "/review", review, {}).status_code == 403
+        assert write(owners[1], owner_path + "/review", review, csrf_tokens[1]).status_code == 404
+        assert write(owners[0], owner_path + "/review", {**review, "lateCount": 1}, csrf_tokens[0]).status_code == 409
+        review_key = str(uuid.uuid4())
+        review_result = write(owners[0], owner_path + "/review", review, csrf_tokens[0], review_key).json()
+        assert review_result["status"] == "accepted"
+        accepted = owners[0].get("/api/owner/till").json()["items"][0]
+        assert write(cashiers, paths[0] + "/open", {"openingFloatCents": 500}, auths[0]).status_code == 200
+        offline = {**sale, "leaseId": lease["leaseId"], "occurredAt": happened}
+        key = str(uuid.uuid4())
+        late = write(cashiers, pos[0] + "/offline-sales", offline, auths[0], key)
+        assert late.status_code == 200, late.text
+        assert write(cashiers, pos[0] + "/offline-sales", offline, auths[0], key).json() == late.json()
+        assert owners[1].get(owner_path + "/movements?late=true").status_code == 404
+        found = owners[0].get(owner_path + "/movements?late=true").json()["items"]
+        assert [(row["saleId"], row["amountCents"]) for row in found] == [(late.json()["saleId"], 8000)]
+        assert found[0]["recordedAt"] >= accepted["reviewedAt"]
+        final = owners[0].get("/api/owner/till").json()["items"][0]
+        assert final == {**accepted, "lateCount": 1, "lateCents": 8000}
+        assert write(owners[0], owner_path + "/review", review, csrf_tokens[0], review_key).json() == review_result
+        with pytest.raises(psycopg.errors.RaiseException), psycopg.connect(migrated_dsn) as conn:
+            set_tenant_context(conn, tenant_id=fixtures[0][0], user_id=str(fixtures[0][2]))
+            conn.execute("UPDATE till_shifts SET variance_cents=0 WHERE id=%s", (opens[0],))
+        assert len(owners[0].get(owner_path + "/movements").json()["items"]) == 6
+
+        assert write(cashiers, other + "/count", {"countedCents": 3500}, auths[1]).status_code == 200
+        assert write(cashiers, other + "/deliver", {}, auths[1]).status_code == 200
+        separate = owners[1].get("/api/owner/till").json()["items"]
+        assert [(s["id"], s["varianceCents"], s["lateCount"]) for s in separate] == [(opens[1], 0, 0)]
+        assert write(owners[1], f"/api/owner/till/shifts/{opens[1]}/review", {
+            "decision": "observed", "reason": "Revisión de prueba", "lateCount": 0,
+        }, csrf_tokens[1]).json()["status"] == "observed"

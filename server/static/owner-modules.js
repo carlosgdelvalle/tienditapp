@@ -1,8 +1,8 @@
 'use strict';
 
-window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern}) => {
+window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern, formatTimestamp}) => {
   const $ = id => document.getElementById(id);
-  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre'];
+  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre', 'caja'];
   const orderLabels = {draft: 'Borrador', issued: 'Emitido', partial: 'Recepción parcial', received: 'Recibido', canceled: 'Cancelado'};
   const purchases = '/api/owner/purchases';
   const taskPath = '/api/owner/tasks';
@@ -390,7 +390,83 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('ajustes-status', '');
   }
 
-  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings, cierre: loadClosing};
+  function cashMovements(shift, late, people, valid) {
+    const label = late ? 'Ver ventas que llegaron después del conteo' : 'Ver movimientos incluidos en el conteo';
+    const rows = element('ul');
+    const panel = element('div');
+    async function page(check, offset) {
+      const path = '/api/owner/till/shifts/' + shift.id + '/movements?late=' + late + '&offset=' + offset;
+      const data = await api(path);
+      if (!check() || !valid()) return;
+      const kinds = {sale: 'Venta en efectivo', in: 'Entrada', out: 'Salida'};
+      const tenders = {cash: 'Efectivo', transfer: 'Transferencia', other: 'Otro medio'};
+      rows.replaceChildren(...data.items.map(move => {
+        const details = [formatTimestamp(move.occurredAt), people[move.actorId], move.reason].filter(Boolean);
+        if (late) details.push('Sincronizada ' + formatTimestamp(move.recordedAt));
+        const row = element('li', kinds[move.kind] + ' · ' + tenders[move.tender] + ' · ' + money(move.amountCents));
+        row.append(element('p', details.join(' · ')));
+        if (move.saleId) row.append(element('p', 'Folio ' + move.saleId));
+        return row;
+      }));
+      panel.replaceChildren(rows);
+      if (!data.items.length) panel.append(element('p', 'Sin movimientos.'));
+      if (offset) panel.append(button('Anteriores', operation('caja', next => page(next, offset - 30))));
+      if (data.hasMore) panel.append(button('Siguientes', operation('caja', next => page(next, offset + 30))));
+      status('caja-status', '');
+    }
+    return element('div', null, [button(label, operation('caja', check => page(check, 0))), panel]);
+  }
+
+  async function loadDrawer(valid, offset = 0) {
+    const data = await api('/api/owner/till?offset=' + offset);
+    if (!valid()) return;
+    const panel = $('caja-body');
+    const labels = {delivered: 'Por revisar', accepted: 'Aceptada', observed: 'Observada'};
+    panel.replaceChildren(button('Actualizar entregas', operation('caja', check => loadDrawer(check, offset))));
+    if (!data.items.length) panel.append(element('p', 'Todavía no hay entregas de caja.'));
+    for (const shift of data.items) {
+      const card = element('article', null, [
+        element('h3', formatTimestamp(shift.deliveredAt || shift.countedAt || shift.openedAt) + ' · ' + labels[shift.status]),
+      ]);
+      const values = [
+        ['Fondo inicial', shift.openingFloatCents], ['Efectivo esperado al contar', shift.expectedCents],
+        ['Efectivo contado', shift.countedCents], ['Diferencia', shift.varianceCents],
+      ];
+      card.append(element('dl', null, values.flatMap(([label, amount]) => [
+        element('dt', label), element('dd', amount === null ? 'Sin registro' : money(amount)),
+      ])));
+      const recordedBy = [data.people[shift.openedBy] && 'Abrió ' + data.people[shift.openedBy],
+        data.people[shift.countedBy] && 'Contó ' + data.people[shift.countedBy],
+        data.people[shift.deliveredBy] && 'Entregó ' + data.people[shift.deliveredBy]].filter(Boolean);
+      if (recordedBy.length) card.append(element('p', recordedBy.join(' · ')));
+      card.append(cashMovements(shift, false, data.people, valid));
+      if (shift.lateCount) {
+        card.append(element('p', 'Ventas sincronizadas después del conteo: ' + shift.lateCount + ' · ' + money(shift.lateCents) +
+          '. La diferencia original se conserva.'), cashMovements(shift, true, data.people, valid));
+      }
+      if (shift.status === 'delivered') {
+        const decision = select('Decisión', [['', 'Elige una decisión'], ['accepted', 'Aceptar entrega'], ['observed', 'Registrar observación']]);
+        decision.field.required = true;
+        const reason = input('Motivo de la revisión', {required: true, maxLength: 300});
+        card.append(form('Guardar revisión', operation('caja', async check => {
+          await write('/api/owner/till/shifts/' + shift.id + '/review', {
+            decision: decision.field.value, reason: reason.field.value.trim(), lateCount: shift.lateCount,
+          });
+          if (check() && valid()) await loadDrawer(check, offset);
+        }), [decision.label, reason.label]));
+      } else if (shift.reviewReason) {
+        card.append(element('p', [data.people[shift.reviewedBy],
+          shift.reviewedAt && formatTimestamp(shift.reviewedAt), shift.reviewReason].filter(Boolean).join(' · ')));
+      }
+      panel.append(card);
+    }
+    if (offset) panel.append(button('Entregas anteriores', operation('caja', check => loadDrawer(check, offset - 20))));
+    if (data.hasMore) panel.append(button('Más entregas', operation('caja', check => loadDrawer(check, offset + 20))));
+    status('caja-status', '');
+  }
+
+  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings,
+    cierre: loadClosing, caja: loadDrawer};
   return {
     load(section, search) {
       if (!loaders[section]) return false;

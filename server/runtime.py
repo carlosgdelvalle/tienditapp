@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 018_owner_phone_transfer.sql,
+runtime concern: apply migrations/001_schema.sql through 019_pg_till_handover.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -39,6 +39,7 @@ from pydantic import BaseModel
 
 from .auth import AuthConfig, TokenValidator, ValidatedToken
 from .business_pg import register as register_business_routes
+from .till_pg import router as till_router
 from .auth_routes import (
     IdentityContext,
     register as register_auth_routes,
@@ -75,7 +76,7 @@ _TENANT_ISOLATION_TABLES = (
     "fiado_drafts", "expenses", "day_tasks", "bank_accounts",
     "purchase_orders", "receipts", "till_shifts", "outbox_devices",
     "outbox_applied", "cash_offline_leases", "webhook_events", "barcodes", "store_settings",
-    "support_tickets",
+    "support_tickets", "till_movements", "till_intents",
 )
 
 
@@ -506,6 +507,7 @@ def create_production_app(
         if phone_settings:
             register_phone(app, PhoneAuth(pool, phone_settings))
         register_business_routes(app, pool)
+        app.include_router(till_router)
         app.include_router(owner_operations_router)
         app.include_router(codi_router)
         app.include_router(employee_operations_router)

@@ -158,6 +158,7 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
     var codiSale by remember(codiJournal) { mutableStateOf<JSONObject?>(null) }
     var codiAvailable by remember(api, actor) { mutableStateOf(false) }
     val offlineJournal = remember(journal) { OfflineCashJournal(context, baseUrl, store.tenantId) }
+    var handoverOpen by rememberSaveable(store.tenantId, actor) { mutableStateOf(false) }
     var offlineState by remember(journal) { mutableStateOf<OfflineCashState?>(null) }
     val networkAvailable = cashNetworkAvailable()
     var offlineSelected by rememberSaveable { mutableStateOf(false) }
@@ -369,6 +370,14 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
             else if (receipt == null && cart.isEmpty()) loadCatalog()
         }
     }
+    if (handoverOpen && actor != null) {
+        CashHandoverScreen(
+            auth, baseUrl, store, actor, offlineJournal,
+            hasPendingSales = local == null || !local.pending.isNullOrEmpty() || pending != null,
+            onClose = { handoverOpen = false },
+        )
+        return
+    }
     BackHandler { if (working.isEmpty()) onClose() }
     val savedSale = receipt ?: local?.receipt
     val authorized = offlineJournal.occurredAt(local?.lease) != null
@@ -379,6 +388,10 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
         ) {
             Text(if (codiAvailable || codiIntent != null) "Cobrar" else "Caja en efectivo", style = MaterialTheme.typography.headlineSmall)
             Text(store.name, style = MaterialTheme.typography.titleMedium)
+            if (actor != null) OutlinedButton(
+                onClick = { handoverOpen = true }, enabled = working.isEmpty(),
+                modifier = Modifier.testTag("cash-handover"),
+            ) { Text("Entrega de caja") }
             if (offlineMode) Text("Sin conexión a la caja · Solo efectivo.")
             if (!local?.pending.isNullOrEmpty()) {
                 Text("Ventas por sincronizar: ${local?.pending?.size}")
