@@ -211,8 +211,8 @@
     <details>
       <summary>¿Necesitas ayuda para entrar?</summary>
       <p>Si es tu primera vez, vincula el celular del dueño con el código privado que te entregó Abarpay.</p>
-      <p>Si estás en el mismo celular donde tienes Abarpay, abre este código QR en otra pantalla para escanearlo.</p>
-      <p>Si perdiste el celular vinculado o la cámara no está disponible, solicita ayuda a Abarpay desde el enlace de contacto de la portada.</p>
+      <p>Si estás en el mismo celular o la cámara no está disponible, muestra el QR y copia el enlace de acceso. En la app Abarpay, abre <strong>Consola</strong> y toca <strong>Pegar enlace de acceso</strong>.</p>
+      <p>Si perdiste el celular vinculado, solicita ayuda a Abarpay.</p>
       <p><a href="mailto:carlosgdelvalle@outlook.com?subject=Abarpay">Contacto de Abarpay</a></p>
     </details>
     <ol>
@@ -229,6 +229,14 @@
       <img id="owner-qr" width="224" height="224" alt="Código QR para abrir tu negocio con la app Abarpay" hidden>
       <p>Código para comprobar el acceso en tu teléfono</p>
       <output class="code" id="matching-code"></output>
+      <details>
+        <summary>Entrar sin cámara</summary>
+        <p>Usa el enlace en el celular vinculado. Conserva abierta esta página y verifica el código de arriba antes de aprobar. Evita compartir el enlace.</p>
+        <label for="owner-access-link">Enlace de acceso temporal</label>
+        <input id="owner-access-link" type="text" readonly autocomplete="off" spellcheck="false">
+        <button id="copy-owner-access-link" type="button" class="secondary">Copiar enlace de acceso</button>
+        <p id="copy-owner-access-status" role="status"></p>
+      </details>
     </div>
   </section>
 
@@ -655,6 +663,9 @@
     qrUrl = undefined;
     $('owner-qr').hidden = true;
     $('owner-qr').removeAttribute('src');
+    $('matching-code').textContent = '';
+    $('owner-access-link').value = '';
+    status('copy-owner-access-status', '');
     $('challenge').hidden = true;
     $('cancel-qr').hidden = true;
   }
@@ -713,6 +724,7 @@
       $('owner-qr').src = qrUrl;
       $('owner-qr').hidden = false;
       $('matching-code').textContent = challenge.code;
+      $('owner-access-link').value = typeof challenge.qr === 'string' ? challenge.qr : '';
       $('challenge').hidden = false;
       status('login-status', 'Esperando tu aprobación en el teléfono…');
       pollTimer = setTimeout(() => poll(challenge, attempt), 750);
@@ -720,6 +732,21 @@
       if (attempt === qrAttempt) restartChallenge('No se pudo mostrar el código. Revisa tu conexión e intenta de nuevo.');
     }
   }
+
+  $('copy-owner-access-link').addEventListener('click', async () => {
+    const attempt = qrAttempt;
+    const field = $('owner-access-link');
+    if (!field.value) return;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      if (attempt === qrAttempt) status('copy-owner-access-status', 'Enlace copiado. Pégalo en la app Abarpay.');
+    } catch (_) {
+      if (attempt !== qrAttempt) return;
+      field.focus();
+      field.select();
+      status('copy-owner-access-status', 'Copia el enlace seleccionado.');
+    }
+  });
 
   async function poll(challenge, attempt) {
     if (attempt !== qrAttempt) return;

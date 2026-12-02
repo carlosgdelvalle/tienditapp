@@ -83,6 +83,7 @@ fun OwnerQrApprovalScreen(
     var signupName by rememberSaveable { mutableStateOf("") }
     var signupStore by rememberSaveable { mutableStateOf("") }
     var rawQr by rememberSaveable { mutableStateOf("") }
+    var pastedAccessLink by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var privateCode by remember { mutableStateOf("") }
     var privateEnrollment by remember { mutableStateOf(false) }
@@ -175,6 +176,7 @@ fun OwnerQrApprovalScreen(
             "private" -> { privateCode = ""; step = "ready" }
             "phone" -> if (employeeInvitation != null) step = "invitation" else onClose()
             "confirm", "scanning" -> { rawQr = ""; step = "scanReady" }
+            "paste-access-link" -> { pastedAccessLink = ""; step = "scanReady" }
             else -> onClose()
         }
     }
@@ -228,18 +230,24 @@ fun OwnerQrApprovalScreen(
         }
     }
 
+    fun reviewBrowserAccess(raw: String, invalidMessage: String) {
+        val qr = runCatching { OwnerQrParser.parse(raw) }.getOrNull()
+        if (qr?.intent != "browser_login") {
+            error = invalidMessage
+            return
+        }
+        error = ""
+        rawQr = raw
+        pastedAccessLink = ""
+        selectedId = stores.singleOrNull()?.tenantId.orEmpty()
+        step = "confirm"
+    }
+
     if (step == "scanning") {
         ContinuousScannerScreen(
             onResult = { raw ->
-                val qr = runCatching { OwnerQrParser.parse(raw) }.getOrNull()
-                if (qr == null || qr.intent != "browser_login") {
-                    step = "scanReady"
-                    error = "Escanea el código de acceso de la consola de Abarpay."
-                } else {
-                    rawQr = raw
-                    selectedId = stores.singleOrNull()?.tenantId.orEmpty()
-                    step = "confirm"
-                }
+                step = "scanReady"
+                reviewBrowserAccess(raw, "Escanea el código de acceso de la consola de Abarpay.")
             },
             onClose = { step = "scanReady" },
         )
@@ -393,13 +401,33 @@ fun OwnerQrApprovalScreen(
                         modifier = Modifier.fillMaxWidth()) { Text("Cobrar") }
                 }
                 Text("Abre la consola", style = MaterialTheme.typography.headlineSmall)
-                Text("Abre Abarpay en tu computadora y escanea el código que aparece ahí.")
+                Text("Escanea el código QR del navegador o pega el enlace de acceso.")
                 Button(onClick = { error = ""; step = "scanning" },
                     modifier = Modifier.fillMaxWidth().testTag("owner-scan")) { Text("Escanear código QR") }
+                OutlinedButton(onClick = { error = ""; step = "paste-access-link" },
+                    enabled = idle, modifier = Modifier.fillMaxWidth()) { Text("Pegar enlace de acceso") }
+            }
+            "paste-access-link" -> {
+                Text("Entrar sin cámara", style = MaterialTheme.typography.headlineSmall)
+                Text("En la consola, muestra el QR y elige Entrar sin cámara para copiar el enlace.")
+                OutlinedTextField(
+                    value = pastedAccessLink,
+                    onValueChange = { pastedAccessLink = it; error = "" },
+                    label = { Text("Enlace de acceso") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        reviewBrowserAccess(pastedAccessLink.trim(), "Pega un enlace de acceso vigente de la consola.")
+                    },
+                    enabled = idle && pastedAccessLink.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Revisar código") }
             }
             "confirm" -> {
                 val qr = remember(rawQr) { OwnerQrParser.parse(rawQr) }
-                Text("¿Es el mismo código que ves en tu computadora?", style = MaterialTheme.typography.headlineSmall)
+                Text("¿Es el mismo código que ves en el navegador?", style = MaterialTheme.typography.headlineSmall)
                 Text(qr.code, style = MaterialTheme.typography.displayMedium)
                 if (stores.size > 1) {
                     Text("Elige la tienda que quieres abrir.")
@@ -427,7 +455,7 @@ fun OwnerQrApprovalScreen(
             }
             "done" -> {
                 Text("Acceso aprobado", style = MaterialTheme.typography.headlineSmall)
-                Text("Continúa en tu computadora.")
+                Text("Continúa en el navegador donde abriste la consola.")
             }
             "cash", "inventory" -> {
                 Text(if (step == "inventory") "Elige la tienda para consultar Inventario." else "Elige la tienda donde vas a cobrar.", style = MaterialTheme.typography.headlineSmall)
