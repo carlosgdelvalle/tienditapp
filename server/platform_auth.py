@@ -384,17 +384,11 @@ class PlatformAuth:
         conn = connect(self.db_path)
         try:
             row = conn.execute(
-                "SELECT s.*, u.active AS staff_active, u.id AS staff_id "
-                "FROM platform_sessions s JOIN platform_staff u ON u.id = s.staff_id "
-                "WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?",
+                "SELECT u.* FROM platform_sessions s JOIN platform_staff u ON u.id = s.staff_id "
+                "WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND u.active = 1",
                 (_hash_token(token), _iso(_now())),
             ).fetchone()
-            if row is None or not row["staff_active"]:
-                return None
-            staff_row = conn.execute(
-                "SELECT * FROM platform_staff WHERE id = ?", (row["staff_id"],)
-            ).fetchone()
-            return self._row_to_staff(staff_row) if staff_row else None
+            return self._row_to_staff(row) if row else None
         finally:
             conn.close()
 
@@ -440,19 +434,26 @@ class PlatformAuth:
         conn = connect(self.db_path)
         try:
             row = conn.execute(
-                "SELECT password_hash FROM platform_staff WHERE id = ?", (staff_id,)
+                "SELECT password_hash FROM platform_staff WHERE id = ? AND active = 1", (staff_id,),
             ).fetchone()
             if row is None or not verify_password(current, row["password_hash"]):
                 raise PlatformAuthError("La contraseña actual no coincide.", status_code=403)
+            password_hash = hash_password(new)
             with write_transaction(conn):
+                updated = conn.execute(
+                    "UPDATE platform_staff SET password_hash = ?, must_change_password = 0 "
+                    "WHERE id = ? AND active = 1 AND password_hash = ?",
+                    (password_hash, staff_id, row["password_hash"]),
+                )
+                if updated.rowcount != 1:
+                    raise PlatformAuthError("La contraseña actual no coincide.", status_code=403)
                 conn.execute(
-                    "UPDATE platform_staff SET password_hash = ?, "
-                    "must_change_password = 0 WHERE id = ?",
-                    (hash_password(new), staff_id),
+                    "UPDATE platform_sessions SET revoked_at = ? "
+                    "WHERE staff_id = ? AND revoked_at IS NULL AND token_hash <> ?",
+                    (_iso(_now()), staff_id, _hash_token(keep_token) if keep_token else ""),
                 )
         finally:
             conn.close()
-        self.revoke_all_sessions(staff_id, keep=keep_token)
 
     # -- team -----------------------------------------------------------
     def invite(
@@ -467,27 +468,23 @@ class PlatformAuth:
             raise PlatformAuthError("Escribe el nombre de la persona.")
         if role not in ROLES:
             raise PlatformAuthError("Rol no válido.")
-        if role in {"owner", "admin"} and actor.role != "owner":
-            raise PlatformAuthError(
-                "Solo el propietario puede invitar administradores.", status_code=403
-            )
-
         self.ensure_schema()
         conn = connect(self.db_path)
         try:
-            existing = conn.execute(
-                "SELECT * FROM platform_staff WHERE email = ? COLLATE NOCASE",
-                (normalized,),
-            ).fetchone()
-            if existing and existing["active"]:
-                raise PlatformAuthError(
-                    "Ese correo ya tiene acceso activo.", status_code=409
-                )
             token = secrets.token_urlsafe(32)
             expires = _now() + timedelta(seconds=INVITE_TTL_SECONDS)
             with write_transaction(conn):
+                actor = self._team_actor(conn, actor.id)
+                if role in {"owner", "admin"} and actor.role != "owner":
+                    raise PlatformAuthError("Solo el propietario puede invitar administradores.", status_code=403)
+                existing = conn.execute(
+                    "SELECT * FROM platform_staff WHERE email = ? COLLATE NOCASE", (normalized,),
+                ).fetchone()
+                if existing and existing["active"]:
+                    raise PlatformAuthError("Ese correo ya tiene acceso activo.", status_code=409)
                 if existing:
                     staff_id = existing["id"]
+                    self._team_target(conn, staff_id, actor)
                     conn.execute(
                         "UPDATE platform_staff SET name = ?, role = ?, active = 0, "
                         "password_hash = NULL, must_change_password = 1 WHERE id = ?",
@@ -585,6 +582,38 @@ class PlatformAuth:
             conn.close()
         return self._row_to_staff(staff_row)
 
+    def _team_actor(self, conn, staff_id: str) -> Staff:
+        row = conn.execute("SELECT * FROM platform_staff WHERE id = ?", (staff_id,)).fetchone()
+        if not row or not row["active"] or row["must_change_password"] or row["role"] not in SUPER_ROLES:
+            raise PlatformAuthError("Tu cuenta no tiene permiso para administrar el equipo.", status_code=403)
+        return self._row_to_staff(row)
+
+    def cancel_invites(self, staff_id: str, *, actor: Staff) -> bool:
+        self.ensure_schema()
+        conn = connect(self.db_path)
+        try:
+            with write_transaction(conn):
+                actor = self._team_actor(conn, actor.id)
+                self._team_target(conn, staff_id, actor)
+                return bool(self._expire_invites(conn, staff_id, _iso(_now())))
+        finally:
+            conn.close()
+
+    def _team_target(self, conn, staff_id: str, actor: Staff):
+        target = conn.execute("SELECT * FROM platform_staff WHERE id = ?", (staff_id,)).fetchone()
+        if target is None:
+            raise PlatformAuthError("No encontramos a esa persona.", status_code=404)
+        if target["role"] in SUPER_ROLES and actor.role != "owner":
+            raise PlatformAuthError("Solo el propietario puede modificar cuentas privilegiadas.", status_code=403)
+        return target
+
+    @staticmethod
+    def _expire_invites(conn, staff_id: str, now: str) -> int:
+        return conn.execute(
+            "UPDATE platform_invites SET used_at = ? WHERE staff_id = ? AND used_at IS NULL AND expires_at > ?",
+            (now, staff_id, now),
+        ).rowcount
+
     def patch_staff(
         self,
         staff_id: str,
@@ -594,49 +623,35 @@ class PlatformAuth:
         active: bool | None = None,
     ) -> Staff:
         self.ensure_schema()
-        target = self.get_staff(staff_id)
-        if target is None:
-            raise PlatformAuthError("No encontramos a esa persona.", status_code=404)
-        if target.id == actor.id and active is False:
-            raise PlatformAuthError("No puedes quitarte el acceso a ti mismo.")
-        if target.role == "owner" and actor.role != "owner":
-            raise PlatformAuthError(
-                "Solo el propietario puede modificar a otro propietario.",
-                status_code=403,
-            )
         if role is not None:
             role = role.strip().lower()
             if role not in ROLES:
                 raise PlatformAuthError("Rol no válido.")
-            if role in {"owner", "admin"} and actor.role != "owner":
-                raise PlatformAuthError(
-                    "Solo el propietario puede asignar administradores.", status_code=403
-                )
-
         conn = connect(self.db_path)
         try:
             with write_transaction(conn):
-                if role is not None:
-                    conn.execute(
-                        "UPDATE platform_staff SET role = ? WHERE id = ?",
-                        (role, staff_id),
-                    )
-                if active is not None:
-                    conn.execute(
-                        "UPDATE platform_staff SET active = ? WHERE id = ?",
-                        (1 if active else 0, staff_id),
-                    )
-                owners = conn.execute(
-                    "SELECT COUNT(*) FROM platform_staff WHERE role = 'owner' AND active = 1"
-                ).fetchone()[0]
-                if not owners:
+                actor = self._team_actor(conn, actor.id)
+                target = self._team_target(conn, staff_id, actor)
+                if staff_id == actor.id and active is False:
+                    raise PlatformAuthError("No puedes quitarte el acceso a ti mismo.")
+                if role in SUPER_ROLES and actor.role != "owner":
+                    raise PlatformAuthError("Solo el propietario puede asignar administradores.", status_code=403)
+                if active is True and not target["password_hash"]:
+                    raise PlatformAuthError("Emite una invitación para dar acceso a esta persona.", status_code=409)
+                new_role = role if role is not None else target["role"]
+                new_active = active if active is not None else bool(target["active"])
+                conn.execute("UPDATE platform_staff SET role = ?, active = ? WHERE id = ?",
+                             (new_role, int(new_active), staff_id))
+                if not conn.execute(
+                    "SELECT 1 FROM platform_staff WHERE role = 'owner' AND active = 1 LIMIT 1"
+                ).fetchone():
                     raise PlatformAuthError("Debe quedar al menos un propietario activo.")
+                if active is False or new_role != target["role"]:
+                    now = _iso(_now())
+                    self._expire_invites(conn, staff_id, now)
+                    conn.execute("UPDATE platform_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at IS NULL",
+                                 (now, staff_id))
+                updated = conn.execute("SELECT * FROM platform_staff WHERE id = ?", (staff_id,)).fetchone()
+            return self._row_to_staff(updated)
         finally:
             conn.close()
-
-        if active is False:
-            self.revoke_all_sessions(staff_id)
-        updated = self.get_staff(staff_id)
-        assert updated is not None
-        return updated
-

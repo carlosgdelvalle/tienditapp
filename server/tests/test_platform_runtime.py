@@ -58,5 +58,5 @@ def test_staff_login_is_separate_from_merchant_console(migrated_dsn, tmp_path, m
 
         # The platform cookie grants staff access only; it is not a merchant
         # session and cannot open tenant data through /api/tenant.
-        assert client.get("/api/platform/ingresos").status_code == 200
+        assert client.get("/api/platform/ingresos").status_code == 403
         assert client.get("/api/tenant").status_code == 401
