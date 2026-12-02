@@ -368,14 +368,20 @@
         <button type="button" class="secondary" id="refresh-catalog">Actualizar catálogo</button>
       </section>
       <section aria-labelledby="product-title">
-        <h2 id="product-title">Agregar un producto</h2>
+        <h2 id="product-title">Agregar un artículo</h2>
         <form id="product-form">
           <label>Nombre <input id="product-name" required maxlength="120" autocomplete="off"></label>
-          <label>Unidad <input id="product-unit" required maxlength="30" value="pieza" autocomplete="off"></label>
+          <label>Tipo <select id="product-kind"><option value="producto">Producto</option><option value="servicio">Servicio</option><option value="platillo">Platillo</option></select></label>
+          <label>Categoría <input id="product-category" maxlength="160"></label>
+          <label>Unidad <input id="product-unit" required maxlength="30" value="pieza" list="catalog-units" autocomplete="off"></label>
+          <datalist id="catalog-units"><option value="pieza"></option><option value="kg"></option><option value="g"></option><option value="litro"></option><option value="servicio"></option><option value="porción"></option></datalist>
+          <label>Duración en minutos (opcional) <input id="product-duration" type="number" min="1" step="1" max="2147483647"></label>
           <label>Precio en pesos <input id="product-price" required inputmode="decimal" placeholder="18.00"></label>
+          <label class="choice" id="track-stock"><input type="checkbox" id="product-tracked" checked> Llevar inventario</label>
           <label id="initial-stock">Existencia inicial <input id="product-stock" required inputmode="decimal" value="0"></label>
+          <label id="minimum-stock">Existencia mínima <input id="product-minimum" required inputmode="decimal" value="5"></label>
           <div class="row">
-            <button id="save-product">Guardar producto</button>
+            <button id="save-product">Guardar artículo</button>
             <button id="cancel-product-edit" type="button" class="secondary" hidden>Cancelar edición</button>
           </div>
           <p class="status" id="product-status" role="status"></p>
@@ -577,7 +583,7 @@
   </div>
 </main>
 <script src="/console/operations.js?v=4"></script>
-<script src="/console/modules.js?v=3"></script>
+<script src="/console/modules.js?v=4"></script>
 <script>
 (() => {
   'use strict';
@@ -990,8 +996,13 @@
       edit.addEventListener('click', () => editProduct(product));
       title.append(name, edit);
       const detail = document.createElement('small');
-      detail.textContent = money(product.priceCents) + ' / ' + product.unit + ' · ' +
-        (product.unlimitedStock ? 'Existencia ilimitada' : quantity.format(product.stockMilli / 1000) + ' disponibles');
+      const kind = {producto: 'Producto', servicio: 'Servicio', platillo: 'Platillo'}[product.kind];
+      const stock = product.unlimitedStock ? 'Sin seguimiento de existencias' :
+        quantity.format(product.stockMilli / 1000) + ' disponibles · mínimo ' + quantity.format(product.lowStockMilli / 1000);
+      detail.textContent = [
+        kind, product.category, money(product.priceCents) + ' / ' + product.unit, stock,
+        product.durationMinutes ? product.durationMinutes + ' min' : '',
+      ].filter(Boolean).join(' · ');
       row.append(title, detail);
       list.append(row);
     }
@@ -999,12 +1010,21 @@
       (q ? 'No encontramos productos con esa búsqueda.' : 'Todavía no hay productos.'));
   }
 
+  function configureStockFields() {
+    const supportsStock = $('product-kind').value === 'producto';
+    const tracked = supportsStock && $('product-tracked').checked;
+    $('track-stock').hidden = !supportsStock;
+    $('initial-stock').hidden = !tracked || Boolean(editingProduct);
+    $('product-stock').required = tracked && !editingProduct;
+    $('minimum-stock').hidden = !tracked;
+    $('product-minimum').required = tracked;
+  }
+
   function resetProductForm() {
     editingProduct = null;
     $('product-form').reset();
-    $('product-title').textContent = 'Agregar un producto';
-    $('initial-stock').hidden = false;
-    $('product-stock').required = true;
+    $('product-title').textContent = 'Agregar un artículo';
+    configureStockFields();
     $('cancel-product-edit').hidden = true;
     status('product-status', '');
   }
@@ -1012,12 +1032,16 @@
   function editProduct(product) {
     if ($('save-product').disabled) return;
     editingProduct = product.id;
-    $('product-title').textContent = 'Editar producto';
+    $('product-title').textContent = 'Editar artículo';
     $('product-name').value = product.name;
     $('product-unit').value = product.unit;
     $('product-price').value = (product.priceCents / 100).toFixed(2);
-    $('initial-stock').hidden = true;
-    $('product-stock').required = false;
+    $('product-kind').value = product.kind;
+    $('product-category').value = product.category || '';
+    $('product-duration').value = product.durationMinutes ?? '';
+    $('product-tracked').checked = !product.unlimitedStock;
+    $('product-minimum').value = String(product.lowStockMilli / 1000);
+    configureStockFields();
     $('cancel-product-edit').hidden = false;
     status('product-status', '');
     $('product-name').focus();
@@ -1203,17 +1227,23 @@
     const name = $('product-name').value.trim();
     const unit = $('product-unit').value.trim();
     const priceCents = scaledInput('product-price', 2);
-    const stockMilli = scaledInput('product-stock', 3);
+    const kind = $('product-kind').value;
+    const tracked = kind === 'producto' && $('product-tracked').checked;
+    const stockMilli = tracked && !productId ? scaledInput('product-stock', 3) : 0;
+    const lowStockMilli = tracked ? scaledInput('product-minimum', 3) : null;
     if (!name || !unit || priceCents === null || priceCents > 2147483647 ||
-      (!productId && (stockMilli === null || stockMilli > 2147483647))) {
-      status('product-status', 'Revisa el nombre, la unidad, el precio y la existencia inicial.', true);
+      stockMilli === null || stockMilli > 2147483647 ||
+      (tracked && (lowStockMilli === null || lowStockMilli > 2147483647))) {
+      status('product-status', 'Revisa el nombre, la unidad, el precio y las cantidades de inventario.', true);
       return;
     }
     $('save-product').disabled = true;
     $('cancel-product-edit').disabled = true;
     status('product-status', 'Guardando el producto…');
     try {
-      const body = { name, unit, priceCents };
+      const body = {name, unit, priceCents, kind: kind || null, unlimitedStock: !tracked,
+        category: $('product-category').value, durationMinutes: $('product-duration').valueAsNumber || null};
+      if (tracked) body.lowStockMilli = lowStockMilli;
       if (!productId) body.stockMilli = stockMilli;
       const product = await api(productId ? '/api/catalog/' + encodeURIComponent(productId) : '/api/catalog', {
         method: productId ? 'PATCH' : 'POST', body,
@@ -1223,7 +1253,7 @@
         .sort((a, b) => a.name.localeCompare(b.name, 'es-MX'));
       resetProductForm();
       renderCatalog();
-      status('product-status', productId ? 'Cambios guardados.' : 'Producto guardado.');
+      status('product-status', productId ? 'Cambios guardados.' : 'Artículo guardado.');
     } catch (error) {
       if (auth !== identity) return;
       if (error.status === 401 || error.status === 403) {
@@ -1236,6 +1266,11 @@
       $('cancel-product-edit').disabled = false;
     }
   });
+  $('product-kind').addEventListener('change', () => {
+    $('product-tracked').checked = $('product-kind').value === 'producto';
+    configureStockFields();
+  });
+  $('product-tracked').addEventListener('change', configureStockFields);
 
   if (auth?.csrf) {
     status('login-status', 'Revisando tu sesión…');

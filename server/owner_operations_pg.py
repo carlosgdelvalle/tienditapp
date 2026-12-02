@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 from .auth_routes import SessionContext, require_owner
-from .business_pg import PG_INT_MAX, read_catalog
+from .business_pg import PG_INT_MAX, read_catalog, tracks_stock
 from .db_pg import set_tenant_context
 
 router = APIRouter(prefix="/api/owner")
@@ -136,7 +136,7 @@ def adjust_stock(
     with _transaction(request, tenant_id, user_id) as cursor:
         movement_id = _lock_intent(cursor, tenant_id, "inventory", key)
         cursor.execute(
-            "SELECT stock_milli, unlimited_stock FROM products WHERE id = %s FOR UPDATE",
+            "SELECT stock_milli, unlimited_stock, kind FROM products WHERE id = %s FOR UPDATE",
             (product_id,),
         )
         product = cursor.fetchone()
@@ -153,8 +153,8 @@ def adjust_stock(
             ):
                 raise HTTPException(409, "El intento guardado corresponde a otro ajuste.")
             return {"productId": str(product_id), "stockMilli": product["stock_milli"], "duplicate": True}
-        if product["unlimited_stock"]:
-            raise HTTPException(409, "Este producto tiene existencia ilimitada.")
+        if not tracks_stock(product):
+            raise HTTPException(409, "Este artículo no lleva inventario.")
         if product["stock_milli"] != body.expectedStockMilli:
             raise HTTPException(409, "La existencia cambió. Actualiza el inventario antes de guardar.")
         if delta:

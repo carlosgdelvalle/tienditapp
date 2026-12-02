@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from .auth_routes import IdentityContext, require_identity
-from .business_pg import PG_INT_MAX, _aliases
+from .business_pg import PG_INT_MAX, _aliases, validate_stock_quantity
 from .db_pg import set_tenant_context
 from .owner_phone import MobileIdentity
 from .parser import normalize, parse_count
@@ -31,7 +31,6 @@ STATUSES = {
 ITEM = f"""p.*, ({TRACKED}) AS tracked, ({REVIEW}) AS needs_review,
            (SELECT max(m.created_at) FROM inventory_movements m
             WHERE m.tenant_id = p.tenant_id AND m.product_id = p.id) AS updated_at"""
-FRACTIONAL = {"kg", "g", "litro"}
 
 
 def mobile_actor(
@@ -84,8 +83,7 @@ def product_row(cur, product_id, *, lock=False):
 
 
 def validate_qty(quantity, product):
-    if quantity % 1000 and product["unit"] not in FRACTIONAL:
-        raise HTTPException(422, "Captura unidades enteras para este producto.")
+    validate_stock_quantity(quantity, product["unit"])
 
 
 @router.get("")
@@ -237,6 +235,8 @@ def operation(
     with inventory_transaction(request, tenant_id, ctx, write=True) as (cur, _):
         def apply():
             p = product_row(cur, product_id, lock=True)
+            if not p["tracked"]:
+                raise HTTPException(409, "Este producto no lleva inventario.")
             if body.kind == "count" and p["stock_revision"] != body.expectedRevision:
                 cur.execute(
                     """INSERT INTO inventory_cases
@@ -246,8 +246,6 @@ def operation(
                 )
                 return 409, {"code": "STALE_STOCK", "caseId": str(cur.fetchone()["id"]),
                              "stockMilli": p["stock_milli"], "stockRevision": p["stock_revision"]}
-            if not p["tracked"]:
-                raise HTTPException(409, "Este producto no lleva inventario.")
             if body.unit is not None and body.unit != p["unit"]:
                 return 409, {"code": "UNIT_CHANGED", "message": "La unidad del producto cambió.",
                              "stockMilli": p["stock_milli"], "stockRevision": p["stock_revision"]}

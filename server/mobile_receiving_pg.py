@@ -35,9 +35,13 @@ class Order(BaseModel):
     lines: list[OrderLine] = Field(min_length=1, max_length=100)
 
 
+class ReceiptLine(Line):
+    damagedMilli: int = Field(0, ge=0, le=PG_INT_MAX, strict=True)
+
+
 class Receipt(BaseModel):
     shipmentRef: str = Field(min_length=1, max_length=120)
-    lines: list[Line] = Field(min_length=1, max_length=100)
+    lines: list[ReceiptLine] = Field(min_length=1, max_length=100)
 
 
 class Approval(BaseModel):
@@ -61,17 +65,20 @@ def order_row(cur, order_id, *, lock=False):
 def order_lines(cur, order_id, owner):
     cur.execute(
         """SELECT l.*, p.name,
-                  COALESCE((SELECT sum(rl.qty_milli) FROM receipt_lines rl
-                   JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
-                   WHERE r.purchase_order_id = l.order_id AND r.status = 'approved'
-                     AND rl.product_id = l.product_id), 0) AS received
+                  COALESCE(t.received, 0) AS received, COALESCE(t.damaged, 0) AS damaged
            FROM purchase_order_lines l JOIN products p ON (p.tenant_id, p.id) = (l.tenant_id, l.product_id)
+           LEFT JOIN LATERAL (
+               SELECT sum(rl.qty_milli - rl.damaged_milli) AS received, sum(rl.damaged_milli) AS damaged
+               FROM receipt_lines rl JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
+               WHERE r.tenant_id = l.tenant_id AND r.purchase_order_id = l.order_id
+                 AND r.status = 'approved' AND rl.product_id = l.product_id
+           ) t ON TRUE
            WHERE l.order_id = %s ORDER BY lower(p.name), l.product_id""",
         (order_id,),
     )
     return [
         {"productId": str(row["product_id"]), "name": row["name"], "unit": row["unit"],
-         "orderedMilli": row["qty_milli"], "receivedMilli": row["received"],
+         "orderedMilli": row["qty_milli"], "receivedMilli": row["received"], "damagedMilli": row["damaged"],
          "pendingMilli": max(0, row["qty_milli"] - row["received"]),
          **({"unitCostCents": row["unit_cost_cents"]} if owner else {})}
         for row in cur.fetchall()
@@ -159,7 +166,7 @@ def order_detail(request: Request, tenant_id: UUID, order_id: UUID,
             for r in cur.fetchall()
         ]
         cur.execute(
-            """SELECT rl.receipt_id, rl.product_id, rl.qty_milli FROM receipt_lines rl
+            """SELECT rl.receipt_id, rl.product_id, rl.qty_milli, rl.damaged_milli FROM receipt_lines rl
                JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
                WHERE r.purchase_order_id = %s ORDER BY rl.product_id""", (order_id,),
         )
@@ -167,6 +174,7 @@ def order_detail(request: Request, tenant_id: UUID, order_id: UUID,
         for line in cur.fetchall():
             receipts_by_id[str(line["receipt_id"])].setdefault("lines", []).append({
                 "productId": str(line["product_id"]), "quantityMilli": line["qty_milli"],
+                "damagedMilli": line["damaged_milli"], "acceptedMilli": line["qty_milli"] - line["damaged_milli"],
             })
         return {"id": str(order_id), "supplier": row["supplier_name"], "status": row["status"],
                 "items": lines, "receipts": receipts}
@@ -187,7 +195,10 @@ def create_receipt(request: Request, tenant_id: UUID, order_id: UUID, body: Rece
             for line in lines:
                 if str(line.productId) not in units:
                     raise HTTPException(422, "El producto no pertenece al pedido.")
+                if line.damagedMilli > line.quantityMilli:
+                    raise HTTPException(422, "La cantidad dañada no puede superar la entregada.")
                 validate_qty(line.quantityMilli, {"unit": units[str(line.productId)]})
+                validate_qty(line.damagedMilli, {"unit": units[str(line.productId)]})
             cur.execute(
                 """INSERT INTO receipts (tenant_id, purchase_order_id, created_by, shipment_ref)
                    VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
@@ -197,13 +208,14 @@ def create_receipt(request: Request, tenant_id: UUID, order_id: UUID, body: Rece
             if not receipt:
                 return 409, {"code": "DUPLICATE_SHIPMENT", "message": "La entrega ya fue registrada."}
             cur.executemany(
-                "INSERT INTO receipt_lines (tenant_id, receipt_id, product_id, qty_milli) VALUES (%s, %s, %s, %s)",
-                [(tenant_id, receipt["id"], line.productId, line.quantityMilli) for line in lines],
+                """INSERT INTO receipt_lines (tenant_id, receipt_id, product_id, qty_milli, damaged_milli)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                [(tenant_id, receipt["id"], line.productId, line.quantityMilli, line.damagedMilli) for line in lines],
             )
             return 201, {"id": str(receipt["id"]), "status": "awaiting_approval"}
         return run_intent(cur, tenant_id, ctx.user.id, key, {
             "action": "receipt", "orderId": str(order_id), "shipmentRef": reference,
-            "lines": [line.model_dump(mode="json") for line in lines],
+            "lines": [line.model_dump(mode="json", exclude_defaults=True) for line in lines],
         }, apply)
 
 
@@ -225,17 +237,20 @@ def approve_receipt(request: Request, tenant_id: UUID, receipt_id: UUID, body: A
             if order["status"] not in {"issued", "partial", "received"}:
                 raise HTTPException(409, "El pedido ya no se puede recibir.")
             requested = {line["productId"]: line for line in order_lines(cur, order_id, False)}
-            cur.execute("SELECT product_id, qty_milli FROM receipt_lines WHERE receipt_id = %s ORDER BY product_id",
+            cur.execute("""SELECT product_id, qty_milli - damaged_milli AS accepted
+                           FROM receipt_lines WHERE receipt_id = %s ORDER BY product_id""",
                         (receipt_id,))
             lines = cur.fetchall()
             if not lines:
                 raise HTTPException(409, "La recepción no contiene productos.")
-            excess = any(line["qty_milli"] > requested[str(line["product_id"])]["pendingMilli"] for line in lines)
+            excess = any(line["accepted"] > requested[str(line["product_id"])]["pendingMilli"] for line in lines)
             if excess and not reason:
                 # This validation has no effect. The owner may add an explicit decision.
                 raise HTTPException(409, detail={"code": "EXCESS_REASON_REQUIRED", "message": "Escribe el motivo para aprobar el excedente."})
             for line in lines:
-                product_id, quantity = line["product_id"], line["qty_milli"]
+                product_id, quantity = line["product_id"], line["accepted"]
+                if not quantity:
+                    continue
                 product = product_row(cur, product_id, lock=True)
                 if not product["tracked"] or product["unit"] != requested[str(product_id)]["unit"]:
                     raise HTTPException(409, "La unidad o el seguimiento del producto cambió.")

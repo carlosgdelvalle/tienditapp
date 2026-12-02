@@ -179,6 +179,7 @@ def _apply_migrations(dsn: str) -> None:
                 "015_console_followup.sql",
                 "018_owner_phone_transfer.sql",
                 "019_pg_till_handover.sql",
+                "020_receipt_damage.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1065,6 +1066,8 @@ def test_mobile_inventory_round_and_receiving(migrated_dsn, pg_cluster, monkeypa
         receipt = write(order + "/receipts", receipt_body, employee, receipt_key)
         assert receipt.status_code == 201, receipt.text
         assert receipt.json() == write(order + "/receipts", receipt_body, employee, receipt_key).json()
+        undamaged = {**receipt_body, "lines": [{**receipt_body["lines"][0], "damagedMilli": 0}]}
+        assert receipt.json() == write(order + "/receipts", undamaged, employee, receipt_key).json()
         assert write(order + "/receipts", receipt_body, employee).status_code == 409
         assert client.get(base + item, headers=owner).json()["stockMilli"] == 0
         approval = "/receipts/" + receipt.json()["id"] + "/approve"
@@ -1073,6 +1076,17 @@ def test_mobile_inventory_round_and_receiving(migrated_dsn, pg_cluster, monkeypa
         assert write(approval, {}).status_code == 200
         assert client.get(base + item, headers=owner).json()["stockMilli"] == 8000
         assert client.get(base + order, headers=employee).json()["items"][0]["pendingMilli"] == 4000
+        damaged_only = write(order + "/receipts", {
+            "shipmentRef": "QA-toda-dañada",
+            "lines": [{"productId": product, "quantityMilli": 8000, "damagedMilli": 8000}],
+        }, employee)
+        assert damaged_only.status_code == 201
+        damaged_id = damaged_only.json()["id"]
+        assert write(f"/receipts/{damaged_id}/approve", {}).json()["orderStatus"] == "partial"
+        assert client.get(base + item, headers=owner).json()["stockMilli"] == 8000
+        assert client.get(base + order, headers=employee).json()["items"][0]["pendingMilli"] == 4000
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute("SELECT count(*) FROM inventory_movements WHERE receipt_id=%s", (damaged_id,)).fetchone() == (0,)
         excess_body = {**receipt_body, "shipmentRef": "QA-2"}
         excess = write(order + "/receipts", excess_body, employee)
         assert excess.status_code == 201
@@ -1565,6 +1579,45 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             tenant, _, product, _ = fixtures[index]
             other_tenant = fixtures[1-index][0]
             mobile = f"/api/mobile/{tenant}/inventory/v2"
+            catalog = "/api/catalog"
+            service = owner.post(catalog, headers=csrf, json={
+                "name": "Servicio SIMULADO", "unit": "servicio", "kind": "servicio", "priceCents": 1000,
+                "category": "Servicios", "durationMinutes": 30, "unlimitedStock": False,
+            }).json()
+            service_id = service["id"]
+            assert (service["kind"], service["unlimitedStock"], service["durationMinutes"]) == ("servicio", True, 30)
+            inventory_service = next(item for item in employee.get(mobile, headers=auth).json()["items"] if item["id"] == service_id)
+            assert not inventory_service["tracked"]
+            sale = write(employee, f"/api/owner/pos/{tenant}/sales", {
+                "items": [{"productId": service_id, "qtyMilli": 1000}],
+                "expectedTotalCents": 1000, "cashReceivedCents": 1000,
+            }, auth)
+            assert sale.status_code == 200, sale.text
+            dish = owner.post(catalog, headers=csrf, json={
+                "name": "Platillo SIMULADO", "kind": "platillo", "unit": "porción", "priceCents": 2550,
+                "durationMinutes": 12, "category": "Comida",
+            }).json()
+            assert dish["kind"] == "platillo" and dish["unlimitedStock"] and dish["category"] == "Comida"
+            with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+                assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (service_id,)).fetchone() == (0,)
+                assert conn.execute("SELECT count(*) FROM inventory_movements WHERE sale_id=%s",
+                                    (sale.json()["saleId"],)).fetchone() == (0,)
+            measured = owner.post(catalog, headers=csrf, json={
+                "name": "Grano SIMULADO", "kind": "producto", "unit": "kg", "priceCents": 5000,
+                "lowStockMilli": 500, "stockMilli": 1250, "category": "Granel",
+            }).json()
+            measured_id = measured["id"]
+            assert measured["stockMilli"] == 1250
+            assert owner.patch(catalog + "/" + measured_id, headers=csrf, json={
+                "name": "Grano SIMULADO", "unit": "kg", "priceCents": 5000, "lowStockMilli": 1500,
+            }).json()["lowStockMilli"] == 1500
+            low = employee.get(mobile, headers=auth, params={"status": "low", "category": "Granel"}).json()
+            assert [(item["id"], item["minimumMilli"]) for item in low["items"]] == [(measured_id, 1500)]
+            count = write(employee, f"{mobile}/products/{measured_id}/operations", {
+                "kind": "count", "quantityMilli": 975, "expectedRevision": low["items"][0]["stockRevision"],
+            }, auth)
+            assert count.status_code == 200 and count.json()["stockMilli"] == 975
+            assert measured_id not in [item["id"] for item in other.get(catalog).json()["items"]]
             own_order = write(owner, orders, {
                 "supplier": f"Proveedor {index}", "lines": [
                     {"productId": product, "quantityMilli": 12000, "unitCostCents": 300},
@@ -1578,10 +1631,20 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             assert owner.post(order + "/issue", headers=csrf).status_code == 200
             remote_order = employee.get(mobile + "/orders/" + order_id, headers=auth)
             assert "unitCostCents" not in remote_order.json()["items"][0]
-            shipment = write(employee, mobile + "/orders/" + order_id + "/receipts", {
-                "shipmentRef": f"Paquete {index}", "lines": [{"productId": product, "quantityMilli": 8000}],
-            }, auth)
+            shipment_path = mobile + "/orders/" + order_id + "/receipts"
+            detail = {"productId": product, "quantityMilli": 8000, "damagedMilli": 1000}
+            body = {"shipmentRef": f"Paquete {index}", "lines": [detail]}
+            assert write(employee, shipment_path, {**body, "lines": [{**detail, "damagedMilli": 9000}]}, auth).status_code == 422
+            assert write(employee, shipment_path, {**body, "lines": [{**detail, "damagedMilli": 500}]}, auth).status_code == 422
+            shipment_key = str(uuid.uuid4())
+            shipment = write(employee, shipment_path, body, auth, shipment_key)
             assert shipment.status_code == 201, shipment.text
+            assert write(employee, shipment_path, body, auth, shipment_key).json() == shipment.json()
+            mismatch = write(employee, shipment_path, {**body, "lines": [{**detail, "damagedMilli": 2000}]}, auth, shipment_key)
+            assert mismatch.status_code == 409 and mismatch.json()["code"] == "IDEMPOTENCY_MISMATCH"
+            assert owner.patch(catalog + "/" + product, headers=csrf, json={
+                "name": "SIMULADO", "unit": "pieza", "priceCents": 1800, "unlimitedStock": True,
+            }).status_code == 409
             receipt = shipment.json()["id"]
             assert owner.get(attention).json()["receipts"]["count"] == 1
             assert other.get(attention).json()["receipts"]["count"] == 0
@@ -1598,11 +1661,13 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             assert write(owner, approve, {}, csrf, key).json() == approved.json()
             assert write(owner, approve, {}, csrf).status_code == 200
             assert owner.get(attention).json()["receipts"] == {"count": 0, "items": []}
-            line = owner.get(order).json()["items"][0]
-            assert (line["receivedMilli"], line["pendingMilli"], line["unitCostCents"]) == (8000, 4000, 300)
+            detail_view = owner.get(order).json()
+            line = detail_view["items"][0]
+            assert (line["receivedMilli"], line["damagedMilli"], line["pendingMilli"], line["unitCostCents"]) == (7000, 1000, 5000, 300)
+            assert detail_view["receipts"][0]["lines"] == [{**detail, "acceptedMilli": 7000}]
             with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
-                assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (12000,)
-                assert conn.execute("SELECT count(*) FROM inventory_movements WHERE receipt_id=%s", (receipt,)).fetchone() == (1,)
+                assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (11000,)
+                assert conn.execute("SELECT delta_milli FROM inventory_movements WHERE receipt_id=%s", (receipt,)).fetchall() == [(7000,)]
 
             followup = "/api/owner/purchases/follow-up"
             assert order_id in [item["id"] for item in owner.get(followup).json()["items"]]

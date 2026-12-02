@@ -200,20 +200,29 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       })));
     const lines = element('ul', null, order.items.map(item => element('li',
       item.name + ' · ' + showQty(item.orderedMilli) + ' pedidas · ' + showQty(item.receivedMilli) +
-      ' recibidas · ' + showQty(item.pendingMilli) + ' pendientes (' + item.unit + ')' +
+      ' aceptadas · ' + showQty(item.pendingMilli) + ' pendientes (' + item.unit + ')' +
+      (item.damagedMilli ? ' · ' + showQty(item.damagedMilli) + ' dañadas' : '') +
       (item.unitCostCents === null ? '' : ' · ' + money(item.unitCostCents) + ' por unidad'))));
     panel.replaceChildren(element('h3', order.supplier + ' · ' + orderLabels[order.status]), ...controls, lines);
     if (['issued', 'partial'].includes(order.status)) {
       const reference = input('Referencia de entrega', {required: true, maxLength: 120});
-      const amounts = order.items.map(item => input('Recibidas de ' + item.name, {inputMode: 'decimal'}));
+      const amounts = order.items.map(item => ({
+        delivered: input('Entregadas de ' + item.name, {inputMode: 'decimal'}),
+        damaged: input('Dañadas de ' + item.name, {inputMode: 'decimal'}),
+      }));
       panel.append(form('Registrar entrega para revisión', operation('compras', async check => {
+        const qty = entry => entry.field.value.trim() ? amount(entry.field, 3) : 0;
         const receipt = order.items.map((item, index) => ({
-          productId: item.productId, quantityMilli: amounts[index].field.value.trim() ?
-            amount(amounts[index].field, 3) : 0,
-        })).filter(line => line.quantityMilli > 0);
-        await write(root + '/receipts', {shipmentRef: reference.field.value, lines: receipt});
+          productId: item.productId, quantityMilli: qty(amounts[index].delivered),
+          damagedMilli: qty(amounts[index].damaged),
+        }));
+        if (receipt.some(line => line.damagedMilli > line.quantityMilli)) {
+          throw new Error('Las unidades dañadas deben estar incluidas en las entregadas.');
+        }
+        await write(root + '/receipts', {shipmentRef: reference.field.value, lines: receipt.filter(line => line.quantityMilli > 0)});
         if (check()) await openOrder(id, check);
-      }), [reference.label, ...amounts.map(entry => entry.label)]));
+      }), [reference.label, element('p', 'Incluye las unidades dañadas en el total entregado. Solo las unidades en buen estado entran al inventario.'),
+        ...amounts.flatMap(entry => [entry.delivered.label, entry.damaged.label])]));
     }
     panel.append(element('h3', 'Recepciones'));
     for (const receipt of order.receipts) {
@@ -229,8 +238,13 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       if (receipt.approver) card.append(element('p', 'Aprobó: ' + receipt.approver));
       if (receipt.excessReason) card.append(element('p', 'Motivo del excedente: ' + receipt.excessReason));
       const product = new Map(order.items.map(item => [item.productId, item]));
-      card.append(element('ul', null, (receipt.lines || []).map(line =>
-        element('li', product.get(line.productId)?.name + ' · ' + showQty(line.quantityMilli)))));
+      card.append(element('ul', null, (receipt.lines || []).map(line => {
+        const item = product.get(line.productId);
+        const accepted = line.acceptedMilli ?? line.quantityMilli;
+        const label = item ? item.name + ' (' + item.unit + ')' : 'Artículo de la recepción';
+        return element('li', label + ' · ' + showQty(line.quantityMilli) +
+          ' entregadas · ' + showQty(line.damagedMilli || 0) + ' dañadas · ' + showQty(accepted) + ' en buen estado');
+      })));
       if (receipt.status === 'awaiting_approval') {
         const reason = input('Motivo si apruebas un excedente', {maxLength: 180});
         card.append(form('Aprobar recepción', operation('compras', async check => {

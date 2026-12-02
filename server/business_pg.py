@@ -28,6 +28,17 @@ from .parser import line_total_cents
 
 router = APIRouter(prefix="/api")
 PG_INT_MAX = 2_147_483_647
+ProductKind = Literal["producto", "servicio", "platillo"]
+FRACTIONAL_UNITS = frozenset({"kg", "g", "litro"})
+
+
+def tracks_stock(product):
+    return product["kind"] == "producto" and not product["unlimited_stock"]
+
+
+def validate_stock_quantity(quantity, unit):
+    if quantity % 1000 and unit not in FRACTIONAL_UNITS:
+        raise HTTPException(422, "Captura unidades enteras para este producto.")
 
 
 # ---------------------------------------------------------------------------
@@ -40,10 +51,11 @@ class ProductIn(BaseModel):
     unit: str
     priceCents: int
     stockMilli: int | None = None
+    lowStockMilli: int | None = Field(None, ge=0, le=PG_INT_MAX)
     unlimitedStock: bool | None = None
-    kind: str | None = None
-    category: str | None = None
-    durationMinutes: int | None = None
+    kind: ProductKind | None = None
+    category: str | None = Field(None, max_length=160)
+    durationMinutes: int | None = Field(None, gt=0, le=PG_INT_MAX)
     quick: bool | None = None
     imageUrl: str | None = None
 
@@ -52,6 +64,11 @@ class ProductEditIn(BaseModel):
     name: str = Field(max_length=120)
     unit: str = Field(max_length=30)
     priceCents: int = Field(ge=0, le=PG_INT_MAX)
+    kind: ProductKind | None = None
+    category: str | None = Field(None, max_length=160)
+    durationMinutes: int | None = Field(None, gt=0, le=PG_INT_MAX)
+    unlimitedStock: bool | None = None
+    lowStockMilli: int | None = Field(None, ge=0, le=PG_INT_MAX)
 
 
 class BarcodeLinkIn(BaseModel):
@@ -113,7 +130,7 @@ def _product_dict(row: dict) -> dict[str, Any]:
         "stockMilli": row["stock_milli"],
         "lowStockMilli": row["low_stock_milli"],
         "quick": bool(row["quick"]),
-        "unlimitedStock": bool(row["unlimited_stock"]),
+        "unlimitedStock": not tracks_stock(row),
         "kind": row["kind"],
         "category": row["category"],
         "durationMinutes": row["duration_minutes"],
@@ -197,8 +214,8 @@ class PostgresBusinessStore:
         quick: bool,
         image_url: str | None,
         aliases: list[str],
+        low_stock_milli: int,
     ) -> dict[str, Any]:
-        low_stock_milli = 0 if unlimited_stock else 5000
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
@@ -251,16 +268,46 @@ class PostgresBusinessStore:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(
-                    """UPDATE products SET name = %s, unit = %s, price_cents = %s
-                       WHERE id = %s
-                       RETURNING *""",
-                    (body.name.strip(), body.unit.strip(), body.priceCents, product_id),
-                )
-                row = cur.fetchone()
-                if row is None:
+                cur.execute("SELECT * FROM products WHERE id=%s FOR UPDATE", (product_id,))
+                current = cur.fetchone()
+                if current is None:
                     raise HTTPException(404, "Producto no encontrado")
-                return _product_dict(row)
+                fields = body.model_fields_set
+                kind = body.kind or current["kind"]
+                unit = body.unit.strip()
+                unlimited = kind != "producto" or (
+                    body.unlimitedStock if body.unlimitedStock is not None else current["unlimited_stock"]
+                )
+                old_tracked = tracks_stock(current)
+                tracked = kind == "producto" and not unlimited
+                minimum = current["low_stock_milli"] if body.lowStockMilli is None else body.lowStockMilli
+                if unit != current["unit"] or (old_tracked and not tracked):
+                    cur.execute("""SELECT EXISTS (
+                        SELECT FROM purchase_order_lines l JOIN purchase_orders o
+                            ON (o.tenant_id,o.id)=(l.tenant_id,l.order_id)
+                        WHERE l.product_id=%s AND (o.status IN ('draft','issued','partial') OR EXISTS (
+                            SELECT FROM receipts r WHERE r.tenant_id=o.tenant_id AND r.purchase_order_id=o.id
+                            AND r.status='awaiting_approval'))
+                    ) AS pending""", (product_id,))
+                    if cur.fetchone()["pending"]:
+                        raise HTTPException(409, "Resuelve los pedidos pendientes antes de cambiar la unidad o desactivar el inventario.")
+                if unit != current["unit"] and current["stock_milli"] != 0:
+                    raise HTTPException(409, "Deja la existencia en cero antes de cambiar la unidad.")
+                if tracked and (not old_tracked or unit != current["unit"] or body.lowStockMilli is not None):
+                    validate_stock_quantity(minimum, unit)
+                if tracked and (not old_tracked or unit != current["unit"]):
+                    validate_stock_quantity(current["stock_milli"], unit)
+                category = (body.category or "").strip() or None
+                cur.execute(
+                    """UPDATE products SET name=%s,unit=%s,price_cents=%s,kind=%s,
+                           category=%s,duration_minutes=%s,unlimited_stock=%s,low_stock_milli=%s
+                       WHERE id=%s RETURNING *""",
+                    (body.name.strip(), unit, body.priceCents, kind,
+                     category if "category" in fields else current["category"],
+                     body.durationMinutes if "durationMinutes" in fields else current["duration_minutes"],
+                     unlimited, minimum, product_id),
+                )
+                return _product_dict(cur.fetchone())
 
     def overview(self, tenant_id: str) -> dict[str, Any]:
         with self._pool.connection() as conn:
@@ -499,7 +546,7 @@ class PostgresBusinessStore:
                 for product_id in product_ids:
                     cur.execute(
                         """SELECT id, name, unit, price_cents, stock_milli,
-                                  unlimited_stock
+                                  unlimited_stock, kind
                            FROM products WHERE id = %s::uuid FOR UPDATE""",
                         (product_id,),
                     )
@@ -512,7 +559,7 @@ class PostgresBusinessStore:
                 lines: list[dict[str, Any]] = []
                 for item in items:
                     product = products[item["product_id"]]
-                    oversold = not product["unlimited_stock"] and product["stock_milli"] < item["qty_milli"]
+                    oversold = tracks_stock(product) and product["stock_milli"] < item["qty_milli"]
                     if oversold and snapshot is None:
                         raise HTTPException(
                             status_code=409,
@@ -578,18 +625,18 @@ class PostgresBusinessStore:
                             line["qty_milli"], int(product["price_cents"]), line["line_total"],
                         ),
                     )
-                    if not bool(product["unlimited_stock"]):
+                    if tracks_stock(product):
                         cur.execute(
                             "UPDATE products SET stock_milli = stock_milli - %s "
                             "WHERE id = %s::uuid AND unlimited_stock = false",
                             (line["qty_milli"], product_id),
                         )
-                    cur.execute(
-                        """INSERT INTO inventory_movements
-                           (tenant_id, product_id, delta_milli, reason, sale_id, employee_id)
-                           VALUES (%s::uuid, %s::uuid, %s, %s, %s::uuid, %s::uuid)""",
-                        (tenant_id, product_id, -line["qty_milli"], line["reason"], sale_id, user_id),
-                    )
+                        cur.execute(
+                            """INSERT INTO inventory_movements
+                               (tenant_id, product_id, delta_milli, reason, sale_id, employee_id)
+                               VALUES (%s::uuid, %s::uuid, %s, %s, %s::uuid, %s::uuid)""",
+                            (tenant_id, product_id, -line["qty_milli"], line["reason"], sale_id, user_id),
+                        )
 
                 cur.execute(
                     """INSERT INTO payments
@@ -636,8 +683,12 @@ def create_catalog_item(
     stock = 0 if body.stockMilli is None else int(body.stockMilli)
     if not 0 <= stock <= PG_INT_MAX:
         raise HTTPException(status_code=400, detail="La existencia está fuera del rango permitido")
-    kind = (body.kind or "").strip() or "producto"
-    unlimited = body.unlimitedStock if body.unlimitedStock is not None else kind != "producto"
+    kind = body.kind or "producto"
+    unlimited = kind != "producto" or bool(body.unlimitedStock)
+    minimum = (0 if unlimited else 5000) if body.lowStockMilli is None else body.lowStockMilli
+    if not unlimited:
+        validate_stock_quantity(stock, unit)
+        validate_stock_quantity(minimum, unit)
     return store.add_product(
         tenant_id=ctx.tenant_id,
         name=name,
@@ -651,6 +702,7 @@ def create_catalog_item(
         quick=bool(body.quick),
         image_url=body.imageUrl,
         aliases=[],
+        low_stock_milli=minimum,
     )
 
 

@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 019_pg_till_handover.sql,
+runtime concern: apply migrations/001_schema.sql through 020_receipt_damage.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -409,6 +409,8 @@ def create_production_app(
     receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
     try:
         _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders",))
+        if receiving_enabled:
+            verify_conn.execute("SELECT damaged_milli FROM receipt_lines LIMIT 0")
         if codi_tenant or parsed_codi:
             verify_conn.execute(
                 "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_configuration_id FROM sales LIMIT 0"

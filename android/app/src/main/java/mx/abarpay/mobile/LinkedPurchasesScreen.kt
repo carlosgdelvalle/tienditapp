@@ -48,6 +48,7 @@ internal fun LinkedPurchasesScreen(
     var lines by remember { mutableStateOf<List<PurchaseLine>>(emptyList()) }
     var shipment by remember { mutableStateOf("") }
     var received by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var damaged by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var approval by remember { mutableStateOf<JSONObject?>(null) }
     var approvalReason by remember { mutableStateOf("") }
 
@@ -85,13 +86,18 @@ internal fun LinkedPurchasesScreen(
         pending = attempt
     }
 
-    fun saveReceiptDraft(orderId: String?, reference: String, quantities: Map<String, String>): Boolean =
+    fun saveReceiptDraft(
+        orderId: String?, reference: String, quantities: Map<String, String>,
+        damagedQuantities: Map<String, String> = emptyMap(),
+    ): Boolean =
         try {
             journal.write("receipt-draft", JSONObject().put("orderId", orderId)
-                .put("shipment", reference).put("quantities", JSONObject(quantities)))
+                .put("shipment", reference).put("quantities", JSONObject(quantities))
+                .put("damaged", JSONObject(damagedQuantities)))
             receiptOrderId = orderId
             shipment = reference
             received = quantities
+            damaged = damagedQuantities
             true
         } catch (_: Exception) {
             notice = "No se pudo guardar el borrador de recepción."
@@ -127,6 +133,9 @@ internal fun LinkedPurchasesScreen(
                 shipment = draft.optString("shipment")
                 val quantities = draft.getJSONObject("quantities")
                 received = quantities.keys().asSequence().associateWith(quantities::getString)
+                damaged = draft.optJSONObject("damaged")?.let { entries ->
+                    entries.keys().asSequence().associateWith(entries::getString)
+                }.orEmpty()
             }
         } catch (_: Exception) {
             locked = true
@@ -230,28 +239,45 @@ internal fun LinkedPurchasesScreen(
                 receivingOrder -> {
                     item {
                         Title("Registrar recepción")
-                        OutlinedTextField(shipment, { saveReceiptDraft(selectedId, it.take(120), received) }, label = { Text("Folio de la entrega") },
+                        OutlinedTextField(shipment, { saveReceiptDraft(selectedId, it.take(120), received, damaged) }, label = { Text("Folio de la entrega") },
                             modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        MutedText("Incluye las unidades dañadas en el total entregado.")
                     }
                     items(details, key = { it.getString("productId") }) { line ->
                         val id = line.getString("productId")
                         Panel {
                             SectionLabel(line.getString("name"))
                             MutedText("Por recibir: " + qtyText(line.getInt("pendingMilli"), line.getString("unit")))
-                            InventoryPurchaseQuantity(received[id].orEmpty(), line.getString("unit")) {
-                                saveReceiptDraft(selectedId, shipment, received + (id to it))
+                            InventoryPurchaseQuantity(received[id].orEmpty(), line.getString("unit"), "Entregadas") {
+                                saveReceiptDraft(selectedId, shipment, received + (id to it), damaged)
+                            }
+                            InventoryPurchaseQuantity(damaged[id].orEmpty(), line.getString("unit"), "Dañadas") {
+                                saveReceiptDraft(selectedId, shipment, received, damaged + (id to it))
+                            }
+                            val delivered = receiptQuantity(received[id].orEmpty(), line.getString("unit"))
+                            val rejected = receiptQuantity(damaged[id].orEmpty(), line.getString("unit"))
+                            if (delivered != null && rejected != null) {
+                                if (rejected > delivered) {
+                                    Text("Las unidades dañadas superan las entregadas.", color = MaterialTheme.colorScheme.error)
+                                } else if (delivered > 0) {
+                                    MutedText("En buen estado: " + qtyText(delivered - rejected, line.getString("unit")))
+                                }
                             }
                         }
                     }
                     item {
                         val valid = details.all {
-                            val input = received[it.getString("productId")].orEmpty()
-                            input.isBlank() || inventoryQuantity(input, it.getString("unit")) != null
+                            val id = it.getString("productId")
+                            val unit = it.getString("unit")
+                            val delivered = receiptQuantity(received[id].orEmpty(), unit)
+                            val rejected = receiptQuantity(damaged[id].orEmpty(), unit)
+                            delivered != null && rejected != null && rejected <= delivered
                         }
                         val recorded = details.mapNotNull { line ->
                             val id = line.getString("productId")
                             inventoryQuantity(received[id].orEmpty(), line.getString("unit"))?.takeIf { it > 0 }?.let {
                                 JSONObject().put("productId", id).put("quantityMilli", it)
+                                    .put("damagedMilli", receiptQuantity(damaged[id].orEmpty(), line.getString("unit")))
                             }
                         }
                         Button(onClick = {
@@ -288,7 +314,9 @@ internal fun LinkedPurchasesScreen(
                         Panel {
                             SectionLabel(line.getString("name"))
                             Text("Pedido: " + qtyText(line.getInt("orderedMilli"), unit))
-                            Text("Recibido: " + qtyText(line.getInt("receivedMilli"), unit))
+                            Text("Aceptado: " + qtyText(line.getInt("receivedMilli"), unit))
+                            val damagedQuantity = line.optInt("damagedMilli")
+                            if (damagedQuantity > 0) Text("Dañado: " + qtyText(damagedQuantity, unit))
                             Text("Por recibir: " + qtyText(line.getInt("pendingMilli"), unit))
                             if (owner && !line.isNull("unitCostCents")) MutedText("Costo unitario: " + money(line.getLong("unitCostCents")))
                         }
@@ -306,8 +334,13 @@ internal fun LinkedPurchasesScreen(
                             )
                             receipt.optJSONArray("lines")?.objects()?.forEach { line ->
                                 val product = details.find { it.getString("productId") == line.getString("productId") }
-                                if (product != null) Text(product.getString("name") + " · " +
-                                    qtyText(line.getInt("quantityMilli"), product.getString("unit")))
+                                if (product != null) {
+                                    val unit = product.getString("unit")
+                                    val delivered = line.getInt("quantityMilli")
+                                    Text(product.getString("name") + " · " + qtyText(delivered, unit) + " entregadas")
+                                    Text(qtyText(line.optInt("damagedMilli"), unit) + " dañadas · " +
+                                        qtyText(line.optInt("acceptedMilli", delivered), unit) + " en buen estado")
+                                }
                             }
                             if (!receipt.isNull("excessReason")) MutedText("Excedente: " + receipt.getString("excessReason"))
                             if (owner && receipt.optString("status") == "awaiting_approval") Button(onClick = {
@@ -345,7 +378,8 @@ internal fun LinkedPurchasesScreen(
     approval?.let { receipt ->
         val excess = receipt.optJSONArray("lines")?.objects().orEmpty().any { line ->
             val ordered = details.find { it.getString("productId") == line.getString("productId") }
-            ordered != null && line.getInt("quantityMilli") > ordered.getInt("pendingMilli")
+            val accepted = line.optInt("acceptedMilli", line.getInt("quantityMilli"))
+            ordered != null && accepted > ordered.getInt("pendingMilli")
         }
         AlertDialog(onDismissRequest = { if (!busy) approval = null }, title = { Text("Aprobar recepción") },
             text = {
@@ -366,7 +400,10 @@ internal fun LinkedPurchasesScreen(
 }
 
 @Composable
-private fun InventoryPurchaseQuantity(quantity: String, unit: String, onChange: (String) -> Unit) {
-    OutlinedTextField(quantity, { onChange(it.take(12)) }, label = { Text("Cantidad · " + unitLabel(unit)) },
+private fun InventoryPurchaseQuantity(quantity: String, unit: String, label: String = "Cantidad", onChange: (String) -> Unit) {
+    OutlinedTextField(quantity, { onChange(it.take(12)) }, label = { Text(label + " · " + unitLabel(unit)) },
         modifier = Modifier.fillMaxWidth(), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
 }
+
+private fun receiptQuantity(value: String, unit: String): Int? =
+    if (value.isBlank()) 0 else inventoryQuantity(value, unit)
