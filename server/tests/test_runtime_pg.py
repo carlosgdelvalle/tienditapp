@@ -1546,6 +1546,13 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             assert recovered.status_code == 200
             new_auth = {"Authorization": "Bearer " + recovered.json()["accessToken"]}
             assert employee.get("/api/me/memberships", headers=new_auth).json()["actorId"] == user
+            old_lease = lease.json()
+            rejected = write(employee, f"/api/owner/pos/{tenant}/offline-sales", {
+                "leaseId": old_lease["leaseId"], "occurredAt": old_lease["issuedAt"],
+                "items": [{"productId": product, "qtyMilli": 1000}],
+                "expectedTotalCents": 1800, "cashReceivedCents": 1800,
+            }, new_auth)
+            assert rejected.status_code == 403
 
         mgmt = "/api/platform/management/tenants"
         assert a.get(mgmt).status_code == 401
