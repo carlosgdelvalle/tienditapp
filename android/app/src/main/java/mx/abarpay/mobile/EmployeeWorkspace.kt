@@ -60,6 +60,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
     }
     val scope = rememberCoroutineScope()
     var stores by remember { mutableStateOf<List<EmployeeAccess>?>(null) }
+    var accessRevision by remember { mutableStateOf(0) }
     var selectedId by rememberSaveable { mutableStateOf("") }
     var operation by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -74,6 +75,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             try {
                 val current = api.memberships()
                 stores = current
+                accessRevision += 1
                 inventoryStores = current.filter { it.canInventory }
                 val actor = auth.inventoryActor(baseUrl)
                 if (actor != null) prefs.edit().putString("$baseUrl:inventory:$actor", JSONArray(inventoryStores.map {
@@ -124,7 +126,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
     val access = availableStores.find { it.tenantId == selectedId } ?: availableStores.singleOrNull()
     val taskTenant = access?.tenantId
     var tasks by remember(taskTenant, connected) { mutableStateOf<List<String>>(emptyList()) }
-    LaunchedEffect(api, taskTenant, stores, connected) {
+    LaunchedEffect(api, taskTenant, accessRevision, connected) {
         tasks = emptyList()
         if (connected && taskTenant != null) {
             try {
