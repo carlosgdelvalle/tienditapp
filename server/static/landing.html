@@ -170,7 +170,7 @@
       display: grid;
       grid-template-columns: minmax(0, 1fr) minmax(0, .86fr);
       gap: clamp(2rem, 8vw, 7rem);
-      align-items: center;
+      align-items: start;
     }
     .hero h1 {
       font-size: clamp(3rem, 8.6vw, 7.25rem);
@@ -202,6 +202,14 @@
     }
 
     .hero .btn-primary { border-radius: 100px; padding-inline: 1.85rem; min-height: 3.35rem; }
+    .ilustracion {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: var(--radius);
+    }
+    .ilustracion-seccion { max-width: 54rem; }
+    .hero-cierre { display: grid; gap: 1rem; }
     .receipt {
       margin: 0;
       background: #fff;
@@ -260,7 +268,7 @@
       .hero-grid { grid-template-columns: 1fr; }
       .hero h1 { max-width: 12ch; text-wrap: balance; }
       .hero h1 br { display: none; }
-      .receipt { max-width: 34rem; }
+      .hero-cierre { max-width: 34rem; }
       .nav-cta { padding-inline: .65rem; }
     }
 
@@ -304,12 +312,17 @@
     .card h3 { margin: 0 0 .5rem; font-size: 1.05rem; }
     .card p { margin: 0; color: var(--ink-soft); font-size: .95rem; }
     #como-funciona .card {
+      display: flex;
+      flex-direction: column;
       background: transparent;
       border: 0;
       border-top: 1px solid var(--line);
       border-radius: 0;
       padding: 1rem 0;
     }
+    .icono-pago { display: block; width: 7rem; height: auto; margin-bottom: .75rem; }
+    #como-funciona .card p { margin-bottom: 1rem; }
+    #como-funciona .card .ilustracion { margin-top: auto; }
     @media (max-width: 720px) {
       .cards { grid-template-columns: 1fr; }
     }
@@ -536,55 +549,65 @@
             <a class="btn btn-primary" href="/empezar" data-cta="empezar-gratis">Empezar gratis</a>
           </div>
           <p class="microcopy">Por ahora puedes registrar tu interés en el piloto.</p>
+          <img class="ilustracion" src="landing/imagenes/registra-la-venta.webp"
+               srcset="landing/imagenes/registra-la-venta-672.webp 672w, landing/imagenes/registra-la-venta.webp 1536w"
+               sizes="(max-width: 760px) 94vw, (max-width: 1224px) 46vw, 550px" width="1536" height="1024"
+               decoding="async" alt="Paso 1. Registra la venta.">
         </div>
-        <figure class="receipt" aria-labelledby="cierre-title">
-          <div class="receipt-heading">
-            <span class="tag-simulado">Simulado</span>
-            <h2 id="cierre-title">Cierre del día</h2>
-            <p>Ejemplo de una tienda · Importes en MXN</p>
-          </div>
-          <details>
-            <summary>
-              <span class="receipt-label">
-                Efectivo recibido
-                <small class="receipt-action">
-                  <span class="receipt-action-open">Ver desglose</span>
-                  <span class="receipt-action-close">Ocultar desglose</span>
-                </small>
-              </span>
-              <strong class="receipt-amount">$342.50</strong>
-            </summary>
-            <p class="receipt-detail">$317.50 en ventas y $25.00 de un abono en efectivo.</p>
-          </details>
-          <details>
-            <summary>
-              <span class="receipt-label">
-                CoDi confirmado
-                <small class="receipt-action">
-                  <span class="receipt-action-open">Ver desglose</span>
-                  <span class="receipt-action-close">Ocultar desglose</span>
-                </small>
-              </span>
-              <strong class="receipt-amount">$177.50</strong>
-            </summary>
-            <p class="receipt-detail">Caja 1 cobró $120.00 y Caja 2 cobró $57.50. Ambos pagos se confirmaron en la misma cuenta de la tienda.</p>
-          </details>
-          <details>
-            <summary>
-              <span class="receipt-label receipt-fiado">
-                Fiado por cobrar
-                <small class="receipt-action">
-                  <span class="receipt-action-open">Ver desglose</span>
-                  <span class="receipt-action-close">Ocultar desglose</span>
-                </small>
-              </span>
-              <strong class="receipt-amount receipt-fiado">$75.00</strong>
-            </summary>
-            <p class="receipt-detail">De un fiado de $100.00 ya se abonaron $25.00. Quedan $75.00 pendientes.</p>
-          </details>
-          <p class="receipt-total"><span>Total recibido</span><strong class="receipt-amount">$520.00</strong></p>
-          <figcaption class="receipt-caption">El total recibido suma el efectivo y el CoDi confirmado.</figcaption>
-        </figure>
+        <div class="hero-cierre">
+          <img class="ilustracion" src="landing/imagenes/cierre-del-dia.webp"
+               srcset="landing/imagenes/cierre-del-dia-672.webp 672w, landing/imagenes/cierre-del-dia.webp 1536w"
+               sizes="(max-width: 600px) 94vw, (max-width: 760px) 544px, (max-width: 1224px) 40vw, 470px" width="1536" height="1024"
+               decoding="async" alt="Paso 8. Cierra el día con claridad.">
+          <figure class="receipt" aria-labelledby="cierre-title">
+            <div class="receipt-heading">
+              <span class="tag-simulado">Simulado</span>
+              <h2 id="cierre-title">Cierre del día</h2>
+              <p>Ejemplo de una tienda · Importes en MXN</p>
+            </div>
+            <details>
+              <summary>
+                <span class="receipt-label">
+                  Efectivo recibido
+                  <small class="receipt-action">
+                    <span class="receipt-action-open">Ver desglose</span>
+                    <span class="receipt-action-close">Ocultar desglose</span>
+                  </small>
+                </span>
+                <strong class="receipt-amount">$342.50</strong>
+              </summary>
+              <p class="receipt-detail">$317.50 en ventas y $25.00 de un abono en efectivo.</p>
+            </details>
+            <details>
+              <summary>
+                <span class="receipt-label">
+                  CoDi confirmado
+                  <small class="receipt-action">
+                    <span class="receipt-action-open">Ver desglose</span>
+                    <span class="receipt-action-close">Ocultar desglose</span>
+                  </small>
+                </span>
+                <strong class="receipt-amount">$177.50</strong>
+              </summary>
+              <p class="receipt-detail">Caja 1 cobró $120.00 y Caja 2 cobró $57.50. Ambos pagos se confirmaron en la misma cuenta de la tienda.</p>
+            </details>
+            <details>
+              <summary>
+                <span class="receipt-label receipt-fiado">
+                  Fiado por cobrar
+                  <small class="receipt-action">
+                    <span class="receipt-action-open">Ver desglose</span>
+                    <span class="receipt-action-close">Ocultar desglose</span>
+                  </small>
+                </span>
+                <strong class="receipt-amount receipt-fiado">$75.00</strong>
+              </summary>
+              <p class="receipt-detail">De un fiado de $100.00 ya se abonaron $25.00. Quedan $75.00 pendientes.</p>
+            </details>
+            <p class="receipt-total"><span>Total recibido</span><strong class="receipt-amount">$520.00</strong></p>
+            <figcaption class="receipt-caption">El total recibido suma el efectivo y el CoDi confirmado.</figcaption>
+          </figure>
+        </div>
       </div>
     </section>
 
@@ -595,16 +618,31 @@
         <p class="section-lede">Revisa cuánto entró por cada medio, cuánto queda por cobrar y quién atendió cada venta.</p>
         <div class="cards">
           <div class="card">
+            <img class="icono-pago" src="landing/imagenes/icono-efectivo.webp" width="300" height="300" loading="lazy" decoding="async" alt="">
             <h3>Efectivo</h3>
             <p>Registra lo que recibiste, calcula el cambio y guarda el comprobante.</p>
+            <img class="ilustracion" src="landing/imagenes/cobra-en-efectivo.webp"
+                 srcset="landing/imagenes/cobra-en-efectivo-672.webp 672w, landing/imagenes/cobra-en-efectivo.webp 1536w"
+                 sizes="(max-width: 720px) 94vw, (max-width: 1224px) 30vw, 366px" width="1536" height="1024"
+                 loading="lazy" decoding="async" alt="Paso 2. Cobra en efectivo.">
           </div>
           <div class="card">
+            <img class="icono-pago" src="landing/imagenes/icono-codi.webp" width="300" height="300" loading="lazy" decoding="async" alt="">
             <h3>CoDi</h3>
             <p>Muestra el QR de la venta y espera la confirmación del pago. Abarpay no agrega un recargo por transacción; las condiciones del proveedor se confirman antes del piloto.</p>
+            <img class="ilustracion" src="landing/imagenes/confirma-el-pago-codi.webp"
+                 srcset="landing/imagenes/confirma-el-pago-codi-672.webp 672w, landing/imagenes/confirma-el-pago-codi.webp 1536w"
+                 sizes="(max-width: 720px) 94vw, (max-width: 1224px) 30vw, 366px" width="1536" height="1024"
+                 loading="lazy" decoding="async" alt="Paso 3. Confirma el pago CoDi. Piloto en validación.">
           </div>
           <div class="card">
+            <img class="icono-pago" src="landing/imagenes/icono-fiado.webp" width="300" height="300" loading="lazy" decoding="async" alt="">
             <h3>Fiado</h3>
             <p>Anota lo que te deben y registra cada abono para ver el saldo pendiente.</p>
+            <img class="ilustracion" src="landing/imagenes/fiado-y-abonos.webp"
+                 srcset="landing/imagenes/fiado-y-abonos-672.webp 672w, landing/imagenes/fiado-y-abonos.webp 1536w"
+                 sizes="(max-width: 720px) 94vw, (max-width: 1224px) 30vw, 366px" width="1536" height="1024"
+                 loading="lazy" decoding="async" alt="Paso 4. Anota el fiado y los abonos.">
           </div>
         </div>
       </div>
@@ -615,6 +653,10 @@
       <div class="wrap">
         <h2 id="s2" class="section-title">La caja sigue cuando la señal no.</h2>
         <p class="section-lede">Cobra en efectivo, calcula el cambio y entrega un comprobante con una referencia estable aunque no haya internet. El teléfono conserva la venta y el movimiento de existencia. Al reconectar, envía la operación una sola vez y muestra si quedó pendiente, sincronizada o necesita atención.</p>
+        <img class="ilustracion ilustracion-seccion" src="landing/imagenes/ventas-sin-senal.webp"
+             srcset="landing/imagenes/ventas-sin-senal-672.webp 672w, landing/imagenes/ventas-sin-senal.webp 1536w"
+             sizes="(max-width: 940px) 94vw, 864px" width="1536" height="1024"
+             loading="lazy" decoding="async" alt="Paso 5. Sigue cobrando sin señal. Ventas en efectivo.">
         <p class="note">CoDi, fiado, invitaciones y cambios de cuenta necesitan conexión. Abarpay muestra qué se puede terminar en el teléfono y qué falta del servidor.</p>
       </div>
     </section>
@@ -624,6 +666,10 @@
       <div class="wrap">
         <h2 id="s3" class="section-title">El QR es el inicio. La confirmación es la que cuenta.</h2>
         <p class="section-lede">Abarpay crea el cobro CoDi para la cuenta activa de tu tienda. El pago se marca como confirmado cuando el servidor verifica la transacción. Una captura de pantalla no cambia el estado.</p>
+        <img class="ilustracion ilustracion-seccion" src="landing/imagenes/confirma-el-pago-codi.webp"
+             srcset="landing/imagenes/confirma-el-pago-codi-672.webp 672w, landing/imagenes/confirma-el-pago-codi.webp 1536w"
+             sizes="(max-width: 940px) 94vw, 864px" width="1536" height="1024"
+             loading="lazy" decoding="async" alt="Paso 3. Confirma el pago CoDi. Piloto en validación.">
         <ol class="steps">
           <li><span class="num" aria-hidden="true">1</span><span>Registra la cuenta receptora y espera su activación.</span></li>
           <li><span class="num" aria-hidden="true">2</span><span>Genera el QR desde la venta.</span></li>
@@ -638,6 +684,10 @@
       <div class="wrap">
         <h2 id="s4" class="section-title">Lo que te deben, con nombre y con historial.</h2>
         <p class="section-lede">Registra una venta fiada con el cliente correcto. Consulta el saldo, registra un abono parcial o liquida la deuda. Cada movimiento conserva fecha, responsable y nota. El fiado se confirma con conexión para no duplicar una deuda desde dos teléfonos.</p>
+        <img class="ilustracion ilustracion-seccion" src="landing/imagenes/fiado-y-abonos.webp"
+             srcset="landing/imagenes/fiado-y-abonos-672.webp 672w, landing/imagenes/fiado-y-abonos.webp 1536w"
+             sizes="(max-width: 940px) 94vw, 864px" width="1536" height="1024"
+             loading="lazy" decoding="async" alt="Paso 4. Anota el fiado y los abonos.">
         <p class="note">La demostración usa nombres ficticios con una etiqueta visible <span class="tag-simulado">Simulado</span>. Esta página no muestra deudas de personas reales.</p>
       </div>
     </section>
@@ -646,6 +696,10 @@
       <div class="wrap">
         <h2 id="s-equipo" class="section-title">Cada quien cobra con su acceso.</h2>
         <p class="section-lede">Tú decides quién puede cobrar. Cada venta queda a nombre de quien la atendió. En el flujo de equipo que se valida para el piloto, los pagos con CoDi van a la cuenta bancaria activa de tu tienda.</p>
+        <img class="ilustracion ilustracion-seccion" src="landing/imagenes/acceso-del-equipo.webp"
+             srcset="landing/imagenes/acceso-del-equipo-672.webp 672w, landing/imagenes/acceso-del-equipo.webp 1536w"
+             sizes="(max-width: 940px) 94vw, 864px" width="1536" height="1024"
+             loading="lazy" decoding="async" alt="Paso 6. Dale acceso a tu equipo. Piloto en validación.">
       </div>
     </section>
 
@@ -654,6 +708,10 @@
       <div class="wrap">
         <h2 id="s5" class="section-title">Sabe qué falta y qué sigue.</h2>
         <p class="section-lede">Las existencias bajas se convierten en una lista de trabajo: revisar el producto, armar el pedido, recibir la mercancía y publicar la entrada cuando esté aprobada.</p>
+        <img class="ilustracion ilustracion-seccion" src="landing/imagenes/prepara-la-reposicion.webp"
+             srcset="landing/imagenes/prepara-la-reposicion-672.webp 672w, landing/imagenes/prepara-la-reposicion.webp 1536w"
+             sizes="(max-width: 940px) 94vw, 864px" width="1536" height="1024"
+             loading="lazy" decoding="async" alt="Paso 7. Prepara la reposición. En preparación.">
         <p><span class="status-draft">Estamos preparando esta función</span></p>
         <p><a class="btn btn-secondary" href="/empezar?interes=reposicion" data-cta="interes-piloto-reposicion">Me interesa el piloto</a></p>
       </div>

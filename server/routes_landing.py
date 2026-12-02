@@ -46,6 +46,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from .db import connect, write_transaction
 
@@ -431,6 +432,11 @@ def _save_interest_pg(request: Request, *, interest_id: str, interest: str, utms
 
 
 def register(app: Any, *, postgres: bool = False) -> None:
+    app.mount(
+        "/landing/imagenes",
+        StaticFiles(directory=STATIC_DIR / "landing" / "imagenes"),
+        name="landing-images",
+    )
     api = APIRouter(prefix="/api/landing")
     app.state.landing_interest_attempts = {}
 

@@ -23,6 +23,21 @@ def test_landing_has_no_fake_consent_dead_export_or_unverified_fee_claim(client)
     assert "Un registro anónimo de interés tampoco es consentimiento" in page.text
 
 
+def test_landing_serves_all_illustrations_and_responsive_variants(client):
+    page = client.get("/")
+    illustrations = re.findall(r'<img\b[^>]*>', page.text)
+    assert len(illustrations) == 13
+    sources = re.findall(r'<img\b[^>]*\bsrc="(landing/imagenes/[\w-]+\.webp)"', page.text)
+    assert len(sources) == len(illustrations)
+    assert len(set(sources)) == 11
+    variants = re.findall(r'(landing/imagenes/[\w-]+\.webp) \d+w', page.text)
+    for path in set(sources + variants):
+        response = client.get("/" + path)
+        assert response.status_code == 200, path
+        assert response.headers["content-type"] == "image/webp", path
+        assert response.content[8:12] == b"WEBP", path
+
+
 def test_entrar_does_not_display_a_decorative_auth_code(client):
     page = client.get("/entrar")
     assert page.status_code == 200
