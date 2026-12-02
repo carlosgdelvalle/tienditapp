@@ -408,7 +408,7 @@ def _set_session_cookie(
 
 
 def _require_staff(
-    request: Request, store: PlatformAuth, roles: set[str] | None = None
+    request: Request, store: PlatformAuth, roles: set[str] | None = None, *, allow_rotation: bool = False
 ) -> Staff:
     staff = store.session_staff(request.cookies.get(COOKIE_NAME))
     if staff is None:
@@ -416,6 +416,8 @@ def _require_staff(
             status_code=401,
             detail="Inicia sesión con tu cuenta del equipo Abarpay.",
         )
+    if staff.must_change_password and not allow_rotation:
+        raise HTTPException(403, "Cambia tu contraseña para continuar.")
     if roles is not None and staff.role not in roles:
         raise HTTPException(
             status_code=403,
@@ -513,7 +515,7 @@ def register(app: Any) -> None:
 
     @api.post("/auth/password")
     def auth_password(body: PasswordIn, request: Request) -> JSONResponse:
-        staff = _require_staff(request, store)
+        staff = _require_staff(request, store, allow_rotation=True)
         token = request.cookies.get(COOKIE_NAME)
         try:
             store.change_password(
@@ -581,6 +583,15 @@ def register(app: Any) -> None:
         _set_session_cookie(payload, request, session)
         return payload
 
+    @api.delete("/team/{staff_id}/invites")
+    def team_cancel_invites(staff_id: str, request: Request) -> JSONResponse:
+        actor = _require_staff(request, store, set(SUPER_ROLES))
+        try:
+            canceled = store.cancel_invites(staff_id, actor=actor)
+        except PlatformAuthError as error:
+            raise auth_error(error) from error
+        return JSONResponse({"canceled": canceled}, headers={"Cache-Control": "no-store"})
+
     @api.patch("/team/{staff_id}")
     def team_patch(
         staff_id: str, body: StaffPatchIn, request: Request
@@ -596,8 +607,6 @@ def register(app: Any) -> None:
 
     def management_reader(request: Request):
         staff = _require_staff(request, store, set(SUPER_ROLES) | {"operations"})
-        if staff.must_change_password:
-            raise HTTPException(403, "Cambia tu contraseña para continuar.")
         pool = getattr(request.app.state, "pool", None)
         if pool is None:
             raise HTTPException(404, "Management requiere PostgreSQL.")
@@ -638,7 +647,8 @@ def register(app: Any) -> None:
         return JSONResponse(content={
             "items": items,
             "hasMore": len(rows) > 50,
-            "canProvision": request.app.state.private_owner_enrollment and staff.role in SUPER_ROLES and not staff.must_change_password,
+            "canProvision": request.app.state.private_owner_enrollment and staff.role in SUPER_ROLES,
+            "canReadAudit": staff.role in SUPER_ROLES,
         }, headers={"Cache-Control": "no-store"})
 
     @api.get("/management/tenants/{tenant_id}/support")
@@ -667,8 +677,6 @@ def register(app: Any) -> None:
 
     def management_write(request: Request):
         staff = _require_staff(request, store, set(SUPER_ROLES))
-        if staff.must_change_password:
-            raise HTTPException(403, "Cambia tu contraseña para continuar.")
         base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
         if request.headers.get("origin") != base.rstrip("/"):
             raise HTTPException(403, "Abre Management desde la consola Abarpay.")

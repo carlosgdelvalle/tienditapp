@@ -30,6 +30,13 @@ def login(client: TestClient, email: str = OWNER_EMAIL, password: str = OWNER_PA
     )
 
 
+def rotate(client: TestClient):
+    response = client.post("/api/platform/auth/password", json={
+        "currentPassword": OWNER_PASSWORD, "newPassword": secrets.token_urlsafe(24),
+    })
+    assert response.status_code == 200, response.text
+
+
 def invite(client: TestClient, email: str, role: str, name: str = "Persona"):
     response = client.post(
         "/api/platform/team/invites",
@@ -58,6 +65,11 @@ def test_owner_login_sees_every_section_and_team(platform):
     assert staff["role"] == "owner"
     assert staff["mustChangePassword"] is True
 
+    for path in ("salud", "crecimiento", "ingresos", "datos", "team", "management/tenants",
+                 "management/tenants/00000000-0000-0000-0000-000000000000/audit"):
+        assert owner.get("/api/platform/" + path).status_code == 403
+    assert owner.delete("/api/platform/team/anything/invites").status_code == 403
+    rotate(owner)
     for section in ("salud", "crecimiento", "ingresos", "datos"):
         assert owner.get("/api/platform/" + section).status_code == 200
     team = owner.get("/api/platform/team")
@@ -79,6 +91,7 @@ def test_wrong_password_is_throttled(platform):
 def test_invitation_grants_only_its_section(platform):
     app, owner = platform
     assert login(owner).status_code == 200
+    rotate(owner)
     token = invite(owner, "maria@abarpay.app", "marketing", "María")
 
     preview = TestClient(app).get("/api/platform/team/invites/" + token)
@@ -102,6 +115,7 @@ def test_invitation_grants_only_its_section(platform):
 def test_deactivating_staff_revokes_the_session(platform):
     app, owner = platform
     assert login(owner).status_code == 200
+    rotate(owner)
     token = invite(owner, "operaciones@abarpay.app", "operations")
     operations, accepted = accept(app, token)
     assert accepted.status_code == 200
@@ -135,6 +149,7 @@ def test_password_change_clears_the_temporary_password(platform):
 def test_only_the_owner_can_grant_admin(platform):
     app, owner = platform
     assert login(owner).status_code == 200
+    rotate(owner)
     assert (
         owner.post(
             "/api/platform/team/invites",
@@ -184,3 +199,22 @@ def test_first_owner_setup_requires_the_open_window(settings, fake_pey, monkeypa
         assert again.status_code == 409
         assert client.get("/api/platform/auth/me").json()["setupOpen"] is False
 
+
+
+def test_offboarding_and_explicit_invite_cancellation(platform):
+    app, owner = platform
+    assert login(owner).status_code == 200
+    rotate(owner)
+    for email, explicit in (("cancel@example.test", True), ("disabled@example.test", False)):
+        token = invite(owner, email, "operations")
+        staff = next(row for row in owner.get("/api/platform/team").json()["items"] if row["email"] == email)
+        path = "/api/platform/team/" + staff["id"]
+        if explicit:
+            assert owner.delete(path + "/invites").json() == {"canceled": True}
+            assert owner.delete(path + "/invites").json() == {"canceled": False}
+        else:
+            assert owner.patch(path, json={"active": False}).status_code == 200
+        assert accept(app, token)[1].status_code == 410
+        assert owner.patch(path, json={"active": True}).status_code == 409
+    staff_id = owner.get("/api/platform/auth/me").json()["staff"]["id"]
+    assert owner.patch("/api/platform/team/" + staff_id, json={"role": "operations"}).status_code == 400

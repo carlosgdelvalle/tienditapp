@@ -419,8 +419,10 @@
         state.activeId = visibleSections()[0].id;
       }
       buildTabs();
-      render();
-      if (staff.mustChangePassword) openPasswordModal(true);
+      if (staff.mustChangePassword) {
+        $("panel").replaceChildren();
+        openPasswordModal(true);
+      } else render();
     }
 
     function visibleSections() {
@@ -602,7 +604,10 @@
               : '<span class="pill off">Sin acceso</span>';
           var isSelf = state.staff && person.id === state.staff.id;
           var controls = "";
-          if (!isSelf) {
+          const protectedAccount = SUPER_ROLES.includes(person.role) && state.staff.role !== "owner";
+          if (person.pendingInvite && !protectedAccount) {
+            controls = '<button type="button" data-cancel-invite="' + esc(person.id) + '">Cancelar invitación</button>';
+          } else if (!isSelf && !protectedAccount) {
             controls = '<select data-role="1" data-id="' + esc(person.id) + '" aria-label="Rol de ' +
               esc(person.name) + '">' + roleOptions(person.role, state.staff.role) + "</select> " +
               '<button type="button" data-toggle="' + (person.active ? "0" : "1") + '" data-id="' +
@@ -676,6 +681,18 @@
       }
     }
 
+    async function cancelStaffInvite(button) {
+      button.disabled = true;
+      try {
+        await api("/api/platform/team/" + encodeURIComponent(button.dataset.cancelInvite) + "/invites", {method: "DELETE"});
+        if (state.activeId === "equipo") await renderTeam();
+      } catch (error) {
+        if (state.activeId === "equipo") setStatus("team-status", error.message, "error");
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     async function patchStaff(staffId, body) {
       setStatus("team-status", "Guardando…");
       try {
@@ -714,7 +731,7 @@
             (canProvision && item.status === "active" && !item.ownerEnrolled ?
                '<button type="button" data-enroll-owner="' + esc(item.id) + '">Emitir código privado</button> ' +
               '<button type="button" data-revoke-owner="' + esc(item.id) + '">Revocar código pendiente</button> ' : '') +
-            (canProvision ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
+            (view === "management" && data.canReadAudit ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
             '</li>').join('') +
           '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
           (offset ? '<button id="merchants-prev">Anterior</button> ' : '') +
@@ -954,11 +971,8 @@
             newPassword: $("password-new").value
           }
         });
-        state.staff = result.staff;
         closePasswordModal();
-        $("who").innerHTML = "Sesión de <strong>" + esc(state.staff.name) + "</strong> · " +
-          esc(state.staff.roleLabel);
-        setStatus("team-status", "Contraseña actualizada.", "ok");
+        enterApp(result.staff);
       } catch (error) {
         setStatus("password-status", error.message, "error");
       }
@@ -979,6 +993,7 @@
     });
     $("panel").addEventListener("click", function (event) {
       var target = event.target;
+      if (target.matches("button[data-cancel-invite]")) cancelStaffInvite(target);
       if (target.matches("button[data-toggle]")) {
         patchStaff(target.dataset.id, { active: target.dataset.toggle === "1" });
       }
