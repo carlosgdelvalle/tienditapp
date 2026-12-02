@@ -3,23 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Consola de administración de Abarpay para ventas, catálogo, inventario, fiado, gastos y equipo de tu tienda.">
-<title>Mi tienda · Abarpay</title>
+<meta name="description" content="Consola de administración de Abarpay para ventas, catálogo, inventario, fiado, gastos y equipo de tu negocio.">
+<title>Mi negocio · Abarpay</title>
 <style>
   :root {
     color-scheme: light;
-    --ink: #17202b;
-    --soft: #5b6775;
-    --brand: #0b6e4f;
-    --brand-dark: #085239;
-    --line: #dce3e8;
+    --ink: #241d35;
+    --soft: #655e74;
+    --brand: #5c26ad;
+    --brand-dark: #48208b;
+    --line: #e7e3ee;
     --surface: #fff;
-    --sidebar: #162332;
-    --sidebar-active: #2d4054;
+    --sidebar: #fff;
+    --sidebar-active: #eee7fc;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; font: .95rem/1.5 system-ui, sans-serif; background: #f4f6f8; color: var(--ink); }
+  body { margin: 0; font: .95rem/1.5 system-ui, sans-serif; background: #f7f6fa; color: var(--ink); }
   header { background: var(--surface); border-bottom: 1px solid var(--line); }
   .container { max-width: 70rem; margin-inline: auto; padding: 1.25rem clamp(1rem, 3vw, 2rem); }
   .header-inner, .store-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem; }
@@ -43,28 +43,93 @@
   input, select, button { font: inherit; min-height: 2.45rem; border-radius: .45rem; }
   input, select { width: 100%; padding: .45rem .6rem; border: 1px solid #8996a3; background: white; color: var(--ink); }
   button { justify-self: start; border: 1px solid var(--brand); padding: .42rem .8rem; background: var(--brand); color: white; font-size: .88rem; font-weight: 700; cursor: pointer; }
-  button:disabled { cursor: wait; background: #52655c; border-color: #52655c; }
+  button:disabled { cursor: wait; background: #615a6b; border-color: #615a6b; }
   :focus-visible { outline: 3px solid #285fba; outline-offset: 3px; }
   code { overflow-wrap: anywhere; }
   img { max-width: 100%; height: auto; }
   .secondary { background: white; color: var(--brand-dark); }
   .muted { color: var(--soft); }
   .status { margin: 0; overflow-wrap: anywhere; font-size: .88rem; }
-  .status:not(:empty) { padding: .5rem .65rem; background: #edf5f0; border-radius: .4rem; }
+  .status:not(:empty) { padding: .5rem .65rem; background: #f2eef8; border-radius: .4rem; }
   .status.error:not(:empty) { background: #fff1ee; }
   .error { color: #8e251d; }
   .receipt { border-top: 1px solid var(--line); margin-top: .85rem; padding-top: .85rem; overflow-wrap: anywhere; }
-  .code { display: block; width: fit-content; padding: .25rem .65rem; border-radius: .35rem; background: #edf5f0; font-size: 1.35rem; letter-spacing: .13em; }
+  .code { display: block; width: fit-content; padding: .25rem .65rem; border-radius: .35rem; background: #f2eef8; font-size: 1.35rem; letter-spacing: .13em; }
   .store-nav, .nav-primary, .nav-group { display: grid; gap: .35rem; }
   .store-nav { margin: 0 0 1.15rem; }
   .store-nav a { display: block; min-height: 2.75rem; padding: .55rem .7rem; border-radius: .4rem; color: var(--brand-dark); font-weight: 700; text-decoration: none; overflow-wrap: anywhere; }
   .store-nav a[aria-current="page"] { background: var(--brand); color: white; }
-  .store-nav a:hover:not([aria-current]) { background: #e6efeb; }
+  .store-nav a:hover:not([aria-current]) { background: #f1edf8; }
   .nav-group summary { cursor: pointer; padding: .55rem .7rem; font-weight: 750; }
   #store-menu { display: none; }
-  .collected { background: #e8f6ee; border-color: #c1dfce; }
-  .collected-total { display: block; font-size: clamp(1.8rem, 5vw, 2.75rem); overflow-wrap: anywhere; }
-  .collected p { margin-block: .45rem; }
+  /* El comprobante ilustra el total recibido; las cifras son texto independiente. */
+  .brand-name { font-size: 1.8rem; line-height: 1; letter-spacing: -.065em; color: var(--ink); }
+  .brand-name span { color: var(--brand); }
+  .nav-label, .nav-group summary { color: var(--soft); font-size: .76rem; font-weight: 700; }
+  .nav-label { padding: .15rem .75rem; }
+  .daily-heading, .recent-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .25rem 1rem; }
+  .daily-heading h2 { margin: 0; font-size: clamp(1.75rem, 3.3vw, 2.75rem); letter-spacing: -.05em; }
+  .daily-heading p { margin: 0; }
+  #view-inicio { grid-template-areas: "heading" "collected" "side" "recent"; }
+  #view-inicio > * { min-width: 0; }
+  .daily-heading { grid-area: heading; }
+  .daily-side { grid-area: side; display: grid; gap: 1rem; min-width: 0; }
+  .daily-recent { grid-area: recent; }
+  .daily-attention { box-shadow: inset 3px 0 #dda04b; }
+  .collected {
+    grid-area: collected; position: relative; isolation: isolate; overflow: hidden;
+    background: radial-gradient(ellipse at 85% 55%, #9e6ded, transparent 62%), linear-gradient(112deg, #331270, #52239b 58%, #784ab7);
+    color: white; border: 0; border-radius: .95rem; padding: clamp(1rem, 2.5vw, 2rem);
+  }
+  .collected::before {
+    content: ""; position: absolute; inset: 0 0 0 30%; z-index: -1; pointer-events: none;
+    background: repeating-radial-gradient(ellipse at 95% 143%, transparent 0 19px, #d5bfff44 20px, transparent 21px 28px);
+    mask-image: linear-gradient(to right, transparent, black 50%);
+  }
+  .collected h3 { margin: 0 0 .25rem; font-weight: 650; }
+  .collected .status:not(:empty) { color: var(--ink); margin-top: .6rem; }
+  .collected #overview-metrics { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, .8fr); align-items: center; gap: 1rem; }
+  .collected-total { display: block; font-size: clamp(2.4rem, 5.5vw, 5rem); line-height: 1.1; letter-spacing: -.055em; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .collected-total .fraction { font-size: .65em; font-weight: 550; color: #eee6ff; }
+  .daily-breakdown { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; width: fit-content; max-width: 100%; margin: 1rem 0 0; padding-top: .65rem; border-top: 1px solid #ffffff60; }
+  .daily-breakdown dt { font-size: .8rem; color: #eee6ff; }
+  .daily-breakdown dd { margin: .12rem 0 0; font-size: 1.1rem; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .daily-breakdown > div { min-width: 0; }
+  .daily-credit .daily-breakdown { border: 0; margin: 0; padding: 0; }
+  .daily-credit dt { color: var(--soft); }
+  .receipt-art { display: grid; justify-items: center; align-content: center; min-width: 0; }
+  .receipt-art svg { grid-area: 1 / 1; width: min(100%, 18rem); height: auto; }
+  .receipt-art button { grid-area: 1 / 1; align-self: end; justify-self: end; color: white; background: #361366; border-color: #c4a4ef; min-height: 2.75rem; font-size: .75rem; padding: .25rem .6rem; }
+  .receipt-art[data-empty] #folio-seal { visibility: hidden; }
+  .collected :focus-visible { outline-color: white; }
+  @keyframes receipt-front { from { transform: translate(-8px, 17px) rotate(-4deg); } 72% { transform: translate(1px, -2px); } to { transform: none; } }
+  @keyframes receipt-back { from { transform: translate(-24px, 11px) rotate(-9deg); } to { transform: none; } }
+  @keyframes receipt-middle { from { transform: translate(-11px, 7px) rotate(-5deg); } to { transform: none; } }
+  @keyframes receipt-seal { 0%, 30% { transform: translate(11px, -17px) scale(.88); } 66% { transform: translate(-1px, 1px) scale(1.02); } to { transform: none; } }
+  @media (prefers-reduced-motion: no-preference) {
+    #folio-front { transform-origin: 60px 140px; animation: receipt-front .74s ease-out both; }
+    #folio-back { transform-origin: 48px 135px; animation: receipt-back .87s ease-out both; }
+    #folio-middle { transform-origin: 48px 135px; animation: receipt-middle .76s ease-out both; }
+    #folio-seal { animation: receipt-seal .94s ease-out both; }
+  }
+  @media (prefers-reduced-motion: reduce) { #replay-receipt { display: none; } }
+  .recent-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  .recent-table :is(th, td) { text-align: left; border-bottom: 1px solid var(--line); padding: .65rem .3rem; vertical-align: top; overflow-wrap: anywhere; }
+  .recent-table th { color: var(--soft); font-size: .8rem; }
+  .recent-table :is(th, td):last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  .recent-table a { color: var(--brand-dark); }
+  .recent-table .sale-state { background: #f1eef6; color: #51495e; border-radius: .35rem; padding: .14rem .38rem; box-decoration-break: clone; }
+  .recent-table .confirmed { background: #e3f3e9; color: #205c47; }
+  .recent-table .review { background: #fff0d7; color: #77460a; }
+  .recent-heading h2 { margin: 0; }
+  .recent-heading .secondary, .daily-heading .secondary { font-size: .8rem; }
+  .daily-recent > .muted { font-size: .85rem; }
+  #recent-filter[aria-pressed="true"] { color: white; background: var(--brand); }
+  .attention-group .records { margin: .25rem 0; }
+  .attention-group .records li { padding: .15rem 0; }
+  .attention-group .records small { font-size: .76rem; }
+  .attention-group .records a { text-underline-offset: .15em; }
+  a { color: var(--brand-dark); }
   .attention-group + .attention-group { border-top: 1px solid var(--line); padding-top: .65rem; }
   .attention-group h3 { margin-block: .7rem .4rem; }
   .attention-group a, .records a { color: var(--brand-dark); }
@@ -87,47 +152,62 @@
   .choice input { width: 1.1rem; height: 1.1rem; min-height: 0; accent-color: var(--brand); }
 
   /* Authenticated desktop: administration shell, not a mobile tab layout. */
-  body.authenticated header { position: fixed; inset: 0 auto auto 0; min-height: 6.4rem; z-index: 20; width: 15rem; background: var(--sidebar); border: 0; }
+  body.authenticated header { position: fixed; inset: 0 auto auto 0; min-height: 6.4rem; z-index: 20; width: 15rem; background: var(--sidebar); border: 0; border-right: 1px solid var(--line); }
   body.authenticated header .container { padding: 1.4rem 1rem; }
-  body.authenticated .admin-brand { flex-direction: column; align-items: flex-start; gap: .25rem; color: white; }
-  body.authenticated .brand-subtitle { color: #a9b8c7; }
-  body.authenticated .store-nav { position: fixed; inset: 6.4rem auto 0 0; z-index: 19; width: 15rem; margin: 0; padding: .75rem; background: var(--sidebar); overflow-y: auto; align-content: start; }
-  body.authenticated .nav-group summary { color: #d5dee7; }
-  body.authenticated .store-nav a { color: #d5dee7; padding: .65rem .75rem; }
-  body.authenticated .store-nav a[aria-current="page"] { background: var(--sidebar-active); color: white; box-shadow: inset 3px 0 #62c49c; }
-  body.authenticated .store-nav a:hover:not([aria-current]) { background: #223345; }
+  body.authenticated .admin-brand { flex-direction: column; align-items: flex-start; gap: .25rem; color: var(--ink); }
+  body.authenticated .brand-subtitle { color: var(--soft); }
+  body.authenticated .store-nav { position: fixed; inset: 6.4rem auto 0 0; z-index: 19; width: 15rem; margin: 0; padding: .75rem; background: var(--sidebar); overflow-y: auto; align-content: start; border-right: 1px solid var(--line); }
+  body.authenticated .nav-group summary { color: var(--ink); }
+  body.authenticated .store-nav a { color: var(--ink); padding: .45rem .75rem; }
+  body.authenticated .store-nav a[aria-current="page"] { background: var(--sidebar-active); color: var(--brand-dark); box-shadow: inset 3px 0 var(--brand); }
+  body.authenticated .store-nav a:hover:not([aria-current]) { background: #f4f0fa; }
   body.authenticated #main-content { max-width: none; margin-left: 15rem; padding: 1.5rem clamp(1.25rem, 2.5vw, 2.25rem); }
   @media (min-width: 60rem) {
-    body.authenticated #view-inicio { grid-template-columns: minmax(0, 1.35fr) minmax(19rem, 1fr); align-items: start; }
-    #view-inicio > article { grid-column: 1 / -1; }
+    body.authenticated #view-inicio {
+      grid-template-columns: minmax(0, 1.4fr) minmax(15rem, .8fr);
+      grid-template-areas: "heading heading" "collected collected" "recent side";
+      align-items: start;
+    }
   }
   @media (max-width: 56rem) {
     body.authenticated header { position: static; width: auto; min-height: 0; background: var(--surface); border-bottom: 1px solid var(--line); }
     body.authenticated header .container { padding: .85rem 1rem; }
     body.authenticated .admin-brand { flex-direction: row; align-items: baseline; color: var(--brand-dark); }
     body.authenticated .brand-subtitle { color: var(--soft); }
-    body.authenticated .store-nav { position: static; width: auto; margin: 0 0 1rem; padding: 0; background: transparent; overflow: visible; }
+    body.authenticated .store-nav { position: static; width: auto; margin: 0 0 1rem; padding: 0; background: transparent; overflow: visible; border: 0; }
     #store-menu { display: block; }
+    .nav-label { display: none; }
     .nav-primary { display: flex; flex-wrap: wrap; align-items: start; }
     #nav-groups:not(.expanded) { display: none; }
     body.authenticated .nav-group summary { color: var(--ink); }
     body.authenticated .store-nav a { color: var(--brand-dark); padding: .45rem .65rem; }
-    body.authenticated .store-nav a[aria-current="page"] { background: var(--brand); box-shadow: none; }
+    body.authenticated .store-nav a[aria-current="page"] { background: var(--brand); color: white; box-shadow: none; }
     body.authenticated #main-content { margin-left: 0; padding: 1rem; }
   }
   @media (max-width: 40rem) {
-    .store-actions { align-items: stretch; width: 100%; }
-    .store-picker, .store-picker select { width: 100%; }
+    .store-heading { gap: .4rem; margin-bottom: .55rem; }
+    .store-heading:has(#store-picker:not([hidden])) .store-title {
+      position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+    }
+    .store-actions { align-items: end; max-width: 100%; min-width: 0; }
+    .store-picker { flex: 1 1 9rem; min-width: 0; }
+    .store-actions #store-select { min-width: 0; max-width: 100%; }
+    .collected #overview-metrics { grid-template-columns: minmax(0, 1fr) minmax(4.5rem, 30%); gap: .4rem; }
+    .collected-total { font-size: clamp(1.8rem, 8vw, 2.6rem); }
+    .receipt-art button { grid-area: auto; justify-self: center; }
+    .recent-table { font-size: .82rem; table-layout: fixed; }
+    .recent-table :is(th, td) { padding-inline: .12rem; }
+    .store-picker select { width: 100%; }
     .record-title { row-gap: .2rem; }
     section, article { padding: .9rem; }
   }
 </style>
 </head>
 <body>
-<header><div class="container header-inner"><button type="button" class="secondary skip-content" id="skip-content">Saltar al contenido</button><a class="admin-brand" href="/console#/inicio"><span>Abarpay</span><span class="brand-subtitle">Consola de administración</span></a></div></header>
+<header><div class="container header-inner"><button type="button" class="secondary skip-content" id="skip-content">Saltar al contenido</button><a class="admin-brand" href="/console#/inicio"><span class="brand-name">Abar<span>pay</span></span><span class="brand-subtitle">Consola de administración</span></a></div></header>
 <main class="container" id="main-content" tabindex="-1">
   <section id="login" aria-labelledby="login-title">
-    <h1 id="login-title">Entrar a mi tienda</h1>
+    <h1 id="login-title">Entrar a mi negocio</h1>
     <ol>
       <li>En la app Abarpay, abre <strong>Consola</strong>.</li>
       <li>Toca <strong>Escanear código QR</strong> y apunta a esta pantalla.</li>
@@ -139,7 +219,7 @@
     </div>
     <p class="status empty-space" id="login-status" role="status"></p>
     <div id="challenge" hidden>
-      <img id="owner-qr" width="224" height="224" alt="Código QR para abrir tu tienda con la app Abarpay" hidden>
+      <img id="owner-qr" width="224" height="224" alt="Código QR para abrir tu negocio con la app Abarpay" hidden>
       <p>Código para comprobar el acceso en tu teléfono</p>
       <output class="code" id="matching-code"></output>
     </div>
@@ -153,32 +233,33 @@
       </div>
       <div class="store-actions">
         <label class="store-picker" id="store-picker" hidden>
-          <span>Tienda</span>
-          <select id="store-select" aria-label="Cambiar de tienda"></select>
+          <span>Negocio</span>
+          <select id="store-select" aria-label="Cambiar de negocio"></select>
         </label>
         <button type="button" id="logout" class="secondary">Cerrar sesión</button>
       </div>
     </div>
     <p class="status empty-space" id="session-status" role="status"></p>
-    <nav class="store-nav" aria-label="Mi tienda">
+    <nav class="store-nav" aria-label="Mi negocio">
       <div class="nav-primary">
-        <a href="#/inicio" data-view="inicio">Inicio</a>
-        <a href="#/ventas" data-view="ventas">Historial de ventas</a>
-        <button type="button" class="secondary" id="store-menu" aria-controls="nav-groups" aria-expanded="false">Más opciones</button>
+        <span class="nav-label">Seguimiento</span>
+        <a href="#/inicio" data-view="inicio">Hoy</a>
+        <a href="#/ventas" data-view="ventas">Ventas</a>
+        <button type="button" class="secondary" id="store-menu" aria-controls="nav-groups" aria-expanded="false">Menú</button>
       </div>
       <div id="nav-groups">
+        <a href="#/cierre" data-view="cierre">Cierre histórico</a>
+        <a href="#/gastos" data-view="gastos">Gastos</a>
+        <a href="#/fiado" data-view="fiado">Fiado</a>
         <details class="nav-group" open>
           <summary>Operación</summary>
           <a href="#/catalogo" data-view="catalogo">Catálogo</a>
           <a href="#/inventario" data-view="inventario">Inventario</a>
-          <a href="#/fiado" data-view="fiado">Fiado</a>
           <a href="#/compras" data-view="compras">Compras</a>
-          <a href="#/tareas" data-view="tareas">Tareas</a>
         </details>
         <details class="nav-group" open>
-          <summary>Administración</summary>
-          <a href="#/cierre" data-view="cierre">Cierre histórico</a>
-          <a href="#/gastos" data-view="gastos">Gastos</a>
+          <summary>Mi negocio</summary>
+          <a href="#/tareas" data-view="tareas">Tareas</a>
           <a href="#/equipo" data-view="equipo">Equipo</a>
           <a href="#/soporte" data-view="soporte">Soporte</a>
           <a href="#/ajustes" data-view="ajustes">Ajustes</a>
@@ -186,36 +267,95 @@
       </div>
     </nav>
     <div id="view-inicio" class="stack" hidden>
-      <section class="collected" aria-labelledby="home-title">
-        <h2 id="home-title">Hoy en mi tienda</h2>
-        <p class="muted" id="overview-date" hidden></p>
+      <div class="daily-heading">
+        <h2 id="home-title">Hoy en mi negocio</h2>
+        <div class="row"><p class="muted" id="overview-date" hidden></p>
+          <button type="button" class="secondary" id="refresh-overview">Actualizar resumen</button>
+        </div>
+      </div>
+      <section class="collected" aria-labelledby="collected-title">
         <p class="status" id="overview-status" role="status"></p>
         <div id="overview-metrics" hidden>
-          <p>Cobrado por ventas <strong id="overview-collected" class="collected-total"></strong></p>
-          <dl class="metrics">
-            <div><dt>Efectivo cobrado</dt><dd id="overview-amount"></dd></div>
-            <div><dt>CoDi confirmado</dt><dd id="overview-codi"></dd></div>
+          <div>
+            <h3 id="collected-title">Cobrado por ventas</h3>
+            <strong id="overview-collected" class="collected-total"></strong>
+            <dl class="daily-breakdown">
+              <div><dt>Efectivo</dt><dd id="overview-amount"></dd></div>
+              <div><dt>CoDi confirmado</dt><dd id="overview-codi"></dd></div>
+            </dl>
+          </div>
+          <div class="receipt-art" id="receipt-art">
+            <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="320" height="236" viewBox="0 0 320 236" aria-hidden="true" focusable="false">
+            <title>Comprobante digital con sello de confirmación en relieve</title>
+            <defs>
+             <linearGradient id="fp-back" x1=".08" x2=".88" y1=".1" y2=".94"><stop stop-color="#eee0ff"/><stop offset=".36" stop-color="#ae8bee"/><stop offset=".72" stop-color="#9272df"/><stop offset="1" stop-color="#d2b0ff"/></linearGradient>
+             <linearGradient id="fp-mid" x1="0" x2="1" y1=".25" y2=".78"><stop stop-color="#a689ef"/><stop offset=".38" stop-color="#eadcff"/><stop offset=".86" stop-color="#c8abfc"/><stop offset="1" stop-color="#9d7bdc"/></linearGradient>
+             <linearGradient id="fp-paper" x1=".05" y1=".05" x2=".92" y2=".94"><stop stop-color="#fffcf4"/><stop offset=".43" stop-color="#fffaf3"/><stop offset=".73" stop-color="#eee5f3"/><stop offset=".86" stop-color="#ded4ed"/><stop offset="1" stop-color="#fffaf7"/></linearGradient>
+             <linearGradient id="fp-fold" x1="0" x2=".4" y1="0" y2="1"><stop stop-color="#f7edfb"/><stop offset=".53" stop-color="#d4c5e4"/><stop offset="1" stop-color="#ac9cc5"/></linearGradient>
+             <linearGradient id="fp-mint" x1=".05" x2=".9" y1="0" y2="1"><stop stop-color="#edffdd"/><stop offset=".42" stop-color="#baf3b8"/><stop offset="1" stop-color="#65cfad"/></linearGradient>
+             <linearGradient id="fp-rim" x1="0" x2=".85" y1="0" y2="1"><stop stop-color="#9aeaaf"/><stop offset=".44" stop-color="#65b29f"/><stop offset="1" stop-color="#327e78"/></linearGradient>
+             <radialGradient id="fp-shadow"><stop stop-color="#23034d" stop-opacity=".62"/><stop offset=".63" stop-color="#2b0955" stop-opacity=".25"/><stop offset="1" stop-color="#371265" stop-opacity="0"/></radialGradient>
+             <radialGradient id="fp-contact"><stop stop-color="#4a346b" stop-opacity=".4"/><stop offset="1" stop-color="#70568a" stop-opacity="0"/></radialGradient>
+             <path id="fp-sheet" d="M0 2Q0 0 3 0h110q9 0 9 9v151l-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-6 4q-7-4-7-13z"/>
+            </defs>
+            <ellipse cx="166" cy="207" rx="116" ry="18" fill="url(#fp-shadow)" transform="rotate(-6 166 207)"/>
+            <g id="folio-stack">
+             <g transform="matrix(1 -.28 .22 .85 104 51)"><g id="folio-back"><use xlink:href="#fp-sheet" x="3" y="3" fill="#7955af"/><use xlink:href="#fp-sheet" fill="url(#fp-back)" stroke="#e8d7ff" stroke-width="1.1"/><path d="M13 15h95m-95 7h78" fill="none" stroke="#f1dcff" stroke-width="2" opacity=".8"/></g></g>
+             <g transform="matrix(1 -.23 .06 .9 95 49)"><g id="folio-middle"><use xlink:href="#fp-sheet" x="2" y="3" fill="#7f66b2"/><use xlink:href="#fp-sheet" fill="url(#fp-mid)" stroke="#e0cfff"/><path d="M13 15h95m-95 7h78" fill="none" stroke="#f9edff" stroke-width="2"/></g></g>
+             <g transform="matrix(1 -.24 -.13 .93 86 63)">
+              <g id="folio-front">
+               <use xlink:href="#fp-sheet" x="2" y="2.7" fill="#a391bc"/>
+               <use xlink:href="#fp-sheet" fill="url(#fp-paper)" stroke="#f9eefa" stroke-width="1"/>
+               <g transform="translate(14 24)">
+                <text font-family="Arial,sans-serif" font-size="14" font-weight="bold" letter-spacing="-.8" fill="#392754">Abar<tspan fill="#6630a4">pay</tspan></text>
+                <path d="M0 10h92" stroke="#d5cadc"/><text y="28" font-family="Arial,sans-serif" font-size="9" font-weight="bold" letter-spacing="1.6" fill="#41314f">VENTA</text>
+                <g fill="#c8bbd4"><rect y="39" width="45" height="3" rx="1.5"/><rect y="49" width="60" height="3" rx="1.5"/><rect y="59" width="33" height="3" rx="1.5"/><rect x="73" y="39" width="19" height="3" rx="1.5"/><rect x="74" y="49" width="18" height="3" rx="1.5"/><rect x="71" y="59" width="21" height="3" rx="1.5"/></g>
+                <path d="M0 74h93" stroke="#c5b5ce" stroke-dasharray="3 3"/><rect y="84" width="34" height="5" rx="2" fill="#5f4c74"/><rect x="64" y="84" width="28" height="5" rx="2" fill="#5f4c74"/>
+                <path d="M0 108h62m-62 6h47" stroke="#c8bcd3" stroke-width="2.6" stroke-linecap="round"/>
+               </g>
+               <path d="M-4 155q34 16 70 4t56-17v18l-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-5 5-5-3-6 4q-6-6-7-17z" fill="url(#fp-fold)" opacity=".9"/>
+              </g>
+             </g>
+             <g transform="translate(207 147) rotate(-17)"><g id="folio-seal">
+              <ellipse cx="-8" cy="8" rx="42" ry="34" fill="url(#fp-contact)"/>
+              <path d="M-36-5c0-17 16-30 35-30S34-22 34-5v8c0 17-16 31-35 31S-36 20-36 3z" fill="url(#fp-rim)"/>
+              <ellipse cx="-1" cy="-5" rx="35" ry="30" fill="url(#fp-mint)" stroke="#d6ffd5" stroke-width="1.25"/>
+              <ellipse cx="-1" cy="-5" rx="29" ry="24" fill="none" stroke="#89cfac" stroke-width="1.4"/><path d="m-13-4 8 8L12-12" fill="none" stroke="#e7ffda" stroke-width="7.1" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 1.2)"/><path d="m-13-4 8 8L12-12" fill="none" stroke="#27695e" stroke-width="6.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M-25-20q12-12 28-10" fill="none" stroke="#f2ffed" stroke-width="2.4" opacity=".86" stroke-linecap="round"/>
+             </g></g>
+            </g>
+            </svg>
+            <button type="button" id="replay-receipt" aria-label="Repetir animación del comprobante">Repetir</button>
+          </div>
+        </div>
+      </section>
+      <div class="daily-side">
+        <section class="daily-attention" aria-labelledby="attention-title">
+          <h2 id="attention-title">Por revisar</h2>
+          <p class="status" id="attention-status" role="status"></p>
+          <div id="attention-items"></div>
+          <button type="button" class="secondary" id="refresh-attention">Actualizar pendientes</button>
+        </section>
+        <section class="daily-credit" id="overview-credit" aria-labelledby="credit-title" hidden>
+          <h2 id="credit-title">Fiado del día</h2>
+          <dl class="daily-breakdown">
             <div><dt>Fiado generado</dt><dd id="overview-fiado"></dd></div>
-            <div><dt>Abonos a fiado</dt><dd id="overview-abonos"></dd></div>
+            <div><dt>Abonos recibidos</dt><dd id="overview-abonos"></dd></div>
           </dl>
-        </div>
-        <button type="button" class="secondary" id="refresh-overview">Actualizar resumen</button>
-      </section>
-      <section aria-labelledby="attention-title">
-        <h2 id="attention-title">Por revisar</h2>
-        <p class="status" id="attention-status" role="status"></p>
-        <div id="attention-items"></div>
-        <button type="button" class="secondary" id="refresh-attention">Actualizar pendientes</button>
-      </section>
-
-      <article aria-labelledby="recent-title">
-        <div class="record-title">
+        </section>
+      </div>
+      <article class="daily-recent" aria-labelledby="recent-title">
+        <div class="recent-heading">
           <h2 id="recent-title">Ventas recientes</h2>
-          <a href="#/ventas">Ver historial</a>
+          <button type="button" class="secondary" id="recent-filter" aria-pressed="false" aria-controls="recent-sales-items" disabled>Solo por conciliar</button>
         </div>
-        <p class="muted">Las ventas se registran desde la app Android. Aquí sólo consultas el resultado.</p>
         <p class="status" id="recent-sales-status" role="status"></p>
-        <ol class="records" id="recent-sales-items" aria-label="Ventas recientes de la tienda"></ol>
+        <table class="recent-table" id="recent-table" aria-label="Ventas recientes del negocio" hidden>
+          <thead><tr><th scope="col">Fecha y hora</th><th scope="col">Forma</th><th scope="col">Estado</th><th scope="col">Importe</th></tr></thead>
+          <tbody id="recent-sales-items"></tbody>
+        </table>
+        <p><a href="#/ventas">Ver historial</a></p>
+        <p class="muted">Las ventas se registran desde la app Android.</p>
       </article>
     </div>
     <div id="view-catalogo" class="columns" hidden>
@@ -253,7 +393,7 @@
         <button type="button" class="secondary" id="refresh-history">Actualizar historial</button>
       </div>
       <p class="status" id="history-status" role="status"></p>
-      <ol class="records" id="history-items" aria-label="Ventas de la tienda"></ol>
+      <ol class="records" id="history-items" aria-label="Ventas del negocio"></ol>
       <div class="row">
         <button type="button" class="secondary" id="previous-sales" hidden>Anteriores</button>
         <button type="button" class="secondary" id="next-sales" hidden>Siguientes</button>
@@ -397,7 +537,7 @@
           <label class="choice"><input id="team-sell" type="checkbox"> Puede cobrar</label>
           <label class="choice"><input id="team-fiado" type="checkbox"> Puede fiar</label>
           <label class="choice"><input id="team-inventory" type="checkbox"> Puede ajustar inventario</label>
-          <label class="choice"><input id="team-active" type="checkbox"> Tiene acceso a la tienda</label>
+          <label class="choice"><input id="team-active" type="checkbox"> Tiene acceso al negocio</label>
           <div class="row">
             <button>Guardar permisos</button>
             <button id="cancel-team" type="button" class="secondary">Cancelar</button>
@@ -430,8 +570,8 @@
     </section>
   </div>
 </main>
-<script src="/console/operations.js?v=3"></script>
-<script src="/console/modules.js?v=1"></script>
+<script src="/console/operations.js?v=4"></script>
+<script src="/console/modules.js?v=2"></script>
 <script>
 (() => {
   'use strict';
@@ -451,6 +591,7 @@
   let catalogRequest = 0;
   let historyRequest = 0;
   let recentRequest = 0;
+  let recentSales = [];
   let overviewRequest = 0;
   let attentionRequest = 0;
   let historyOffset = 0;
@@ -514,7 +655,7 @@
     $('start-qr').textContent = 'Mostrar código QR';
   }
 
-  function askToSignInAgain(message = 'Tu sesión terminó. Vuelve a entrar para abrir la tienda.') {
+  function askToSignInAgain(message = 'Tu sesión terminó. Vuelve a entrar para abrir el negocio.') {
     document.body.classList.remove('authenticated');
     auth = null;
     sessionStorage.removeItem(authKey);
@@ -532,6 +673,12 @@
     $('history-items').replaceChildren();
     $('catalog-items').replaceChildren();
     $('overview-metrics').hidden = true;
+    $('overview-credit').hidden = true;
+    $('recent-table').hidden = true;
+    $('recent-filter').disabled = true;
+    $('recent-filter').setAttribute('aria-pressed', 'false');
+    $('recent-filter').textContent = 'Solo por conciliar';
+    recentSales = [];
     $('overview-date').hidden = true;
     $('recent-sales-items').replaceChildren();
     $('product-search').value = '';
@@ -582,7 +729,7 @@
         return;
       }
       $('cancel-qr').hidden = true;
-      status('login-status', 'Abriendo tu tienda…');
+      status('login-status', 'Abriendo tu negocio…');
       const session = await api(path + '/exchange', {method: 'POST'});
       auth = { tenantId: session.tenant.id, csrf: session.csrfToken };
       sessionStorage.setItem(authKey, JSON.stringify(auth));
@@ -637,7 +784,7 @@
     select.onchange = async () => {
       const tenantId = select.value;
       select.disabled = true;
-      status('session-status', 'Cambiando de tienda…');
+      status('session-status', 'Cambiando de negocio…');
       try {
         const session = await api('/api/session/store', {method: 'POST', body: {tenantId}});
         clearStoreViews();
@@ -647,7 +794,7 @@
         await loadMemberships();
         status('session-status', '');
       } catch (_) {
-        status('session-status', 'No se pudo cambiar de tienda.', true);
+        status('session-status', 'No se pudo cambiar de negocio.', true);
         await loadMemberships();
       } finally {
         select.disabled = false;
@@ -704,7 +851,18 @@
       const summary = await api('/api/owner/overview');
       if (auth !== activeSession || request !== overviewRequest) return;
       storeZone = summary.timezone;
-      $('overview-collected').textContent = money(summary.cashSalesCents + summary.codiCollectedCents);
+      const collected = summary.cashSalesCents + summary.codiCollectedCents;
+      const parts = price.formatToParts(collected / 100);
+      const fraction = document.createElement('span');
+      fraction.className = 'fraction';
+      const amount = document.createDocumentFragment();
+      for (const part of parts) {
+        if (part.type === 'fraction' || part.type === 'decimal') fraction.append(part.value);
+        else amount.append(part.value);
+      }
+      amount.append(fraction);
+      $('overview-collected').replaceChildren(amount);
+      $('receipt-art').toggleAttribute('data-empty', collected === 0);
       $('overview-amount').textContent = money(summary.cashSalesCents);
       $('overview-codi').textContent = money(summary.codiCollectedCents);
       $('overview-fiado').textContent = money(summary.fiadoChargedCents);
@@ -713,6 +871,7 @@
       $('overview-date').textContent = reportDay.format(new Date(summary.date + 'T12:00:00Z'));
       $('overview-metrics').hidden = false;
       $('overview-date').hidden = false;
+      $('overview-credit').hidden = false;
       status('overview-status', '');
     } catch (error) {
       if (auth === activeSession && request === overviewRequest) {
@@ -753,7 +912,8 @@
             ? '#/compras?pedido=' + item.orderId + '&recepcion=' + item.id
             : '#/soporte?folio=' + item.id + '&estado=' + item.status;
           link.textContent = item.orderId ? item.shipmentRef + ' · ' + item.supplier
-            : 'Folio ' + item.id + ' · ' + money(item.chargedCents);
+            : (item.status === 'por_conciliar' ? 'Revisar cobro' : 'Ver cobro') + ' · ' + money(item.chargedCents);
+          if (!item.orderId) link.setAttribute('aria-label', link.textContent + ', folio ' + item.id);
           const date = document.createElement('small');
           date.textContent = format.format(new Date(item.createdAt));
           row.append(link, date);
@@ -855,27 +1015,68 @@
     $('product-name').focus();
   }
 
+  function saleDisplay(sale) {
+    const method = {cash: 'Efectivo', pey: 'CoDi', fiado: 'Fiado'}[sale.paymentMethod] || 'Venta';
+    const states = {paid_cash: 'Cobrado', paid_pey: 'Confirmado', paid: 'Pagada', pending: 'Pendiente',
+      creating_qr: 'Preparando QR', expired: 'Vencido', failed: 'Sin QR', por_conciliar: 'Por conciliar',
+      canceled: 'Cancelada', cancelled: 'Cancelada', fiado: 'A cuenta'};
+    return {method, state: states[sale.status], amount: money(sale.paymentMethod === 'pey' ? sale.chargedCents : sale.totalCents)};
+  }
+
   function saleRow(sale) {
+    const display = saleDisplay(sale);
     const date = new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short', timeZone: storeZone});
     const row = document.createElement('li');
     row.dataset.saleId = sale.saleId;
     const title = document.createElement('div');
     title.className = 'record-title';
     const amount = document.createElement('strong');
-    amount.textContent = money(sale.paymentMethod === 'pey' ? sale.chargedCents : sale.totalCents);
+    amount.textContent = display.amount;
     const timestamp = document.createElement('time');
     const created = new Date(sale.createdAt * 1000);
     timestamp.dateTime = created.toISOString();
     timestamp.textContent = date.format(created);
     title.append(amount, timestamp);
     const label = document.createElement('small');
-    const method = {cash: 'Efectivo', pey: 'CoDi', fiado: 'Fiado'}[sale.paymentMethod] || 'Venta';
-    const state = {paid_cash: 'Pagada', paid_pey: 'Pagada', paid: 'Pagada', pending: 'Pendiente', creating_qr: 'Preparando QR', expired: 'Vencido', failed: 'Sin QR', por_conciliar: 'Por conciliar'}[sale.status];
-    label.textContent = state ? method + ' · ' + state : method;
+    label.textContent = display.state ? display.method + ' · ' + display.state : display.method;
     const folio = document.createElement('code');
     folio.textContent = sale.saleId;
     row.append(title, label, 'Folio ', folio);
     return row;
+  }
+
+  function renderRecentSales() {
+    const filtered = $('recent-filter').getAttribute('aria-pressed') === 'true';
+    const sales = filtered ? recentSales.filter(sale => sale.paymentMethod === 'pey' && sale.status === 'por_conciliar') : recentSales;
+    const date = new Intl.DateTimeFormat('es-MX', {dateStyle: 'short', timeStyle: 'short', timeZone: storeZone});
+    const fragment = document.createDocumentFragment();
+    for (const sale of sales) {
+      const display = saleDisplay(sale);
+      const row = document.createElement('tr');
+      const created = new Date(sale.createdAt * 1000);
+      const time = document.createElement('time');
+      time.dateTime = created.toISOString();
+      time.textContent = date.format(created);
+      row.insertCell().append(time);
+      row.insertCell().textContent = display.method;
+      const badge = document.createElement('span');
+      badge.className = 'sale-state';
+      if (['paid_cash', 'paid_pey'].includes(sale.status)) badge.classList.add('confirmed');
+      if (sale.status === 'por_conciliar') badge.classList.add('review');
+      badge.textContent = display.state || 'Sin clasificar';
+      row.insertCell().append(badge);
+      const link = document.createElement('a');
+      link.href = '#/soporte?folio=' + encodeURIComponent(sale.saleId);
+      link.textContent = display.amount;
+      link.setAttribute('aria-label', 'Ver folio ' + sale.saleId + ', ' + display.amount);
+      row.insertCell().append(link);
+      fragment.append(row);
+    }
+    $('recent-sales-items').replaceChildren(fragment);
+    $('recent-table').hidden = sales.length === 0;
+    $('recent-filter').textContent = filtered ? 'Ver todas' : 'Solo por conciliar';
+    status('recent-sales-status', sales.length ? '' : filtered
+      ? 'Ninguna de las últimas cinco ventas tiene un CoDi por conciliar.' : 'Todavía no hay ventas registradas en Android.');
   }
 
   async function loadRecentSales() {
@@ -885,9 +1086,9 @@
     try {
       const history = await api('/api/sales?limit=5&offset=0');
       if (auth !== activeSession || request !== recentRequest) return;
-      const rows = history.items.map(saleRow);
-      $('recent-sales-items').replaceChildren(...rows);
-      status('recent-sales-status', rows.length ? '' : 'Todavía no hay ventas registradas en Android.');
+      recentSales = history.items;
+      $('recent-filter').disabled = recentSales.length === 0;
+      renderRecentSales();
     } catch (error) {
       if (auth === activeSession && request === recentRequest) {
         requestError('recent-sales-status', error, 'No se pudieron cargar las ventas recientes.');
@@ -961,6 +1162,17 @@
   });
   window.addEventListener('hashchange', showView);
   $('store-menu').addEventListener('click', () => setMenu($('store-menu').getAttribute('aria-expanded') !== 'true'));
+  $('replay-receipt').addEventListener('click', () => {
+    for (const animation of $('receipt-art').getAnimations({subtree: true})) {
+      animation.currentTime = 0;
+      animation.play();
+    }
+  });
+  $('recent-filter').addEventListener('click', () => {
+    const button = $('recent-filter');
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    renderRecentSales();
+  });
   $('refresh-attention').addEventListener('click', loadAttention);
   $('history-filter').addEventListener('change', event => {
     location.hash = '/ventas' + (event.target.value ? '?filtro=' + event.target.value : '');
@@ -1022,7 +1234,7 @@
     api('/api/tenant').then(showStore).then(loadMemberships).then(() => status('login-status', '')).catch(() => {
       auth = null;
       sessionStorage.removeItem(authKey);
-      status('login-status', 'Vuelve a entrar para abrir tu tienda.');
+      status('login-status', 'Vuelve a entrar para abrir tu negocio.');
     });
   }
 })();

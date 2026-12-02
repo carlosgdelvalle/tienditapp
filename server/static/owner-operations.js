@@ -443,7 +443,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     'team-sell': 'canSell', 'team-fiado': 'canFiado',
     'team-inventory': 'canInventory', 'team-active': 'active',
   };
-  const memberName = item => item.name || item.email || (item.role === 'owner' ? 'Dueño de la tienda' : 'Persona vinculada');
+  const memberName = item => item.name || item.email || (item.role === 'owner' ? 'Dueño del negocio' : 'Persona vinculada');
 
   function syncTeam() {
     const saved = syncForm('team', 'team-form', 'team-edit-status');

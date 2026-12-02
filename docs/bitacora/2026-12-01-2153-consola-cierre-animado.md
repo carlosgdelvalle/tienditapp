@@ -1,0 +1,6 @@
+# 2026-12-01 · Hoy en mi negocio
+
+- **Cambio.** La consola PostgreSQL presenta el efectivo y el CoDi confirmado bajo «Cobrado por ventas». El fiado y los abonos tienen su propio bloque. El comprobante animado se puede repetir, respeta la preferencia de movimiento reducido y oculta su sello cuando el importe cobrado es cero.
+- **Recorrido.** Las últimas cinco ventas admiten filtro por conciliación y enlace al seguimiento del folio. La cola conserva el acceso directo a cobros y recepciones, y el menú conserva las doce secciones de la versión funcional `89410d3`.
+- **Evidencia.** Chromium abrió una sesión de dueño mediante QR con teléfono SIMULADO en PostgreSQL local. El cierre mostró $80.00 en efectivo y $125.00 de CoDi confirmado. Se verificaron el filtro, ambos enlaces de pendientes, el regreso con el historial del navegador, el cierre histórico y el cambio a un segundo negocio con saldo cero. Se comprobó el menú por teclado, el reflujo entre 320 y 1280 px y a 390 px con texto al 200 %, y la presentación sin animaciones con movimiento reducido.
+- **Pruebas.** El verificador pasó con 396 pruebas de servidor aprobadas, 20 omitidas en esa corrida y 16 de app aprobadas. Las suites de tenencia, identidad y onboarding pasaron por separado con PostgreSQL local configurado (34 pruebas). JavaScript y `git diff --check` pasaron.

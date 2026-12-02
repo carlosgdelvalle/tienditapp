@@ -22,7 +22,8 @@ def test_console_collapses_secondary_links_on_small_screens():
     assert "#nav-groups:not(.expanded) { display: none; }" in CONSOLE
     assert 'aria-controls="nav-groups" aria-expanded="false"' in CONSOLE
     assert "<summary>Operación</summary>" in CONSOLE
-    assert "<summary>Administración</summary>" in CONSOLE
+    assert "<summary>Mi negocio</summary>" in CONSOLE
+    assert 'data-view="cierre">Cierre histórico' in CONSOLE
 
 
 def test_console_activates_admin_shell_only_with_an_owner_session():
@@ -39,3 +40,14 @@ def test_console_is_admin_only_and_does_not_include_a_cash_register():
     assert 'id="recent-sales-items"' in CONSOLE
     assert "/api/sales?limit=5&offset=0" in CONSOLE
     assert "method: 'POST', key: pending.key" not in CONSOLE
+
+
+def test_home_receipt_separates_collected_sales_from_credit_and_respects_reduced_motion():
+    hero = CONSOLE.split('<section class="collected"', 1)[1].split('</section>', 1)[0]
+    credit = CONSOLE.split('id="overview-credit"', 1)[1].split('</section>', 1)[0]
+    assert 'id="overview-collected"' in hero
+    assert 'id="overview-amount"' in hero and 'id="overview-codi"' in hero
+    assert 'id="overview-fiado"' in credit and 'id="overview-abonos"' in credit
+    assert 'aria-hidden="true" focusable="false"' in hero
+    assert '@media (prefers-reduced-motion: no-preference)' in CONSOLE
+    assert '@media (prefers-reduced-motion: reduce) { #replay-receipt { display: none; } }' in CONSOLE

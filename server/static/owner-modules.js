@@ -74,7 +74,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
   }
 
   function unavailable() {
-    return Object.assign(new Error('Este pendiente ya no está disponible en esta tienda.'), {status: 404});
+    return Object.assign(new Error('Este pendiente ya no está disponible en este negocio.'), {status: 404});
   }
 
   async function pendingRecord(path) {
@@ -265,7 +265,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
         if (check()) await loadTasks(check);
       }), [title.label, assigned.label, active.label]);
     }
-    panel.append(taskForm(null), element('h3', 'Tareas de la tienda'));
+    panel.append(taskForm(null), element('h3', 'Tareas del negocio'));
     for (const task of tasks.items) panel.append(element('fieldset', null, [element('legend', task.title), taskForm(task)]));
     status('tareas-status', '');
   }
@@ -305,7 +305,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     form('Abrir ticket', operation('soporte', async check => {
       await write(ticketPath, {saleId: sale.field.value.trim(), note: note.field.value});
       if (check()) await loadSupport(check);
-    }), [note.label]), element('h3', 'Tickets de la tienda'));
+    }), [note.label]), element('h3', 'Tickets del negocio'));
     for (const ticket of data.items) {
       const card = element('section', null, [element('h4', ticket.status === 'open' ? 'Abierto' : 'Resuelto'),
         element('p', ticket.note), element('p', 'Folio ' + (ticket.saleId || 'sin folio'))]);
@@ -375,7 +375,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     const path = '/api/owner/settings';
     const profile = await api(path);
     if (!valid()) return;
-    const name = input('Nombre de la tienda', {required: true, maxLength: 120, value: profile.name});
+    const name = input('Nombre del negocio', {required: true, maxLength: 120, value: profile.name});
     const type = input('Giro', {maxLength: 80, value: profile.businessType});
     const owner = input('Nombre del dueño', {maxLength: 120, value: profile.ownerName});
     $('ajustes-body').replaceChildren(form('Guardar perfil', operation('ajustes', async check => {
@@ -385,7 +385,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
         status('ajustes-status', 'Perfil guardado.');
       }
     }), [name.label, type.label, owner.label]), element('p', 'Zona horaria: ' + profile.timezone),
-    element('p', profile.codiConfigured ? 'CoDi configurado para esta tienda.' : 'CoDi sin configurar.'),
+    element('p', profile.codiConfigured ? 'CoDi configurado para este negocio.' : 'CoDi sin configurar.'),
     button('Cerrar sesión', () => $('logout').click()));
     status('ajustes-status', '');
   }
