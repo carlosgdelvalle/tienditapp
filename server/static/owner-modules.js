@@ -275,12 +275,18 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     if (!valid()) return;
     const panel = $('soporte-body');
     const sale = input('Folio de venta', {required: true, maxLength: 36, value: folio || ''});
-    const note = input('Describe el problema', {maxLength: 1000});
+    const ticketFolio = input('Folio del ticket (opcional)', {maxLength: 36, value: folio || ''});
+    const categories = [['access', 'Acceso'], ['payments', 'Pagos'], ['inventory', 'Inventario'], ['purchases', 'Compras']];
+    const category = select('Motivo del ticket', categories, 'payments');
+    const note = input('Describe el problema', {required: true, maxLength: 1000});
     const timeline = element('div');
     async function showTrace(check, id, expectedStatus = null) {
       if (!uuidPattern.test(id)) throw Object.assign(new Error('Revisa el folio de venta.'), {status: 422});
       const path = '/api/owner/support/sales/' + id;
-      const trace = await (expectedStatus ? pendingRecord(path) : api(path));
+      const [trace, detail] = await Promise.all([
+        expectedStatus ? pendingRecord(path) : api(path),
+        expectedStatus ? pendingRecord('/api/sales/' + id) : api('/api/sales/' + id),
+      ]);
       const isOpen = ['pending', 'creating_qr'].includes(trace.sale.status)
         && Date.parse(trace.sale.expiresAt) > Date.now();
       if (expectedStatus === 'por_conciliar' && trace.sale.status !== expectedStatus ||
@@ -290,6 +296,12 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
         por_conciliar: 'Por conciliar', expired: 'Vencida', failed: 'Fallida', creating_qr: 'Preparando QR'};
       timeline.replaceChildren(element('h3', 'Seguimiento del folio'),
         element('p', (statusLabels[trace.sale.status] || trace.sale.status) + ' · ' + money(trace.sale.chargedCents)),
+        element('p', 'Forma de pago · ' + ({cash: 'Efectivo', pey: 'CoDi', fiado: 'Fiado'}[detail.paymentMethod] || 'Otro')),
+        ...(detail.cashReceivedCents !== null ? [element('p', 'Efectivo recibido · ' + money(detail.cashReceivedCents)),
+          element('p', 'Cambio · ' + money(detail.changeCents || 0))] : []),
+        element('ul', null, detail.items.map(item => element('li',
+          item.name + ' · ' + showQty(item.qtyMilli) + ' ' + item.unit + ' × ' +
+          money(item.unitPriceCents) + ' · ' + money(item.lineTotalCents)))),
         ...trace.payments.map(item => element('p', (item.source === 'webhook' ? 'Webhook PEY' :
           item.source === 'reconcile' ? 'Conciliación' : 'Caja') + ' · ' +
           money(item.amountCents) + ' · ' + (item.applied ? 'Aplicado' : 'Sin aplicar'))),
@@ -303,13 +315,22 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     panel.replaceChildren(form('Consultar venta', operation('soporte', check =>
       showTrace(check, sale.field.value.trim())), [sale.label]), timeline,
     form('Abrir ticket', operation('soporte', async check => {
-      await write(ticketPath, {saleId: sale.field.value.trim(), note: note.field.value});
+      const id = ticketFolio.field.value.trim();
+      if (id && !uuidPattern.test(id)) throw Object.assign(new Error('Revisa el folio de venta.'), {status: 422});
+      await write(ticketPath, {saleId: id || null, category: category.field.value, note: note.field.value});
       if (check()) await loadSupport(check);
-    }), [note.label]), element('h3', 'Tickets del negocio'));
+    }), [category.label, ticketFolio.label, note.label]), element('h3', 'Tickets del negocio'));
     for (const ticket of data.items) {
       const card = element('section', null, [element('h4', ticket.status === 'open' ? 'Abierto' : 'Resuelto'),
-        element('p', ticket.note), element('p', 'Folio ' + (ticket.saleId || 'sin folio'))]);
-      if (ticket.resolution) card.append(element('p', ticket.resolution));
+        element('p', new Map(categories).get(ticket.category)), element('p', ticket.note),
+        element('p', ticket.saleId ? 'Folio ' + ticket.saleId : 'Sin folio de venta')]);
+      if (ticket.resolution && !ticket.updates?.some(update => update.action === 'resolve')) {
+        card.append(element('p', ticket.resolution));
+      }
+      for (const update of ticket.updates || []) {
+        const label = {update: 'Actualización', resolve: 'Resolución', reopen: 'Reapertura'}[update.action];
+        card.append(element('p', label + ' · ' + update.message));
+      }
       if (ticket.status === 'open') {
         const resolution = input('Resolución', {required: true, maxLength: 1000});
         card.append(form('Resolver ticket', operation('soporte', async check => {

@@ -469,7 +469,8 @@ def edit_task(request: Request, task_id: UUID, body: TaskInput,
 
 
 class SupportInput(BaseModel):
-    saleId: UUID
+    saleId: UUID | None = None
+    category: Literal["access", "payments", "inventory", "purchases"] = "payments"
     note: str = Field(min_length=1, max_length=1000)
 
 
@@ -608,9 +609,14 @@ def owner_pending_receipts(
 @router.get("/support/tickets")
 def support_list(request: Request, owner: SessionContext = Depends(require_owner)):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("""SELECT id,sale_id AS "saleId",note,status,resolution,
-                              created_at AS "createdAt",resolved_at AS "resolvedAt"
-                       FROM support_tickets ORDER BY created_at DESC,id DESC LIMIT 100""")
+        cur.execute("""SELECT t.id,t.sale_id AS "saleId",t.note,t.status,t.resolution,t.category,
+                              t.created_at AS "createdAt",t.resolved_at AS "resolvedAt",
+                              COALESCE((SELECT jsonb_agg(jsonb_build_object('action', e.action, 'message', e.message,
+                                  'createdAt', e.created_at) ORDER BY e.created_at,e.id)
+                                FROM support_ticket_events e
+                                WHERE (e.tenant_id,e.ticket_id) = (t.tenant_id,t.id)
+                                  AND e.action IN ('update','resolve','reopen')), '[]'::jsonb) AS updates
+                       FROM support_tickets t ORDER BY created_at DESC,id DESC LIMIT 100""")
         return {"items": cur.fetchall()}
 
 
@@ -622,17 +628,19 @@ def support_open(request: Request, body: SupportInput, key: UUID = Header(alias=
         raise HTTPException(422, "Describe lo que necesitas revisar.")
     with _transaction(request, owner.tenant_id, owner.user_id) as cur:
         ticket = _lock_intent(cur, owner.tenant_id, "support", key)
-        cur.execute("SELECT sale_id,note FROM support_tickets WHERE id=%s", (ticket,))
+        cur.execute("SELECT sale_id,note,category FROM support_tickets WHERE id=%s", (ticket,))
         prior = cur.fetchone()
         if prior:
-            if prior["sale_id"] != body.saleId or prior["note"] != note:
+            if prior["sale_id"] != body.saleId or prior["note"] != note or prior["category"] != body.category:
                 raise HTTPException(409, "La clave corresponde a otro ticket.")
             return {"id": ticket}
-        cur.execute("SELECT 1 FROM sales WHERE id=%s", (body.saleId,))
-        if cur.fetchone() is None:
-            raise HTTPException(404, "Venta no encontrada.")
-        cur.execute("""INSERT INTO support_tickets (id,tenant_id,sale_id,note,opened_by)
-                       VALUES (%s,%s,%s,%s,%s)""", (ticket, owner.tenant_id, body.saleId, note, owner.user_id))
+        if body.saleId is not None:
+            cur.execute("SELECT 1 FROM sales WHERE id=%s", (body.saleId,))
+            if cur.fetchone() is None:
+                raise HTTPException(404, "Venta no encontrada.")
+        cur.execute("""INSERT INTO support_tickets (id,tenant_id,sale_id,note,opened_by,category)
+                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (ticket, owner.tenant_id, body.saleId, note, owner.user_id, body.category))
         return {"id": ticket}
 
 

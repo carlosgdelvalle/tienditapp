@@ -177,6 +177,7 @@ def _apply_migrations(dsn: str) -> None:
                 "013_console_parity.sql",
                 "014_console_operations.sql",
                 "015_console_followup.sql",
+                "016_support_workflow.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1680,6 +1681,43 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         assert readiness[fixtures[1][0]]["openTicketCount"] == 0
         assert all(readiness[row[0]]["employeeLinked"] and readiness[row[0]]["lastVerifiedPaymentAt"] for row in fixtures)
         assert staff.get(mgmt, params={"q": fixtures[1][0]}).json()["items"][0]["id"] == fixtures[1][0]
+        assert a.get("/api/sales", params={"folio": charges[0]["saleId"]}).json()["items"][0]["saleId"] == charges[0]["saleId"]
+        assert b.get("/api/sales", params={"folio": charges[0]["saleId"]}).json()["items"] == []
+        assert a.get("/api/sales", params={"folio": "malformed"}).status_code == 422
+        assert a.get("/api/sales/" + charges[0]["saleId"]).json()["items"][0]["unitPriceCents"] == 1800
+        assert b.get("/api/sales/" + charges[0]["saleId"]).status_code == 404
+        access_ticket = write(b, tickets, {"category": "access", "note": "Sin cámara"}, b_csrf).json()["id"]
+        queue = "/api/platform/management/support"
+        assert a.get(queue).status_code == 401
+        result = staff.get(queue, params={"category": "access", "limit": 1})
+        assert result.status_code == 200, result.text
+        item = result.json()["items"][0]
+        assert item["id"] == access_ticket and item["tenantId"] == fixtures[1][0]
+        assert "note" not in item and "saleId" not in item
+        assert staff.get("/api/platform/salud").json()["simulado"] is False
+        origin = {"Origin": "https://testserver"}
+        case = mgmt + f"/{fixtures[1][0]}/support/{access_ticket}"
+        assert staff.post(case + "/view", json={"reason": "Atender acceso"}).status_code == 403
+        assert staff.post(case.replace(fixtures[1][0], fixtures[0][0]) + "/view",
+                          json={"reason": "Atender acceso"}, headers=origin).status_code == 404
+        opened = staff.post(case + "/view", json={"reason": "Atender acceso"}, headers=origin)
+        assert opened.json()["ticket"]["note"] == "Sin cámara"
+        assert opened.json()["ticket"]["saleId"] is None
+        assert write(staff, case + "/actions", {"action": "note", "message": "Interna"}, origin).status_code == 200
+        action = {"action": "resolve", "message": "Acceso explicado"}
+        action_key = str(uuid.uuid4())
+        closed = write(staff, case + "/actions", action, origin, action_key)
+        assert closed.status_code == 200, closed.text
+        assert write(staff, case + "/actions", action, origin, action_key).json() == closed.json()
+        assert write(staff, case + "/actions", {**action, "message": "Diferente"}, origin, action_key).status_code == 409
+        ticket = next(row for row in b.get(tickets).json()["items"] if row["id"] == access_ticket)
+        assert ticket["status"] == "resolved"
+        assert [event["message"] for event in ticket["updates"]] == ["Acceso explicado"]
+        assert write(staff, case + "/actions", {"action": "reopen", "message": "Nueva duda"}, origin).status_code == 200
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute(
+                "SELECT count(*) FROM support_ticket_events WHERE ticket_id=%s AND action='view'", (access_ticket,),
+            ).fetchone() == (1,)
         origin = {"Origin": "https://testserver"}
         body = {"name": "Comercio aprovisionado", "ownerName": "Dueño QA", "reason": "Alta de prueba"}
         assert write(a, mgmt, body, origin).status_code == 401

@@ -392,6 +392,10 @@
         <label>Mostrar <select id="history-filter"><option value="">Todas las ventas</option><option value="por_conciliar">CoDi por conciliar</option><option value="en_espera">CoDi en espera de pago</option></select></label>
         <button type="button" class="secondary" id="refresh-history">Actualizar historial</button>
       </div>
+      <form id="history-search" class="row">
+        <label>Folio de venta <input id="history-folio" type="search" maxlength="36" autocomplete="off"></label>
+        <button>Buscar folio</button>
+      </form>
       <p class="status" id="history-status" role="status"></p>
       <ol class="records" id="history-items" aria-label="Ventas del negocio"></ol>
       <div class="row">
@@ -833,6 +837,7 @@
     else if (current === 'ventas') {
       const filter = search.get('filtro');
       $('history-filter').value = ['por_conciliar', 'en_espera'].includes(filter) ? filter : '';
+      $('history-folio').value = search.get('folio') || '';
       loadHistory(0);
     } else if (!modules.load(current, search)) operations.load(current);
   }
@@ -1103,26 +1108,35 @@
     for (const id of buttons) $(id).disabled = true;
     status('history-status', 'Cargando las ventas…');
     try {
+      const params = new URLSearchParams({limit: historyLimit, offset});
+      const search = new URLSearchParams(location.hash.split('?')[1]);
+      const folio = search.get('folio');
       const filter = $('history-filter').value;
-      const history = await api('/api/sales?limit=' + historyLimit + '&offset=' + offset +
-        (filter ? '&attention=' + encodeURIComponent(filter) : ''));
+      if (folio) {
+        if (!uuidPattern.test(folio)) {
+          $('history-items').replaceChildren();
+          status('history-status', 'Revisa el folio de venta.', true);
+          return;
+        }
+        params.set('folio', folio);
+      }
+      if (filter) params.set('attention', filter);
+      const history = await api('/api/sales?' + params);
       if (auth !== activeSession || request !== historyRequest) return;
       const rows = history.items.map(sale => {
         const row = saleRow(sale);
-        if (filter) {
-          const link = document.createElement('a');
-          link.href = '#/soporte?folio=' + sale.saleId + '&estado=' + sale.status;
-          link.textContent = 'Consultar folio';
-          link.setAttribute('aria-label', 'Consultar folio ' + sale.saleId);
-          row.append(link);
-        }
+        const link = document.createElement('a');
+        link.href = '#/soporte?folio=' + sale.saleId + (filter ? '&estado=' + sale.status : '');
+        link.textContent = 'Consultar folio';
+        link.setAttribute('aria-label', 'Consultar folio ' + sale.saleId);
+        row.append(link);
         return row;
       });
       $('history-items').replaceChildren(...rows);
       historyOffset = offset;
       $('previous-sales').hidden = offset === 0;
       $('next-sales').hidden = !history.hasMore;
-      status('history-status', rows.length ? '' : 'Todavía no hay ventas.');
+      status('history-status', rows.length ? '' : folio ? 'No encontramos ese folio en este negocio.' : 'Todavía no hay ventas.');
     } catch (error) {
       if (auth === activeSession && request === historyRequest) {
         requestError('history-status', error, 'No se pudo actualizar el historial. Intenta de nuevo.');
@@ -1174,6 +1188,13 @@
     renderRecentSales();
   });
   $('refresh-attention').addEventListener('click', loadAttention);
+  $('history-search').addEventListener('submit', event => {
+    event.preventDefault();
+    const folio = $('history-folio').value.trim();
+    const next = '#/ventas' + (folio ? '?folio=' + encodeURIComponent(folio) : '');
+    if (next === location.hash) loadHistory(0);
+    else location.hash = next;
+  });
   $('history-filter').addEventListener('change', event => {
     location.hash = '/ventas' + (event.target.value ? '?filtro=' + event.target.value : '');
   });

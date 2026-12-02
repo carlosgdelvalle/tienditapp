@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 015_console_followup.sql,
+runtime concern: apply migrations/001_schema.sql through 016_support_workflow.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -407,7 +407,7 @@ def create_production_app(
     inventory_tables = ("inventory_intents", "inventory_cases") if inventory_enabled else ()
     receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
     try:
-        _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders",))
+        _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders", "support_ticket_events"))
         if codi_tenant or parsed_codi:
             verify_conn.execute(
                 "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_configuration_id FROM sales LIMIT 0"

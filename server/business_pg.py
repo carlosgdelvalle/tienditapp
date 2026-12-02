@@ -302,7 +302,7 @@ class PostgresBusinessStore:
             "fiadoChargedCents": credit, "fiadoRepaidCents": repayments,
         }
 
-    def list_sales(self, tenant_id: str, limit: int, offset: int, attention: str | None = None) -> dict[str, Any]:
+    def list_sales(self, tenant_id: str, limit: int, offset: int, attention: str | None = None, folio: uuid.UUID | None = None) -> dict[str, Any]:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
@@ -312,12 +312,13 @@ class PostgresBusinessStore:
                                   "AND expires_at > now()"),
                 }
                 where = filters.get(attention, "")
+                where += (" AND " if where else "WHERE ") + "(%s::uuid IS NULL OR id = %s)"
                 order = "created_at, id" if attention else "created_at DESC, id DESC"
                 cur.execute(
                     f"""SELECT id, created_at, status, payment_method, total_cents, charged_cents,
                               cash_received_cents, change_cents FROM sales
                        {where} ORDER BY {order} LIMIT %s OFFSET %s""",
-                    (limit + 1, offset),
+                    (folio, folio, limit + 1, offset),
                 )
                 rows = cur.fetchall()
         return {"items": [_sale_summary(row) for row in rows[:limit]], "hasMore": len(rows) > limit}
@@ -744,8 +745,9 @@ def sale_history(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     attention: Literal["por_conciliar", "en_espera"] | None = None,
+    folio: uuid.UUID | None = None,
 ):
-    return store.list_sales(ctx.tenant_id, limit, offset, attention)
+    return store.list_sales(ctx.tenant_id, limit, offset, attention, folio)
 
 
 @router.get("/sales/{sale_id}")
