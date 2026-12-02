@@ -177,6 +177,7 @@
         </details>
         <details class="nav-group" open>
           <summary>Administración</summary>
+          <a href="#/cierre" data-view="cierre">Cierre histórico</a>
           <a href="#/gastos" data-view="gastos">Gastos</a>
           <a href="#/equipo" data-view="equipo">Equipo</a>
           <a href="#/soporte" data-view="soporte">Soporte</a>
@@ -240,6 +241,11 @@
         </form>
       </section>
     </div>
+    <section id="view-cierre" aria-labelledby="closing-title" class="stack" hidden>
+      <h2 id="closing-title">Cierre histórico</h2>
+      <p class="status" id="cierre-status" role="status"></p>
+      <div id="cierre-body" class="stack"></div>
+    </section>
     <section id="view-ventas" aria-labelledby="history-title" class="stack" hidden>
       <h2 id="history-title">Historial de ventas</h2>
       <div class="row">
@@ -285,9 +291,20 @@
     <div id="view-fiado" class="columns" hidden>
       <section aria-labelledby="fiado-title" class="stack">
         <h2 id="fiado-title">Fiado</h2>
+        <p id="fiado-portfolio-total"></p>
+        <form id="fiado-filter">
+          <label>Buscar cliente <input type="search" id="fiado-query" maxlength="120" autocomplete="off"></label>
+          <label>Tiempo sin abono
+            <select id="fiado-unpaid"><option value="">Todos</option><option value="7">7 días o más</option>
+              <option value="30">30 días o más</option><option value="60">60 días o más</option></select>
+          </label>
+          <button>Filtrar clientes</button>
+        </form>
         <button id="refresh-fiado" type="button" class="secondary">Actualizar clientes</button>
         <p id="fiado-status" class="status" role="status"></p>
         <ul id="fiado-items" class="records" aria-label="Clientes de fiado"></ul>
+        <div class="row"><button type="button" id="fiado-prev" class="secondary" hidden>Anteriores</button>
+          <button type="button" id="fiado-next" class="secondary" hidden>Siguientes</button></div>
         <form id="customer-form">
           <label>Nombre del cliente <input id="customer-name" required maxlength="120"></label>
           <button>Agregar cliente</button>
@@ -310,6 +327,20 @@
         </form>
         <button id="retry-fiado" type="button" hidden>Confirmar movimiento pendiente</button>
         <p id="fiado-entry-status" class="status" role="status"></p>
+        <h3>Recordatorios</h3>
+        <form id="fiado-contact">
+          <label>Número para WhatsApp <input type="tel" id="fiado-phone" maxlength="24" autocomplete="off"></label>
+          <label class="choice"><input type="checkbox" id="fiado-consent"> El cliente acepta recibir recordatorios</label>
+          <button>Guardar contacto</button>
+        </form>
+        <p id="fiado-reminder-last"></p>
+        <button type="button" id="fiado-preview" class="secondary" hidden>Preparar recordatorio</button>
+        <div id="fiado-reminder-preview" class="stack" hidden>
+          <p id="fiado-message"></p>
+          <a id="fiado-whatsapp" target="_blank" rel="noopener noreferrer">Abrir WhatsApp</a>
+          <button type="button" id="fiado-mark-sent" class="secondary">Marcar como enviado</button>
+        </div>
+        <p class="status" id="fiado-reminder-status" role="status"></p>
         <h3>Movimientos recientes</h3>
         <ul id="fiado-entries" class="records" aria-label="Movimientos del cliente"></ul>
       </section>

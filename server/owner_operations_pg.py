@@ -5,11 +5,16 @@ router can exercise the exact same ledgers and idempotency rules without
 widening their authorization.
 """
 
+import csv
+import io
+import re
 from contextlib import contextmanager
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID, uuid5
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
@@ -46,6 +51,11 @@ class CustomerCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class CustomerContact(BaseModel):
+    phone: str = Field("", max_length=24)
+    remindersConsent: bool = False
+
+
 class AmountNote(BaseModel):
     amountCents: int = Field(gt=0, le=PG_INT_MAX)
     note: str = Field(min_length=1, max_length=200)
@@ -66,7 +76,8 @@ def _note(body: AmountNote) -> str:
 
 
 def _customer(cursor, customer_id: UUID, *, for_update: bool = False):
-    query = "SELECT id, name, credit_limit_cents FROM fiado_customers WHERE id = %s AND active"
+    query = """SELECT id, name, credit_limit_cents, phone, reminders_consent
+               FROM fiado_customers WHERE id = %s AND active"""
     cursor.execute(query + (" FOR UPDATE" if for_update else ""), (customer_id,))
     row = cursor.fetchone()
     if row is None:
@@ -206,9 +217,12 @@ def customer_detail(request: Request, tenant_id: str, user_id: str, customer_id:
             (customer_id,),
         )
         entries = cursor.fetchall()
+        cursor.execute("SELECT max(sent_at) AS last FROM fiado_reminders WHERE customer_id=%s", (customer_id,))
         return {
             "id": str(customer_id), "name": customer["name"],
             "balanceCents": entries[0]["balance"] if entries else 0,
+            "phone": customer["phone"], "remindersConsent": customer["reminders_consent"],
+            "lastReminderAt": cursor.fetchone()["last"],
             "items": [{**_entry(row), "kind": row["kind"]} for row in entries],
         }
 
@@ -308,9 +322,83 @@ def list_customers_route(request: Request, ctx: SessionContext = Depends(require
     return list_customers(request, ctx.tenant_id, ctx.user_id)
 
 
+@router.get("/fiado/portfolio")
+def fiado_portfolio(
+    request: Request, ctx: SessionContext = Depends(require_owner),
+    q: str = Query("", max_length=120), unpaid_days: int | None = None,
+    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
+):
+    if unpaid_days not in (None, 7, 30, 60):
+        raise HTTPException(422, "Selecciona 7, 30 o 60 días.")
+    with _transaction(request, ctx.tenant_id, ctx.user_id, snapshot=True) as cur:
+        cur.execute(f"""
+            WITH customers AS (
+                SELECT c.id, c.name, coalesce(sum({_SIGNED_AMOUNT}), 0) AS balance,
+                       max(e.created_at) FILTER (WHERE e.kind='payment') AS last_payment,
+                       min(e.created_at) FILTER (WHERE e.kind='charge') AS first_charge
+                FROM fiado_customers c LEFT JOIN fiado_entries e
+                  ON (e.tenant_id, e.customer_id)=(c.tenant_id, c.id)
+                WHERE c.active GROUP BY c.id
+            ), results AS (
+                SELECT id,name,last_payment FROM customers
+                WHERE (%s = '' OR strpos(lower(name), lower(%s)) > 0) AND (
+                    %s::int IS NULL OR (balance > 0 AND coalesce(last_payment,first_charge) <= now() - %s * interval '1 day')
+                )
+                ORDER BY lower(name),id LIMIT %s OFFSET %s
+            )
+            SELECT
+                (SELECT count(*) FROM customers WHERE balance > 0) AS "customersWithDebt",
+                (SELECT coalesce(sum(balance),0) FROM customers WHERE balance > 0) AS "outstandingCents",
+                (SELECT coalesce(json_agg(json_build_object('id',id,'name',name,'lastPaymentAt',last_payment)
+                                         ORDER BY lower(name),id),'[]') FROM results) AS items
+        """, (q.strip(), q.strip(), unpaid_days, unpaid_days, limit + 1, offset))
+        row = cur.fetchone()
+        return {**row, "items": row["items"][:limit], "hasMore": len(row["items"]) > limit}
+
+
 @router.get("/fiado/customers/{customer_id}")
 def customer_detail_route(customer_id: UUID, request: Request, ctx: SessionContext = Depends(require_owner)):
     return customer_detail(request, ctx.tenant_id, ctx.user_id, customer_id)
+
+
+@router.patch("/fiado/customers/{customer_id}/contact")
+def save_customer_contact(
+    customer_id: UUID, body: CustomerContact, request: Request, ctx: SessionContext = Depends(require_owner),
+):
+    phone = re.sub(r"[ ().-]", "", body.phone.strip())
+    if re.fullmatch(r"[0-9]{10}", phone):
+        phone = "+52" + phone
+    if phone and not re.fullmatch(r"\+[1-9][0-9]{7,14}", phone):
+        raise HTTPException(422, "Escribe un número de 10 dígitos o incluye el prefijo internacional.")
+    if body.remindersConsent and not phone:
+        raise HTTPException(422, "Agrega un número para permitir recordatorios.")
+    with _transaction(request, ctx.tenant_id, ctx.user_id) as cur:
+        _customer(cur, customer_id, for_update=True)
+        cur.execute("UPDATE fiado_customers SET phone=%s, reminders_consent=%s WHERE id=%s",
+                    (phone or None, body.remindersConsent, customer_id))
+    return {"phone": phone or None, "remindersConsent": body.remindersConsent}
+
+
+@router.post("/fiado/customers/{customer_id}/reminders")
+def mark_fiado_reminder(
+    customer_id: UUID, request: Request, key: UUID = Header(alias="Idempotency-Key"),
+    ctx: SessionContext = Depends(require_owner),
+):
+    with _transaction(request, ctx.tenant_id, ctx.user_id) as cur:
+        reminder_id = _lock_intent(cur, ctx.tenant_id, "fiado-reminder", key)
+        customer = _customer(cur, customer_id, for_update=True)
+        cur.execute("SELECT customer_id, sent_at FROM fiado_reminders WHERE id=%s", (reminder_id,))
+        prior = cur.fetchone()
+        if prior:
+            if prior["customer_id"] != customer_id:
+                raise HTTPException(409, "El intento guardado corresponde a otro cliente.")
+            return {"sentAt": prior["sent_at"]}
+        if not customer["reminders_consent"] or not customer["phone"] or _balance(cur, customer_id) <= 0:
+            raise HTTPException(409, "Revisa el saldo y el permiso del cliente para recibir recordatorios.")
+        cur.execute("""INSERT INTO fiado_reminders (id, tenant_id, customer_id, employee_id)
+                       VALUES (%s,%s,%s,%s) RETURNING sent_at""",
+                    (reminder_id, ctx.tenant_id, customer_id, ctx.user_id))
+        return {"sentAt": cur.fetchone()["sent_at"]}
 
 
 @router.post("/fiado/customers/{customer_id}/entries")
@@ -420,6 +508,88 @@ def owner_attention(request: Request, owner: SessionContext = Depends(require_ow
         if request.app.state.inventory_receiving:
             queues["receipts"] = group(_pending_receipts(cur, 5, 0))
         return queues
+
+
+_REPORT_ROWS = """
+WITH movements AS (
+    SELECT id, id AS sale_id, tenant_id, employee_id,
+           coalesce(paid_at, occurred_at, created_at) AS occurred_at,
+           CASE WHEN status = 'paid_cash' THEN 'cash' ELSE 'codi' END AS kind,
+           charged_cents AS cents
+    FROM sales WHERE status IN ('paid_cash', 'paid_pey')
+      AND coalesce(paid_at, occurred_at, created_at) >= %(start)s
+      AND coalesce(paid_at, occurred_at, created_at) < %(stop)s
+    UNION ALL
+    SELECT id, sale_id, tenant_id, employee_id, created_at, kind, amount_cents
+    FROM fiado_entries WHERE created_at >= %(start)s AND created_at < %(stop)s
+), filtered AS (
+    SELECT * FROM movements
+    WHERE (%(kinds)s::text[] IS NULL OR kind = ANY(%(kinds)s))
+      AND (%(employee)s::uuid IS NULL OR employee_id = %(employee)s)
+)
+"""
+_REPORT_LABELS = {"cash": "Efectivo", "codi": "CoDi confirmado", "charge": "Fiado generado", "payment": "Abonos a fiado"}
+
+
+def _spreadsheet_cell(value):
+    text = str(value or "")
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")) else text
+
+
+@router.get("/closing-report")
+def closing_report(
+    request: Request, owner: SessionContext = Depends(require_owner),
+    start: date | None = None, end: date | None = None, employee: UUID | None = None,
+    method: Literal["cash", "codi", "fiado"] | None = None,
+    output: Literal["json", "csv"] = "json",
+    limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0),
+):
+    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
+        cur.execute("SELECT timezone FROM tenants WHERE id=%s", (owner.tenant_id,))
+        try:
+            zone = ZoneInfo(cur.fetchone()["timezone"])
+        except (ValueError, ZoneInfoNotFoundError):
+            zone = ZoneInfo("America/Mexico_City")
+        today = datetime.now(zone).date()
+        start, end = start or today, end or today
+        if start > end or (end - start).days > 30 or end == date.max:
+            raise HTTPException(422, "Selecciona un periodo de hasta 31 días.")
+        kinds = ["charge", "payment"] if method == "fiado" else [method] if method else None
+        query = {"start": datetime.combine(start, time.min, zone),
+                 "stop": datetime.combine(end + timedelta(days=1), time.min, zone),
+                 "kinds": kinds, "employee": employee}
+        cur.execute(_REPORT_ROWS + "SELECT kind, count(*) AS count, sum(cents) AS total FROM filtered GROUP BY kind", query)
+        summary = {row["kind"]: row for row in cur.fetchall()}
+        totals = {kind: summary.get(kind, {}).get("total", 0) for kind in _REPORT_LABELS}
+        count = sum(group["count"] for group in summary.values())
+        if output == "csv" and count > 10000:
+            raise HTTPException(422, "Elige un periodo más corto para exportar hasta 10,000 movimientos.")
+        query.update(limit=10000 if output == "csv" else limit, offset=0 if output == "csv" else offset)
+        cur.execute(_REPORT_ROWS + """
+            SELECT id, sale_id AS "saleId", kind, cents, occurred_at AS "occurredAt",
+                   inventory_actor_name(tenant_id, employee_id) AS employee
+            FROM filtered ORDER BY occurred_at DESC, id DESC, kind LIMIT %(limit)s OFFSET %(offset)s
+        """, query)
+        rows = cur.fetchall()
+    if output == "csv":
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["Concepto", "Folio", "Fecha local", "Empleado", "Importe en centavos MXN"])
+        for row in rows:
+            writer.writerow([_REPORT_LABELS[row["kind"]], row["saleId"] or "",
+                             row["occurredAt"].astimezone(zone).isoformat(),
+                             _spreadsheet_cell(row["employee"]), row["cents"]])
+        writer.writerow([])
+        for kind, total in totals.items():
+            writer.writerow(["Total " + _REPORT_LABELS[kind], "", "", "", total])
+        return Response("\ufeff" + buffer.getvalue(), media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="cierre-{start}-{end}.csv"',
+            "Cache-Control": "no-store",
+        })
+    config = request.app.state.codi_active.get(UUID(owner.tenant_id))
+    return {"items": rows, "totals": totals, "count": count, "hasMore": offset + limit < count,
+            "start": start, "end": end, "timezone": zone.key,
+            "receivingAccountLabel": getattr(config, "receiving_account_label", None)}
 
 
 @router.get("/purchases/pending-receipts")

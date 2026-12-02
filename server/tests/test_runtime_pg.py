@@ -176,6 +176,7 @@ def _apply_migrations(dsn: str) -> None:
                 "012_private_owner_enrollment.sql",
                 "013_console_parity.sql",
                 "014_console_operations.sql",
+                "015_console_followup.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1310,7 +1311,9 @@ def test_private_owner_enrollment_consumes_code_and_recovers_device(migrated_dsn
 
 
 def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, pg_cluster, tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
     from hashlib import sha256
+    from zoneinfo import ZoneInfo
 
     import psycopg
 
@@ -1355,6 +1358,7 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         {"tenantId": tenant, "id": config, "apiKey": "SIMULADO-" + label, "webhookSecret": secret}
         for (tenant, config, _, _), label, secret in zip(fixtures, ("Aurora", "Beta"), (TEST_SECRET, webhook_secret))
     ]
+    mappings[0]["verifiedAccountLast4"] = "1234"
     app = create_production_app(env={
         **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
         "ABARPAY_PG_CODI_CONFIGURATIONS": json.dumps(mappings),
@@ -1493,6 +1497,30 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
         assert a.get("/api/owner/support/sales/bad-id").status_code == 422
         assert a.get("/api/owner/overview").json()["codiReviewCount"] == 0
 
+        cash_day = datetime.now(ZoneInfo("America/Mexico_City")).date()
+        midnight = datetime.combine(cash_day, datetime.min.time(), ZoneInfo("America/Mexico_City"))
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            for when, cents in [(midnight - timedelta(seconds=1), 500), (midnight + timedelta(seconds=1), 800)]:
+                conn.execute("""
+                    INSERT INTO sales (tenant_id,store_id,employee_id,status,payment_method,total_cents,charged_cents,paid_at)
+                    SELECT tenant_id,id,%s,'paid_cash','cash',%s,%s,%s FROM stores WHERE tenant_id=%s
+                """, (first_member["actorId"], cents, cents, when, fixtures[0][0]))
+        report_path = "/api/owner/closing-report"
+        cash_filter = {"start": cash_day.isoformat(), "end": cash_day.isoformat(),
+                       "method": "cash", "employee": first_member["actorId"]}
+        assert a.get("/api/owner/overview").json()["cashSalesCents"] == 800
+        report = a.get(report_path, params=cash_filter)
+        assert report.status_code == 200, report.text
+        assert report.json()["totals"] == {"cash": 800, "codi": 0, "charge": 0, "payment": 0}
+        assert report.json()["receivingAccountLabel"] == "Cuenta •••• 1234"
+        assert report.json()["count"] == 1
+        assert b.get(report_path, params=cash_filter).json()["count"] == 0
+        assert b.get(report_path).json()["receivingAccountLabel"] is None
+        csv_report = a.get(report_path, params={**cash_filter, "output": "csv"})
+        assert csv_report.headers["content-type"].startswith("text/csv")
+        assert "Total Efectivo,,,,800" in csv_report.text
+        assert a.get(report_path, params={"start": "2000-01-01", "end": "2000-02-15"}).status_code == 422
+
         orders = "/api/owner/purchases/orders"
         tasks = "/api/owner/tasks"
         settings = "/api/owner/settings"
@@ -1500,6 +1528,33 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
 
         def write(client, path, data, csrf, key=None):
             return client.post(path, json=data, headers={**csrf, "Idempotency-Key": key or str(uuid.uuid4())})
+
+        customers = "/api/owner/fiado/customers"
+        customer = write(a, customers, {"name": "Cuenta QA"}, a_csrf).json()["id"]
+        detail = f"{customers}/{customer}"
+        for kind, cents in [("charge", 1250), ("payment", 250)]:
+            assert write(a, detail + "/entries", {"kind": kind, "amountCents": cents, "note": "QA"}, a_csrf).status_code == 200
+        assert a.get(report_path, params={"method": "fiado"}).json()["totals"] == {
+            "cash": 0, "codi": 0, "charge": 1250, "payment": 250,
+        }
+        assert write(a, detail + "/reminders", {}, a_csrf).status_code == 409
+        contact = {"phone": "5512340010", "remindersConsent": True}
+        assert b.patch(detail + "/contact", json=contact, headers=b_csrf).status_code == 404
+        assert a.patch(detail + "/contact", json=contact, headers=a_csrf).json()["phone"] == "+525512340010"
+        reminder_key = str(uuid.uuid4())
+        reminder = write(a, detail + "/reminders", {}, a_csrf, reminder_key)
+        assert reminder.status_code == 200, reminder.text
+        assert write(a, detail + "/reminders", {}, a_csrf, reminder_key).json() == reminder.json()
+        assert write(b, detail + "/reminders", {}, b_csrf, reminder_key).status_code == 404
+        portfolio = a.get("/api/owner/fiado/portfolio", params={"q": "cuenta", "unpaid_days": 7}).json()
+        assert portfolio["items"] == [] and portfolio["outstandingCents"] == 1000
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE fiado_entries SET created_at=now()-interval '10 days' WHERE customer_id=%s", (customer,))
+            assert conn.execute("SELECT count(*) FROM fiado_reminders WHERE customer_id=%s", (customer,)).fetchone()[0] == 1
+        portfolio = a.get("/api/owner/fiado/portfolio", params={"q": "cuenta", "unpaid_days": 7}).json()
+        assert portfolio["items"][0]["id"] == customer
+        assert set(portfolio["items"][0]) == {"id", "name", "lastPaymentAt"}
+        assert b.get("/api/owner/fiado/portfolio").json()["outstandingCents"] == 0
 
         for index, (owner, other, csrf, other_csrf, auth, user) in enumerate([
             (a, b, a_csrf, b_csrf, employee_auth, first_member["actorId"]),
@@ -1546,6 +1601,15 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
                 assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (12000,)
                 assert conn.execute("SELECT count(*) FROM inventory_movements WHERE receipt_id=%s", (receipt,)).fetchone() == (1,)
+
+            followup = "/api/owner/purchases/follow-up"
+            assert order_id in [item["id"] for item in owner.get(followup).json()["items"]]
+            assert order_id not in [item["id"] for item in other.get(followup).json()["items"]]
+            assert owner.get(followup, params={"state": "stalled"}).json()["items"] == []
+            with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+                conn.execute("UPDATE purchase_orders SET created_at=now()-interval '8 days',issued_at=now()-interval '8 days' WHERE id=%s", (order_id,))
+                conn.execute("UPDATE receipts SET created_at=now()-interval '8 days' WHERE id=%s", (receipt,))
+            assert owner.get(followup, params={"state": "stalled"}).json()["items"][0]["id"] == order_id
 
             task = write(owner, tasks, {"title": f"Contar {index}", "employeeId": user}, csrf)
             assert task.status_code == 200, task.text
@@ -1603,8 +1667,18 @@ def test_console_close_private_invites_and_management_two_tenants(migrated_dsn, 
             "currentPassword": staff_password, "newPassword": secrets.token_urlsafe(24),
         })
         assert updated.status_code == 200, updated.text
+        queue_ticket = write(a, tickets, {"saleId": charges[0]["saleId"], "note": "QA pendiente"}, a_csrf).json()["id"]
+        assert a.get(mgmt + f"/{fixtures[0][0]}/support").status_code == 401
+        open_a = staff.get(mgmt + f"/{fixtures[0][0]}/support").json()["items"]
+        assert [(item["id"], item["saleStatus"]) for item in open_a] == [(queue_ticket, "paid_pey")]
+        assert "note" not in open_a[0]
+        assert staff.get(mgmt + f"/{fixtures[1][0]}/support").json()["items"] == []
         directory = staff.get(mgmt).json()["items"]
         assert all(any(item["id"] == row[0] and item["codiConfigured"] and item["ownerEnrolled"] for item in directory) for row in fixtures)
+        readiness = {item["id"]: item for item in directory}
+        assert readiness[fixtures[0][0]]["openTicketCount"] == 1
+        assert readiness[fixtures[1][0]]["openTicketCount"] == 0
+        assert all(readiness[row[0]]["employeeLinked"] and readiness[row[0]]["lastVerifiedPaymentAt"] for row in fixtures)
         assert staff.get(mgmt, params={"q": fixtures[1][0]}).json()["items"][0]["id"] == fixtures[1][0]
         origin = {"Origin": "https://testserver"}
         body = {"name": "Comercio aprovisionado", "ownerName": "Dueño QA", "reason": "Alta de prueba"}

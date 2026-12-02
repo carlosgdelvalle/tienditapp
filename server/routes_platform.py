@@ -47,6 +47,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from .db_pg import set_tenant_context
 from .identity import sha256_hex
 
 from .platform_auth import (
@@ -593,16 +594,23 @@ def register(app: Any) -> None:
             raise auth_error(error) from error
         return JSONResponse(content={"staff": staff.payload()})
 
-    @api.get("/management/tenants")
-    def management_tenants(request: Request, q: str = "", offset: int = 0) -> JSONResponse:
+    def management_reader(request: Request):
         staff = _require_staff(request, store, set(SUPER_ROLES) | {"operations"})
+        if staff.must_change_password:
+            raise HTTPException(403, "Cambia tu contraseña para continuar.")
         pool = getattr(request.app.state, "pool", None)
         if pool is None:
             raise HTTPException(404, "Management requiere PostgreSQL.")
+        return staff, pool
+
+    @api.get("/management/tenants")
+    def management_tenants(request: Request, q: str = "", offset: int = 0) -> JSONResponse:
+        staff, pool = management_reader(request)
         if not 0 <= offset <= 10000 or len(q) > 120:
             raise HTTPException(422, "Revisa la búsqueda e intenta de nuevo.")
         pattern = q.strip()
         with pool.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             rows = conn.execute(
                 """SELECT id, name, status, timezone, owner_auth.tenant_owner_enrolled(id) FROM tenants
                    WHERE strpos(lower(name), lower(%s)) > 0 OR id::text = %s
@@ -610,14 +618,51 @@ def register(app: Any) -> None:
                    ORDER BY lower(name), id LIMIT 51 OFFSET %s""",
                 (pattern, pattern, pattern, offset),
             ).fetchall()
+            items = []
+            for tenant, name, status, timezone, enrolled in rows[:50]:
+                set_tenant_context(conn, tenant_id=str(tenant), user_id="")
+                first_employee, last_payment, tickets = conn.execute("""
+                    SELECT owner_auth.tenant_employee_linked(%s), (
+                        SELECT max(p.received_at) FROM payments p JOIN sales s
+                            ON (s.tenant_id,s.id) = (p.tenant_id,p.sale_id)
+                        WHERE p.tenant_id=%s AND s.status='paid_pey' AND p.applied
+                          AND p.source IN ('webhook','reconcile')
+                    ), (SELECT count(*) FROM support_tickets WHERE tenant_id=%s AND status='open')
+                """, (tenant, tenant, tenant)).fetchone()
+                items.append({
+                    "id": str(tenant), "name": name, "status": status, "timezone": timezone,
+                    "codiConfigured": tenant in request.app.state.codi_active, "ownerEnrolled": enrolled,
+                    "employeeLinked": first_employee, "lastVerifiedPaymentAt": last_payment.isoformat() if last_payment else None,
+                    "openTicketCount": tickets,
+                })
         return JSONResponse(content={
-            "items": [
-                {"id": str(tenant), "name": name, "status": status, "timezone": timezone,
-                 "codiConfigured": tenant in request.app.state.codi_active, "ownerEnrolled": enrolled}
-                for tenant, name, status, timezone, enrolled in rows[:50]
-            ],
+            "items": items,
             "hasMore": len(rows) > 50,
             "canProvision": request.app.state.private_owner_enrollment and staff.role in SUPER_ROLES and not staff.must_change_password,
+        }, headers={"Cache-Control": "no-store"})
+
+    @api.get("/management/tenants/{tenant_id}/support")
+    def management_support(tenant_id: UUID, request: Request, offset: int = 0):
+        _, pool = management_reader(request)
+        if not 0 <= offset <= 10000:
+            raise HTTPException(422, "Revisa la página de tickets.")
+        with pool.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            set_tenant_context(conn, tenant_id=str(tenant_id), user_id="")
+            tenant = conn.execute("SELECT name FROM tenants WHERE id=%s", (tenant_id,)).fetchone()
+            if not tenant:
+                raise HTTPException(404, "Comercio no encontrado.")
+            rows = conn.execute("""
+                SELECT t.id,t.sale_id,t.created_at,s.status FROM support_tickets t
+                LEFT JOIN sales s ON (s.tenant_id,s.id)=(t.tenant_id,t.sale_id)
+                WHERE t.tenant_id=%s AND t.status='open'
+                ORDER BY t.created_at,t.id LIMIT 51 OFFSET %s
+            """, (tenant_id, offset)).fetchall()
+        return JSONResponse({
+            "name": tenant[0], "hasMore": len(rows) > 50,
+            "items": [{"id": str(ticket), "saleId": str(sale) if sale else None,
+                       "createdAt": created.isoformat(), "saleStatus": status}
+                      for ticket, sale, created, status in rows[:50]],
         }, headers={"Cache-Control": "no-store"})
 
     def management_write(request: Request):

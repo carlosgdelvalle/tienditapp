@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 014_console_operations.sql,
+runtime concern: apply migrations/001_schema.sql through 015_console_followup.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -337,6 +337,14 @@ def _onboarding_error_handler(request: Request, exc: OnboardingError) -> JSONRes
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
 
+def _verified_account_label(last_four: str | None) -> str | None:
+    if last_four is None or last_four == "":
+        return None
+    if not isinstance(last_four, str) or len(last_four) != 4 or not last_four.isascii() or not last_four.isdigit():
+        raise ValueError("Expected four digits for the verified account")
+    return f"Cuenta •••• {last_four}"
+
+
 def create_production_app(
     settings: Settings | None = None,
     *,
@@ -363,9 +371,11 @@ def create_production_app(
             raise ValueError
         parsed_codi = [
             (UUID(row["tenantId"]), UUID(row["id"]), row["apiKey"].strip(),
-             row["webhookSecret"].strip(), row.get("active", True))
+             row["webhookSecret"].strip(), row.get("active", True),
+             _verified_account_label(row.get("verifiedAccountLast4")))
             for row in additional_codi
         ]
+        legacy_account_label = _verified_account_label(environ.get("ABARPAY_PG_CODI_VERIFIED_ACCOUNT_LAST4"))
         configured_keys = [(row[0], row[2], row[3]) for row in parsed_codi]
         if codi_tenant:
             configured_keys.append((codi_tenant, codi_key, codi_secret))
@@ -397,7 +407,7 @@ def create_production_app(
     inventory_tables = ("inventory_intents", "inventory_cases") if inventory_enabled else ()
     receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
     try:
-        _verify_invariants(verify_conn, inventory_tables + receiving_tables)
+        _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders",))
         if codi_tenant or parsed_codi:
             verify_conn.execute(
                 "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_configuration_id FROM sales LIMIT 0"
@@ -438,12 +448,12 @@ def create_production_app(
             if pey_client is None:
                 owned_providers.append(legacy_client)
             configs[None] = active_configs[codi_tenant] = CodiConfiguration(
-                codi_tenant, None, legacy_client, codi_secret,
+                codi_tenant, None, legacy_client, codi_secret, legacy_account_label,
             )
-        for tenant_id, config_id, api_key, secret, active in parsed_codi:
+        for tenant_id, config_id, api_key, secret, active, account_label in parsed_codi:
             provider = PeyClient(api_key)
             owned_providers.append(provider)
-            configs[config_id] = CodiConfiguration(tenant_id, config_id, provider, secret)
+            configs[config_id] = CodiConfiguration(tenant_id, config_id, provider, secret, account_label)
             if active:
                 active_configs[tenant_id] = configs[config_id]
 

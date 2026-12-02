@@ -1,8 +1,9 @@
 """Linked purchase orders and receipts using the PostgreSQL inventory ledger."""
 
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from .auth_routes import IdentityContext, SessionContext, require_owner
@@ -296,6 +297,32 @@ def browser_receiving(request: Request, owner: SessionContext = Depends(require_
 @console_router.get("/orders")
 def browser_orders(request: Request, actor=Depends(browser_receiving)):
     return orders(request, *actor)
+
+
+@console_router.get("/follow-up")
+def browser_purchase_followup(
+    request: Request, state: Literal["open", "stalled"] = "open",
+    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
+    actor=Depends(browser_receiving),
+):
+    tenant, ctx = actor
+    with inventory_transaction(request, tenant, ctx, owner=True) as (cur, _):
+        cur.execute("""WITH orders_due AS (
+            SELECT o.id, o.supplier_name AS supplier, o.status,
+                   greatest(o.created_at, o.issued_at, max(r.created_at)) AS last_activity
+            FROM purchase_orders o LEFT JOIN receipts r
+              ON (r.tenant_id, r.purchase_order_id) = (o.tenant_id, o.id)
+            WHERE o.status IN ('issued','partial')
+              AND EXISTS (SELECT FROM purchase_order_lines l
+                          WHERE (l.tenant_id,l.order_id) = (o.tenant_id,o.id))
+            GROUP BY o.id
+        )
+        SELECT id,supplier,status,last_activity AS "lastActivityAt",
+               last_activity <= now() - interval '7 days' AS stalled
+        FROM orders_due WHERE NOT %s OR last_activity <= now() - interval '7 days'
+        ORDER BY last_activity,id LIMIT %s OFFSET %s""", (state == "stalled", limit + 1, offset))
+        rows = cur.fetchall()
+    return {"items": rows[:limit], "hasMore": len(rows) > limit}
 
 
 @console_router.post("/orders")

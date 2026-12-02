@@ -30,6 +30,7 @@ class CodiConfiguration:
     id: UUID | None
     provider: PeyClient = field(repr=False)
     secret: str = field(repr=False)
+    receiving_account_label: str | None = None
 
 
 class Line(BaseModel):

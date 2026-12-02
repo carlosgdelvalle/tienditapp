@@ -2,7 +2,7 @@
 
 window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern}) => {
   const $ = id => document.getElementById(id);
-  const sections = ['compras', 'tareas', 'soporte', 'ajustes'];
+  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre'];
   const orderLabels = {draft: 'Borrador', issued: 'Emitido', partial: 'Recepción parcial', received: 'Recibido', canceled: 'Cancelado'};
   const purchases = '/api/owner/purchases';
   const taskPath = '/api/owner/tasks';
@@ -109,22 +109,28 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     return parsed;
   }
 
-  async function loadPendingReceipts(valid, offset) {
+  async function loadPurchaseQueue(valid, filter, offset) {
     const limit = 20;
-    const path = purchases + '/pending-receipts?limit=' + limit + '&offset=' + offset;
+    const receipts = filter === 'por_aprobar';
+    const titles = {por_aprobar: 'Recepciones por aprobar', pendientes: 'Pedidos con cantidades pendientes',
+      sin_avance: 'Entregas sin avance en 7 días'};
+    const path = purchases + (receipts ? '/pending-receipts?' : '/follow-up?state=' +
+      (filter === 'sin_avance' ? 'stalled' : 'open') + '&') + 'limit=' + limit + '&offset=' + offset;
     const data = await api(path);
     if (!valid()) return;
-    const list = element('ul', null, data.items.map(receipt => element('li', null, [
-      link(receipt.shipmentRef + ' · ' + receipt.supplier,
-        '#/compras?pedido=' + receipt.orderId + '&recepcion=' + receipt.id),
+    const list = element('ul', null, data.items.map(item => element('li', null, [
+      receipts ? link(item.shipmentRef + ' · ' + item.supplier,
+        '#/compras?pedido=' + item.orderId + '&recepcion=' + item.id)
+        : link(item.supplier + ' · ' + orderLabels[item.status] + (item.stalled ? ' · Sin avance' : ''),
+          '#/compras?pedido=' + item.id),
     ])));
     list.className = 'records';
-    const page = pos => '#/compras?filtro=por_aprobar&desde=' + pos;
+    const page = pos => '#/compras?filtro=' + filter + '&desde=' + pos;
     const panel = $('compras-body');
-    panel.replaceChildren(link('Todos los pedidos', '#/compras'), element('h3', 'Recepciones por aprobar'), list);
+    panel.replaceChildren(link('Todos los pedidos', '#/compras'), element('h3', titles[filter]), list);
     if (offset) panel.append(link('Anteriores', page(Math.max(0, offset - limit))));
     if (data.hasMore) panel.append(link('Siguientes', page(offset + limit)));
-    status('compras-status', data.items.length ? '' : 'No hay recepciones por aprobar en esta página.');
+    status('compras-status', data.items.length ? '' : 'No hay resultados para este filtro.');
   }
 
   async function loadPurchases(valid) {
@@ -156,7 +162,13 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       rows.append(row);
     }
     addLine();
-    panel.replaceChildren(link('Recepciones por aprobar', '#/compras?filtro=por_aprobar'), list, element('h3', 'Nuevo pedido'), products.length ?
+    const queues = element('div', null, [
+      link('Recepciones por aprobar', '#/compras?filtro=por_aprobar'),
+      link('Pedidos con cantidades pendientes', '#/compras?filtro=pendientes'),
+      link('Entregas sin avance', '#/compras?filtro=sin_avance'),
+    ]);
+    queues.className = 'row';
+    panel.replaceChildren(queues, list, element('h3', 'Nuevo pedido'), products.length ?
       form('Guardar borrador', operation('compras', async check => {
         const result = await write(purchases + '/orders', {supplier: supplier.field.value, lines: lines.map(line => ({
           productId: line.product.field.value, quantityMilli: amount(line.qty.field, 3),
@@ -311,6 +323,54 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     if (folio) await showTrace(valid, folio, expected);
   }
 
+  async function loadClosing(valid) {
+    const path = '/api/owner/closing-report';
+    const [today, team] = await Promise.all([api(path), api('/api/tenant/members')]);
+    if (!valid()) return;
+    const from = input('Desde', {type: 'date', value: today.start, required: true});
+    const to = input('Hasta', {type: 'date', value: today.end, required: true});
+    const method = select('Método', [['', 'Todos'], ['cash', 'Efectivo'], ['codi', 'CoDi'], ['fiado', 'Fiado']]);
+    const employee = select('Empleado', [['', 'Todos'], ...team.items.map(member =>
+      [member.userId, member.name || member.email || 'Integrante'])]);
+    const result = element('div');
+    const labels = {cash: 'Efectivo', codi: 'CoDi confirmado', charge: 'Fiado generado', payment: 'Abonos a fiado'};
+    const limit = 30;
+    function paint(report, params, offset) {
+      const totals = element('dl');
+      totals.className = 'metrics';
+      for (const [kind, label] of Object.entries(labels)) {
+        totals.append(element('div', null, [element('dt', label), element('dd', money(report.totals[kind]))]));
+      }
+      const date = new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short', timeZone: report.timezone});
+      const rows = element('ul', null, report.items.map(row => element('li', null, [
+        element('strong', labels[row.kind] + ' · ' + money(row.cents)),
+        element('small', [date.format(new Date(row.occurredAt)), row.employee].filter(Boolean).join(' · ')),
+        ...(row.saleId ? [link('Consultar folio ' + row.saleId, '#/soporte?folio=' + row.saleId)] : []),
+      ])));
+      rows.className = 'records';
+      result.replaceChildren(totals);
+      if (report.receivingAccountLabel) result.append(element('p', 'Destino CoDi verificado · ' + report.receivingAccountLabel));
+      if (report.count <= 10000) result.append(link('Descargar CSV', path + '?' + new URLSearchParams({...params, output: 'csv'})));
+      else result.append(element('p', 'Elige un periodo más corto para exportar.'));
+      result.append(rows);
+      if (offset) result.append(button('Anteriores', operation('cierre', check => fetchPage(check, params, offset - limit))));
+      if (report.hasMore) result.append(button('Siguientes', operation('cierre', check => fetchPage(check, params, offset + limit))));
+      status('cierre-status', rows.childElementCount ? '' : 'No hay movimientos en el periodo seleccionado.');
+    }
+    async function fetchPage(check, params, offset = 0) {
+      const report = await api(path + '?' + new URLSearchParams({...params, offset, limit}));
+      if (check()) paint(report, params, offset);
+    }
+    const controls = form('Consultar cierre', operation('cierre', check => {
+      const params = {start: from.field.value, end: to.field.value};
+      if (method.field.value) params.method = method.field.value;
+      if (employee.field.value) params.employee = employee.field.value;
+      return fetchPage(check, params);
+    }), [from.label, to.label, method.label, employee.label]);
+    $('cierre-body').replaceChildren(controls, result);
+    paint(today, {start: today.start, end: today.end}, 0);
+  }
+
   async function loadSettings(valid) {
     const path = '/api/owner/settings';
     const profile = await api(path);
@@ -330,7 +390,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('ajustes-status', '');
   }
 
-  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings};
+  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings, cierre: loadClosing};
   return {
     load(section, search) {
       if (!loaders[section]) return false;
@@ -343,9 +403,9 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
           const receiptId = search.get('recepcion');
           if (!uuidPattern.test(id) || (receiptId !== null && !uuidPattern.test(receiptId))) throw unavailable();
           await openOrder(id, valid, receiptId);
-        } else if (section === 'compras' && search.get('filtro') === 'por_aprobar') {
+        } else if (section === 'compras' && ['por_aprobar', 'pendientes', 'sin_avance'].includes(search.get('filtro'))) {
           const offset = Number(search.get('desde'));
-          await loadPendingReceipts(valid, Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
+          await loadPurchaseQueue(valid, search.get('filtro'), Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
         } else if (section === 'soporte' && search.has('folio')) {
           const folio = search.get('folio');
           if (!uuidPattern.test(folio)) throw unavailable();

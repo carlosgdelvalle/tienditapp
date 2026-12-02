@@ -113,7 +113,7 @@ En el primer arranque de Render, `python -m server.render_cutover` crea en el di
 - Aplicar la migración 013. El cierre usa la zona horaria del comercio y el importe cobrado para CoDi confirmado. Pendientes y por conciliar tienen sus propios contadores.
 - Con el modo privado, Equipo emite enlaces de un solo uso con permisos y vencimiento de 24 horas. Android debe incluir el flujo de inscripción privada de empleados. Pegar el enlace solo en el canal privado seleccionado por el dueño.
 - Para los comercios adicionales, guardar `ABARPAY_PG_CODI_CONFIGURATIONS` en el entorno secreto de Render como arreglo JSON. Cada objeto tiene `tenantId`, `id` (UUID de versión), `apiKey`, `webhookSecret` y `active` (opcional, por defecto true). Configurar `/webhooks/pey/<id>` en PEY. Mantener las versiones anteriores con `active=false` mientras se pueden liquidar sus QR. La configuración CDV inicial conserva la ruta `/webhooks/pey`; dejarla disponible junto con sus credenciales durante la transición.
-- En `/platform`, Management ofrece un directorio real y de solo lectura para propietario, administrador y operaciones. Muestra el estado actual del comercio, vinculación del dueño y configuración de CoDi. Los demás paneles internos conservan sus datos SIMULADOS.
+- En `/platform`, Management muestra el estado del comercio, la vinculación del equipo y la configuración de CoDi. Crecimiento, Ingresos y Datos conservan sus datos SIMULADOS.
 
 ## Compras, operación y aprovisionamiento
 
@@ -124,3 +124,13 @@ Aplicar la migración 014 antes de desplegar. Activar `ABARPAY_INVENTORY_RECEIVI
 Para reemplazar el dispositivo de un empleado, sincronizar antes las ventas sin conexión. En Equipo, editar el miembro y seleccionar **Vincular nuevo celular**. El enlace privado se usa en el dispositivo nuevo. El anterior sigue vinculado hasta el canje; entonces se revocan sus sesiones y se conserva el historial del empleado. Un enlace nuevo reemplaza el anterior. La operación está acotada a empleados de un solo comercio.
 
 En **Management**, propietario y administrador del equipo Abarpay pueden crear un comercio, emitir y revocar el código inicial del dueño y consultar la auditoría. Operaciones conserva el directorio de solo lectura. Configurar `PUBLIC_BASE_URL` con el origen HTTPS de la consola para verificar el origen de las escrituras. La emisión y la revocación requieren motivo y el código se entrega en privado. La configuración bancaria sigue el procedimiento separado de CoDi.
+
+
+## Cierre histórico, cobranzas y soporte de comercios
+
+Aplicar la migración 015 antes de publicar esta entrega. Agrega el registro de recordatorios bajo RLS y una consulta acotada que verifica la vinculación de empleados. La versión anterior puede seguir ejecutándose con el esquema actualizado.
+
+- **Cierre histórico.** Máximo 31 días por consulta y 10,000 movimientos por CSV. Se usa la zona horaria del comercio, importes en centavos y fecha de confirmación o cobro para las ventas pagadas. Si ya se verificó el destino CoDi, se puede configurar `verifiedAccountLast4` en la versión activa del arreglo existente, o `ABARPAY_PG_CODI_VERIFIED_ACCOUNT_LAST4` para la configuración inicial. Guardar sólo cuatro dígitos. Dejarlo ausente cuando no haya verificación.
+- **Fiado.** El dueño registra el consentimiento y abre WhatsApp tras revisar el mensaje. La aplicación sólo registra el envío cuando el dueño lo marca. El registro no almacena el mensaje ni confirma su entrega.
+- **Compras.** Se considera sin avance un pedido con saldo pendiente y siete días desde su emisión o última recepción, lo que haya ocurrido después.
+- **Salud.** El personal autorizado ve un listado real de comercios y tickets abiertos. El detalle del ticket muestra folio, estado y antigüedad. Notas de clientes y datos bancarios quedan fuera de la vista de staff.

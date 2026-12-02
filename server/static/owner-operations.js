@@ -7,6 +7,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   const writes = new Set();
   let adjustment;
   let customer;
+  let reminderContact;
+  let fiadoOffset = 0;
+  let fiadoFilters = new URLSearchParams();
   let teamMember;
   let adjustmentTrigger;
   let teamTrigger;
@@ -227,17 +230,37 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     return cents < 0 ? 'Saldo a favor ' + money(-cents) : 'Saldo pendiente ' + money(cents);
   }
 
-  function loadFiado() {
+  function loadFiado(offset = fiadoOffset) {
     syncCustomerForm();
     syncFiadoForm();
-    return loadSection('fiado', '/api/owner/fiado/customers', data => {
+    const limit = 20;
+    const params = new URLSearchParams(fiadoFilters);
+    params.set('offset', offset);
+    params.set('limit', limit);
+    return loadSection('fiado', '/api/owner/fiado/portfolio?' + params, data => {
+      fiadoOffset = offset;
+      $('fiado-prev').hidden = offset === 0;
+      $('fiado-next').hidden = !data.hasMore;
+      $('fiado-portfolio-total').textContent = money(data.outstandingCents) + ' por cobrar · ' +
+        data.customersWithDebt + ' clientes con saldo';
       $('fiado-items').replaceChildren(...data.items.map(item => record(
         item.name,
-        balanceLabel(item.balanceCents),
+        item.lastPaymentAt ? 'Último abono ' + formatDate(Date.parse(item.lastPaymentAt) / 1000) : 'Sin abonos registrados',
         actionButton('Ver cuenta', 'Ver cuenta de ' + item.name, () => openCustomer(item)),
       )));
-      if (!data.items.length) status('fiado-status', 'Todavía no hay clientes de fiado.');
+      if (!data.items.length) status('fiado-status', 'No hay clientes que coincidan con la búsqueda.');
     });
+  }
+
+  function resetReminder() {
+    reminderContact = null;
+    $('fiado-contact').reset();
+    $('fiado-message').textContent = '';
+    $('fiado-reminder-last').textContent = '';
+    $('fiado-whatsapp').removeAttribute('href');
+    $('fiado-preview').hidden = true;
+    $('fiado-reminder-preview').hidden = true;
+    status('fiado-reminder-status', '');
   }
 
   function openCustomer(item) {
@@ -249,6 +272,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
       return;
     }
     if (item.id !== customer?.id) {
+      resetReminder();
       $('fiado-entry-form').reset();
       $('fiado-entries').replaceChildren();
       status('fiado-entry-status', '');
@@ -270,6 +294,13 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     if (!customer) return;
     return loadSection('fiado-detail', customerRoute(customer), data => {
       $('fiado-balance').textContent = balanceLabel(data.balanceCents);
+      reminderContact = data;
+      $('fiado-phone').value = data.phone || '';
+      $('fiado-consent').checked = data.remindersConsent;
+      $('fiado-preview').hidden = !(data.phone && data.remindersConsent && data.balanceCents > 0);
+      $('fiado-reminder-preview').hidden = true;
+      $('fiado-reminder-last').textContent = data.lastReminderAt
+        ? 'Último recordatorio registrado · ' + formatDate(Date.parse(data.lastReminderAt) / 1000) : 'Sin recordatorios registrados.';
       $('fiado-entries').replaceChildren(...data.items.map(entry => {
         const kind = entry.kind === 'payment' ? 'Abono' : 'Cargo';
         return record(kind + ' · ' + money(entry.amountCents), [entry.note, formatDate(entry.createdAt)].filter(Boolean).join(' · '));
@@ -319,7 +350,61 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   });
   $('retry-customer').addEventListener('click', () => saveCustomer());
   $('retry-fiado').addEventListener('click', () => saveFiado());
-  $('refresh-fiado').addEventListener('click', loadFiado);
+  $('refresh-fiado').addEventListener('click', () => loadFiado());
+  $('fiado-filter').addEventListener('submit', event => {
+    event.preventDefault();
+    fiadoFilters = new URLSearchParams({q: $('fiado-query').value});
+    if ($('fiado-unpaid').value) fiadoFilters.set('unpaid_days', $('fiado-unpaid').value);
+    loadFiado(0);
+  });
+  $('fiado-prev').addEventListener('click', () => loadFiado(Math.max(0, fiadoOffset - 20)));
+  $('fiado-next').addEventListener('click', () => loadFiado(fiadoOffset + 20));
+
+  $('fiado-contact').addEventListener('input', () => {
+    $('fiado-preview').hidden = true;
+    $('fiado-reminder-preview').hidden = true;
+  });
+  $('fiado-contact').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!customer) return;
+    const selected = customer;
+    const identity = session();
+    const control = event.submitter;
+    if (control) control.disabled = true;
+    try {
+      await api(customerRoute(selected) + '/contact', {method: 'PATCH', body: {
+        phone: $('fiado-phone').value, remindersConsent: $('fiado-consent').checked,
+      }});
+      if (session() === identity && customer === selected) {
+        status('fiado-reminder-status', 'Contacto guardado.');
+        await loadCustomer();
+      }
+    } catch (error) {
+      if (session() === identity && customer === selected) requestError('fiado-reminder-status', error, 'No se pudo guardar el contacto.');
+    } finally { if (control) control.disabled = false; }
+  });
+  $('fiado-preview').addEventListener('click', () => {
+    const phone = reminderContact?.phone?.replace(/^\+/, '');
+    if (!/^[1-9][0-9]{7,14}$/.test(phone || '')) {
+      status('fiado-reminder-status', 'Guarda un número válido.', true);
+      return;
+    }
+    const message = 'Hola, ' + customer.name + '. Te escribimos de ' + $('store-name').textContent +
+      ' para recordarte que tienes un saldo pendiente. Cuando puedas, comunícate con nosotros para revisarlo. Gracias.';
+    $('fiado-message').textContent = message;
+    $('fiado-whatsapp').href = 'https://wa.me/' + phone + '?text=' + encodeURIComponent(message);
+    $('fiado-reminder-preview').hidden = false;
+    $('fiado-whatsapp').focus();
+  });
+  $('fiado-mark-sent').addEventListener('click', () => {
+    if (!customer) return;
+    const selected = customer;
+    const section = 'reminder.' + selected.id;
+    const control = $('fiado-mark-sent');
+    submit(section, 'fiado-reminder-status', {url: customerRoute(selected) + '/reminders'}, async () => {
+      if (customer === selected) await loadCustomer();
+    }, () => { control.disabled = writes.has(section); });
+  });
   $('refresh-fiado-detail').addEventListener('click', loadCustomer);
 
   function syncExpenseForm() {
@@ -545,6 +630,13 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
       $('team-invite-name').disabled = true;
       adjustment = null;
       customer = null;
+      resetReminder();
+      fiadoOffset = 0;
+      fiadoFilters = new URLSearchParams();
+      $('fiado-filter').reset();
+      $('fiado-portfolio-total').textContent = '';
+      $('fiado-prev').hidden = true;
+      $('fiado-next').hidden = true;
       teamMember = null;
       clearInviteLink();
       for (const id of ['adjust-panel', 'fiado-detail', 'team-editor']) $(id).hidden = true;

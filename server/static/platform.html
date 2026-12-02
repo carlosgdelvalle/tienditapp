@@ -218,7 +218,7 @@
     <div class="topbar">
       <div class="brand">
         <h1>Abarpay · Plataforma</h1>
-        <span class="badge">SIMULADO</span>
+        <span class="badge" id="simulation-badge">SIMULADO</span>
       </div>
       <div class="spacer"></div>
       <div class="account" id="account" hidden>
@@ -382,6 +382,7 @@
     }
 
     function showLogin(info) {
+      $("simulation-badge").hidden = false;
       var options = info || {};
       $("app-view").hidden = true;
       $("invite-view").hidden = true;
@@ -450,7 +451,7 @@
         });
         tabsEl.appendChild(button);
       });
-      var showEmpty = !["equipo", "management"].includes(state.activeId);
+      var showEmpty = !["equipo", "management", "salud"].includes(state.activeId);
       $("emptyToggle").closest(".controls").hidden = !showEmpty;
     }
 
@@ -686,34 +687,44 @@
       }
     }
 
+    let managementRevision = 0;
     async function renderManagement(query = "", offset = 0) {
+      const revision = ++managementRevision;
       const staff = state.staff;
+      const view = state.activeId;
+      const currentView = () => state.staff === staff && state.activeId === view && managementRevision === revision;
       showLoading();
       try {
         const data = await api("/api/platform/management/tenants?q=" + encodeURIComponent(query) + "&offset=" + offset);
-        if (state.staff !== staff || state.activeId !== "management") return;
+        if (!currentView()) return;
+        const canProvision = view === "management" && data.canProvision;
         const labels = {active: "Activo", suspended: "Suspendido", closed: "Cerrado"};
         $("panel").innerHTML =
-          '<h2>Comercios</h2><form id="merchant-search" class="row"><label>Nombre o ID <input id="merchant-query"></label>' +
+          '<h2>' + (view === 'salud' ? 'Soporte de comercios' : 'Comercios') + '</h2><form id="merchant-search" class="row"><label>Nombre o ID <input id="merchant-query"></label>' +
           '<button>Buscar</button></form><ul>' +
           data.items.map(item => '<li><strong>' + esc(item.name) + '</strong> · ' + esc(labels[item.status] || item.status) +
             ' · CoDi ' + (item.codiConfigured ? 'configurado' : 'sin configurar') +
             ' · ' + (item.ownerEnrolled ? 'Dueño vinculado' : 'Dueño por vincular') +
+            '<p>' + (item.employeeLinked ? 'Empleado vinculado' : 'Sin empleado vinculado') + ' · ' +
+            (item.lastVerifiedPaymentAt ? 'Último CoDi verificado ' +
+              esc(new Date(item.lastVerifiedPaymentAt).toLocaleString('es-MX', {timeZone: item.timezone})) : 'Sin pagos CoDi verificados') +
+            ' · ' + esc(item.openTicketCount) + ' tickets abiertos</p>' +
+            '<button type="button" data-merchant-support="' + esc(item.id) + '">Ver soporte</button> ' +
             '<div class="muted">' + esc(item.id) + ' · ' + esc(item.timezone) + '</div>' +
-            (data.canProvision && item.status === "active" && !item.ownerEnrolled ?
+            (canProvision && item.status === "active" && !item.ownerEnrolled ?
                '<button type="button" data-enroll-owner="' + esc(item.id) + '">Emitir código privado</button> ' +
               '<button type="button" data-revoke-owner="' + esc(item.id) + '">Revocar código pendiente</button> ' : '') +
-            (data.canProvision ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
+            (canProvision ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
             '</li>').join('') +
           '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
           (offset ? '<button id="merchants-prev">Anterior</button> ' : '') +
           (data.hasMore ? '<button id="merchants-next">Siguiente</button>' : '') +
-          (data.canProvision ? '<h3>Nuevo comercio</h3><form id="merchant-provision">' +
+          (canProvision ? '<h3>Nuevo comercio</h3><form id="merchant-provision">' +
             '<label>Nombre del comercio <input id="merchant-name" maxlength="120" required></label>' +
             '<label>Nombre del dueño <input id="merchant-owner" maxlength="120" required></label>' +
             '<label>Motivo <input id="merchant-reason" maxlength="300" required></label>' +
-            '<button>Crear comercio</button></form><div id="management-result"></div>' +
-            '<p id="management-status" role="status" class="status"></p>' : '');
+            '<button>Crear comercio</button></form>' : '') +
+          '<div id="management-result"></div><p id="management-status" role="status" class="status"></p>';
         $("merchant-query").value = query;
         $("merchant-search").addEventListener("submit", event => {
           event.preventDefault();
@@ -721,7 +732,6 @@
         });
         $("merchants-prev")?.addEventListener("click", () => renderManagement(query, offset - 50));
         $("merchants-next")?.addEventListener("click", () => renderManagement(query, offset + 50));
-        const currentView = () => state.staff === staff && state.activeId === "management";
         const panel = $("panel");
         $("merchant-provision")?.addEventListener("submit", async event => {
           event.preventDefault();
@@ -783,6 +793,49 @@
             } finally { button.disabled = false; }
           });
         }
+        async function loadOpenTickets(tenantId, ticketOffset = 0) {
+          const support = await api("/api/platform/management/tenants/" + tenantId + "/support?offset=" + ticketOffset);
+          if (!currentView()) return;
+          const result = $("management-result");
+          const title = document.createElement("h3");
+          title.textContent = "Tickets abiertos · " + support.name;
+          title.tabIndex = -1;
+          const saleLabels = {paid_cash: "Pagada en efectivo", paid_pey: "CoDi confirmado",
+            por_conciliar: "Por conciliar", pending: "Pendiente", creating_qr: "Preparando QR",
+            expired: "Vencida", failed: "Fallida", paid: "Pagada"};
+          const list = document.createElement("ul");
+          for (const ticket of support.items) {
+            const row = document.createElement("li");
+            row.textContent = "Ticket " + ticket.id + " · " + new Date(ticket.createdAt).toLocaleString("es-MX") +
+              (ticket.saleId ? " · Folio " + ticket.saleId + " · " + (saleLabels[ticket.saleStatus] || "Sin estado") : "");
+            list.append(row);
+          }
+          result.replaceChildren(title, support.items.length ? list : document.createTextNode("No hay tickets abiertos."));
+          function page(label, next) {
+            const control = document.createElement("button");
+            control.type = "button";
+            control.textContent = label;
+            control.addEventListener("click", () => showSupport(tenantId, next, control));
+            result.append(control);
+          }
+          if (ticketOffset) page("Tickets anteriores", ticketOffset - 50);
+          if (support.hasMore) page("Tickets siguientes", ticketOffset + 50);
+          title.focus();
+          setStatus("management-status", "", "");
+        }
+        async function showSupport(tenantId, ticketOffset, control) {
+          control.disabled = true;
+          try {
+            await loadOpenTickets(tenantId, ticketOffset);
+          } catch (error) {
+            if (currentView()) setStatus("management-status", error.message, "error");
+          } finally {
+            control.disabled = false;
+          }
+        }
+        for (const button of panel.querySelectorAll("[data-merchant-support]")) {
+          button.addEventListener("click", () => showSupport(button.dataset.merchantSupport, 0, button));
+        }
         for (const button of panel.querySelectorAll("[data-merchant-audit]")) {
           button.addEventListener("click", async () => {
             button.disabled = true;
@@ -805,13 +858,17 @@
         }
 
       } catch (error) {
-        if (state.staff === staff && state.activeId === "management") showMessage("!", error.message, "");
+        if (currentView() && view === "salud" && error.status === 404) {
+          $("simulation-badge").hidden = false;
+          renderSection();
+        } else if (currentView()) showMessage("!", error.message, "");
       }
     }
 
     function render() {
+      $("simulation-badge").hidden = ["salud", "management", "equipo"].includes(state.activeId);
       if (state.activeId === "equipo") renderTeam();
-      else if (state.activeId === "management") renderManagement();
+      else if (["management", "salud"].includes(state.activeId)) renderManagement();
       else renderSection();
     }
 
