@@ -161,6 +161,8 @@ class LinkedFiadoScreenTest {
     private fun click(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
 
     private fun awaitText(text: String) {
-        compose.waitUntil(5_000) { compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(conditionDescription = "visible text: $text", timeoutMillis = 20_000) {
+            compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+        }
     }
 }

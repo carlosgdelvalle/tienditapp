@@ -73,6 +73,9 @@ android {
 // actividades de pruebas anteriores visibles; una JVM por clase mantiene la suite estable.
 tasks.withType<Test>().configureEach {
     forkEvery = 1
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }
 
 dependencies {
