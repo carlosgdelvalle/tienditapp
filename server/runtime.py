@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 023_purchase_suppliers_invoices.sql,
+runtime concern: apply migrations/001_schema.sql through 024_management_lifecycle.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -424,6 +424,10 @@ def create_production_app(
             raise RuntimeError("apply 004_owner_phone.sql before enabling owner phone sign-in")
         if not verify_conn.execute("SELECT to_regclass('owner_auth.management_audit')").fetchone()[0]:
             raise RuntimeError("apply 014_console_operations.sql before enabling the console")
+        if not verify_conn.execute(
+            "SELECT to_regprocedure('owner_auth.change_tenant_status(uuid,text,uuid,text,text,text)')"
+        ).fetchone()[0]:
+            raise RuntimeError("apply 024_management_lifecycle.sql before enabling Management")
         if private_enrollment and not all(verify_conn.execute(
             """SELECT to_regclass('owner_auth.private_enrollments'),
                       to_regclass('owner_auth.employee_enrollments')"""
@@ -508,6 +512,7 @@ def create_production_app(
             store=identity_store,
             validator=token_validator,
             auth_config=config,
+            owner_archive=True,
         )
         if phone_settings:
             register_phone(app, PhoneAuth(pool, phone_settings))

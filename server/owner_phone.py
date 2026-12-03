@@ -21,6 +21,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+from .db_pg import set_tenant_context
 from .identity import IdentityError, load_public_key, sha256_hex, verify_device_signature
 
 TOKEN_PREFIX = "abarpay_owner_"
@@ -218,15 +219,27 @@ class PhoneAuth:
         if not verify_device_signature(key, f"abarpay-owner-private:{device_id}:{digest}", signature):
             raise error
         with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """UPDATE owner_auth.private_enrollments SET used_at = now()
-                   WHERE code_hash = %s AND used_at IS NULL AND expires_at > now()
-                   RETURNING user_id""", (digest,),
-            )
+            cur.execute("""SELECT user_id FROM owner_auth.private_enrollments
+                           WHERE code_hash=%s AND used_at IS NULL AND expires_at>now()""", (digest,))
             invitation = cur.fetchone()
             if not invitation:
                 raise error
             user_id = invitation["user_id"]
+            set_tenant_context(conn, tenant_id="", user_id=str(user_id))
+            cur.execute("""SELECT tenant_id FROM memberships
+                           WHERE user_id=%s AND role='owner' AND active ORDER BY tenant_id""", (user_id,))
+            memberships = cur.fetchall()
+            for membership in memberships:
+                cur.execute("SELECT public.lock_commercial_tenant(%s) AS status", (membership["tenant_id"],))
+                if cur.fetchone()["status"] == "active":
+                    break
+            else:
+                raise error
+            cur.execute("""UPDATE owner_auth.private_enrollments SET used_at=now()
+                           WHERE code_hash=%s AND used_at IS NULL AND expires_at>now() RETURNING user_id""",
+                        (digest,))
+            if cur.fetchone() is None:
+                raise error
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('owner-device'))", (str(device_id),))
             cur.execute(
                 """INSERT INTO owner_auth.credentials (phone, user_id, device_id)

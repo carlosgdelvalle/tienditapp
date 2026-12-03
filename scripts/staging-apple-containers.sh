@@ -92,7 +92,7 @@ up() {
   for migration in \
     001_schema.sql 002_seed.sql 003_onboarding.sql \
     004_owner_phone.sql 005_employee_phone.sql 006_offline_cash.sql \
-    007_mobile_inventory.sql 008_mobile_receiving.sql 009_pg_codi.sql 010_managed_pg.sql 011_pg_landing.sql 012_private_owner_enrollment.sql 013_console_parity.sql 014_console_operations.sql 015_console_followup.sql 018_owner_phone_transfer.sql 019_pg_till_handover.sql 020_receipt_damage.sql 021_fiado_payment_methods.sql 022_fiado_credit_controls.sql 023_purchase_suppliers_invoices.sql; do
+    007_mobile_inventory.sql 008_mobile_receiving.sql 009_pg_codi.sql 010_managed_pg.sql 011_pg_landing.sql 012_private_owner_enrollment.sql 013_console_parity.sql 014_console_operations.sql 015_console_followup.sql 018_owner_phone_transfer.sql 019_pg_till_handover.sql 020_receipt_damage.sql 021_fiado_payment_methods.sql 022_fiado_credit_controls.sql 023_purchase_suppliers_invoices.sql 024_management_lifecycle.sql; do
     container exec "$DB" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
       -v ON_ERROR_STOP=1 -f "/migrations/$migration" >/dev/null
   done

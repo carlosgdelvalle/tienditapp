@@ -240,7 +240,7 @@
       </div>
     </div>
     <p class="status empty-space" id="session-status" role="status"></p>
-    <nav class="store-nav" aria-label="Mi negocio">
+    <nav id="store-navigation" class="store-nav" aria-label="Mi negocio">
       <div class="nav-primary">
         <span class="nav-label">Seguimiento</span>
         <a href="#/inicio" data-view="inicio">Hoy</a>
@@ -267,6 +267,18 @@
         </details>
       </div>
     </nav>
+    <section id="owner-archive" class="stack" hidden aria-labelledby="archive-title">
+      <h2 id="archive-title">Exportaciones del negocio</h2>
+      <p id="archive-status"></p>
+      <a href="/api/owner/fiado/export" download>Descargar movimientos de Fiado</a>
+      <form action="/api/owner/closing-report" method="get">
+        <input type="hidden" name="output" value="csv">
+        <label>Desde <input type="date" name="start" required></label>
+        <label>Hasta <input type="date" name="end" required></label>
+        <p>Elige un periodo de hasta 31 días.</p>
+        <button>Descargar cierre histórico</button>
+      </form>
+    </section>
     <div id="view-inicio" class="stack" hidden>
       <div class="daily-heading">
         <h2 id="home-title">Hoy en mi negocio</h2>
@@ -614,6 +626,7 @@
   const money = cents => price.format(cents / 100);
   const authKey = 'abarpay.owner.browser';
   let auth = readStorage(authKey);
+  let archiveMode = false;
   let catalog = [];
   let pollTimer;
   let qrUrl;
@@ -781,6 +794,14 @@
     $('login').hidden = true;
     $('owner').hidden = false;
     $('store-name').textContent = tenant.name;
+    archiveMode = tenant.status === 'suspended' || tenant.status === 'closed';
+    $('store-navigation').hidden = archiveMode;
+    $('owner-archive').hidden = !archiveMode;
+    if (archiveMode) {
+      $('archive-status').textContent = tenant.status === 'closed' ?
+        'Negocio cerrado. Puedes descargar tus registros.' : 'Negocio suspendido. Puedes descargar tus registros.';
+      for (const link of views) $('view-' + link.dataset.view).hidden = true;
+    }
     status('session-status', '');
     try {
       new Intl.DateTimeFormat('es-MX', {timeZone: tenant.timezone});
@@ -796,7 +817,7 @@
     const activeSession = auth;
     let items = [];
     try {
-      const data = await api('/api/me/memberships');
+      const data = await api('/api/me/memberships?include_inactive=true');
       items = (data.items || []).filter(item => item.active !== false && item.role === 'owner');
     } catch (_) {
       if (auth === activeSession) $('store-picker').hidden = true;
@@ -842,7 +863,7 @@
   }
 
   function showView() {
-    if (!auth || $('owner').hidden) return;
+    if (!auth || $('owner').hidden || archiveMode) return;
     const current = viewFromHash();
     const search = new URLSearchParams(location.hash.split('?')[1]);
     setMenu(false);

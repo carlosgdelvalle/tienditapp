@@ -246,6 +246,20 @@ def require_session(
     )
 
 
+def require_export_owner(request: Request, service: IdentityService = Depends(_service)) -> SessionContext:
+    session, from_cookie = _verified_request_session(request, service)
+    if session.tenant_id is None:
+        raise HTTPException(400, "No has seleccionado una tienda")
+    try:
+        membership = service.select_tenant(session.user_id, session.tenant_id, access="owner_archive")
+    except IdentityError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    if membership.role != "owner":
+        raise HTTPException(403, "Solo el dueño puede hacer esto")
+    return SessionContext(user_id=session.user_id, tenant_id=session.tenant_id, role=membership.role,
+                          session=session, from_cookie=from_cookie)
+
+
 def require_logout_session(
     request: Request,
     csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
@@ -473,10 +487,11 @@ def revoke_device(
 
 @router.get("/me/memberships")
 def my_memberships(
+    include_inactive: bool = False,
     ctx: IdentityContext = Depends(require_identity_or_cookie_session),
     service: IdentityService = Depends(_service),
 ):
-    return {"items": service.memberships_payload(ctx.user.id), "actorId": ctx.user.id}
+    return {"items": service.memberships_payload(ctx.user.id, include_inactive=include_inactive), "actorId": ctx.user.id}
 
 
 @router.post("/session/store")
@@ -513,11 +528,15 @@ def session_store(
 
 @router.get("/tenant")
 def get_tenant(
-    ctx: SessionContext = Depends(require_session),
+    request: Request,
     service: IdentityService = Depends(_service),
 ):
+    session, _ = _verified_request_session(request, service)
+    if session.tenant_id is None:
+        raise HTTPException(400, "No has seleccionado una tienda")
     try:
-        return service.tenant_payload(ctx.tenant_id)
+        service.select_tenant(session.user_id, session.tenant_id, access="owner_archive")
+        return service.tenant_payload(session.tenant_id)
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -706,6 +725,7 @@ def register(
     validator: TokenValidator | None = None,
     auth_config: AuthConfig | None = None,
     now: Any = None,
+    owner_archive: bool = False,
 ) -> None:
     """Attach the identity router and its runtime state to an existing app.
 
@@ -722,7 +742,7 @@ def register(
         jwks_ttl_seconds=config.jwks_ttl_seconds,
         now=now,
     )
-    service = IdentityService(identity_store, now=now)
+    service = IdentityService(identity_store, now=now, owner_archive=owner_archive)
 
     app.state.identity_store = identity_store
     app.state.auth_validator = token_validator

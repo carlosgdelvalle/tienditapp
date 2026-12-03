@@ -237,7 +237,7 @@ fun OwnerQrApprovalScreen(
     if (step == "inventory") {
         val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
         val actor = selected?.actorId
-        if (selected != null && actor != null) {
+        if (selected != null && actor != null && !selected.syncOnly) {
             LaunchedEffect(selected) {
                 ownerAuth.rememberInventoryActor(apiBaseUrl, actor)
                 cashStores.edit().putString("$apiBaseUrl:inventory:$actor:id", selected.tenantId)
@@ -251,7 +251,7 @@ fun OwnerQrApprovalScreen(
     if (step == "fiado") {
         val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
         val actor = selected?.actorId
-        if (selected != null && actor != null) {
+        if (selected != null && actor != null && !selected.syncOnly) {
             LinkedFiadoScreen(employeeApi, apiBaseUrl, selected.tenantId, selected.name, actor, onClose)
             return
         }
@@ -537,9 +537,9 @@ fun OwnerQrApprovalScreen(
                 Text(if (step == "cash") "Elige la tienda donde vas a cobrar." else "Elige la tienda para abrir $tool.",
                     style = MaterialTheme.typography.headlineSmall)
                 stores.forEach { store ->
-                    Button(onClick = { selectedId = store.tenantId }, enabled = step == "cash" || store.actorId != null) { Text(store.name) }
+                    Button(onClick = { selectedId = store.tenantId }, enabled = step == "cash" || (!store.syncOnly && store.actorId != null)) { Text(store.name) }
                 }
-                if (step != "cash" && stores.isNotEmpty() && stores.none { it.actorId != null }) Text("$tool no está disponible en este servidor.")
+                if (step != "cash" && stores.isNotEmpty() && stores.none { !it.syncOnly && it.actorId != null }) Text("$tool no está disponible en este servidor.")
                 if (stores.isEmpty() && idle) {
                     OutlinedButton(onClick = { runAction("Cargando tu tienda…") { openStore() } }) {
                         Text("Volver a cargar")

@@ -32,6 +32,12 @@ def transaction(request: Request, tenant: str, actor: str = ""):
             yield cur
 
 
+def require_active_tenant(cur, tenant_id, denied):
+    cur.execute("SELECT public.lock_commercial_tenant(%s) AS status", (tenant_id,))
+    if cur.fetchone()["status"] != "active":
+        raise denied
+
+
 class EmployeeInvite(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     canSell: bool = False
@@ -59,6 +65,7 @@ def create(body: EmployeeInvite, request: Request, response: Response,
         raise HTTPException(422, "Escribe el nombre de la persona.")
     token = "private_" + secrets.token_urlsafe(32)
     with transaction(request, owner.tenant_id, owner.user_id) as cur:
+        require_active_tenant(cur, owner.tenant_id, HTTPException(403, "El negocio no puede emitir invitaciones."))
         cur.execute(
             """INSERT INTO owner_auth.employee_enrollments
                (tenant_id, created_by, code_hash, name, can_sell, can_fiado, can_inventory, expires_at)
@@ -75,6 +82,7 @@ def replace_employee(user_id: UUID, request: Request, response: Response,
                      owner: SessionContext = Depends(require_owner)):
     token = "private_" + secrets.token_urlsafe(32)
     with transaction(request, owner.tenant_id, owner.user_id) as cur:
+        require_active_tenant(cur, owner.tenant_id, HTTPException(403, "El negocio no puede emitir invitaciones."))
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('employee-replacement'))", (str(user_id),))
         cur.execute(
             """SELECT m.name,m.can_sell,m.can_fiado,m.can_inventory,c.device_id
@@ -190,6 +198,7 @@ def redeem(body: EmployeeRedeem, request: Request, response: Response):
         row = cur.fetchone()
         if row is None:
             raise invalid
+        require_active_tenant(cur, row["tenant_id"], invalid)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('owner-device'))", (str(body.deviceId),))
         user = row["accepted_by"]
         if user is not None:

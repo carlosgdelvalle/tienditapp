@@ -16,6 +16,7 @@ internal data class EmployeeAccess(
     val canSell: Boolean,
     val canFiado: Boolean,
     val canInventory: Boolean,
+    val syncOnly: Boolean = false,
 )
 
 internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
@@ -31,7 +32,7 @@ internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
     suspend fun accept(token: String, name: String): JSONObject =
         request(invitePath(token) + "/accept", JSONObject().put("name", name))
 
-    suspend fun memberships(): List<EmployeeAccess> = request("/api/me/memberships").also { response ->
+    suspend fun memberships(): List<EmployeeAccess> = request("/api/me/memberships?include_inactive=true").also { response ->
         response.optString("actorId").takeIf { it.isNotBlank() }?.let { auth.rememberInventoryActor(base, it) }
     }.getJSONArray("items").objects()
         .filter { it.optString("role") == "employee" && it.optBoolean("active") }
@@ -42,6 +43,7 @@ internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
                 canSell = it.optBoolean("canSell"),
                 canFiado = it.optBoolean("canFiado"),
                 canInventory = it.optBoolean("canInventory"),
+                syncOnly = it.optBoolean("syncOnly"),
             )
         }
 

@@ -88,7 +88,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
                 }
                 val access = current.find { it.tenantId == selectedId }
                 val allowed = when (operation) {
-                    "cash" -> access?.canSell
+                    "cash" -> access?.let { it.canSell || it.syncOnly }
                     "inventory" -> access?.canInventory
                     "fiado" -> access?.canFiado
                     else -> true
@@ -137,8 +137,8 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
     }
     val closeOperation: () -> Unit = { operation = ""; refresh() }
     if (access != null) {
-        if (operation == "cash" && access.canSell) {
-            OwnerCashScreen(auth, baseUrl, OwnerStore(access.tenantId, access.name), closeOperation)
+        if (operation == "cash" && (access.canSell || access.syncOnly)) {
+            OwnerCashScreen(auth, baseUrl, OwnerStore(access.tenantId, access.name, syncOnly = access.syncOnly), closeOperation)
             return
         }
         val actor = auth.inventoryActor(baseUrl)
@@ -165,6 +165,8 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             Text(access.name, style = MaterialTheme.typography.titleLarge)
             if (access.canSell) Button(onClick = { operation = "cash" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-cash")) { Text("Cobrar en efectivo") }
+            if (access.syncOnly) Button(onClick = { operation = "cash" }, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()) { Text("Consultar y sincronizar ventas anteriores") }
             if (access.canInventory && auth.inventoryActor(baseUrl) != null) Button(onClick = { operation = "inventory" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-inventory")) { Text("Inventario") }
             if (access.canFiado && auth.inventoryActor(baseUrl) != null) Button(onClick = { operation = "fiado" }, enabled = !busy,
@@ -173,7 +175,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
                 Text("Tareas de hoy", style = MaterialTheme.typography.titleMedium)
                 tasks.forEach { Text(it) }
             }
-            if (!access.canSell && !access.canInventory && !access.canFiado) {
+            if (!access.canSell && !access.canInventory && !access.canFiado && !access.syncOnly) {
                 Text("Tu acceso está activo. Pide al dueño que te asigne una tarea.")
             }
         }

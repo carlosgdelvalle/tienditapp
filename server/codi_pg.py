@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .auth_routes import IdentityContext
-from .business_pg import PG_INT_MAX, _require_mobile_cash_actor, _sale_dict
+from .business_pg import PG_INT_MAX, _require_mobile_cash_actor, _require_mobile_sale_actor, _sale_dict, lock_commercial_tenant
 from .db_pg import set_tenant_context
 from .parser import line_total_cents
 from .payments import apply_payment_pg
@@ -93,7 +93,7 @@ def availability(request: Request, tenant_id: UUID, actor: IdentityContext = Dep
 @router.post(BASE)
 def create_charge(
     request: Request, tenant_id: UUID, body: Charge,
-    key: UUID = Header(alias="Idempotency-Key"), actor: IdentityContext = Depends(_require_mobile_cash_actor),
+    key: UUID = Header(alias="Idempotency-Key"), actor: IdentityContext = Depends(_require_mobile_sale_actor),
 ):
     if not configured(request, tenant_id):
         raise HTTPException(404, "CoDi no está disponible para esta tienda.")
@@ -108,6 +108,7 @@ def create_charge(
     intent = {"items": quantities, "expectedTotalCents": body.expectedTotalCents}
     with transaction(request, tenant_id, user) as cur:
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"codi:{tenant_id}:{user}",))
+        tenant_status = lock_commercial_tenant(cur, str(tenant_id), require_active=False)
         cur.execute(
             "SELECT 1 FROM memberships WHERE tenant_id = %s AND user_id = %s AND active AND can_sell",
             (tenant_id, user),
@@ -120,6 +121,8 @@ def create_charge(
             if str(prior["employee_id"]) != user or prior["pey_intent"] != intent:
                 raise HTTPException(409, "La clave corresponde a otro cobro.")
             return serialize(cur, prior)
+        if tenant_status != "active":
+            raise HTTPException(403, "El negocio no está habilitado para operar.")
         cur.execute(
             """SELECT 1 FROM sales WHERE employee_id = %s AND payment_method = 'pey'
                AND status IN ('creating_qr','por_conciliar','pending')""",
@@ -174,16 +177,18 @@ def create_charge(
     with transaction(request, tenant_id, user) as cur:
         cur.execute(
             """UPDATE sales SET status = %s, pey_qr_id = %s, pey_qr_image = %s,
+                               pey_last_failure_at = CASE WHEN %s THEN NULL ELSE clock_timestamp() END,
+                               pey_last_success_at = CASE WHEN %s THEN clock_timestamp() ELSE NULL END,
                                expires_at = CASE WHEN %s::text IS NULL THEN expires_at ELSE now() + %s * interval '1 second' END
                WHERE id = %s AND status = 'creating_qr'""",
-            (status, qr_id, image, qr_id, EXPIRATION_SECONDS, sale_id),
+            (status, qr_id, image, bool(image), bool(image), qr_id, EXPIRATION_SECONDS, sale_id),
         )
         return serialize(cur, read_sale(cur, sale_id, user))
 
 
 @router.get(BASE + "/{sale_id}")
 def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
-                 actor: IdentityContext = Depends(_require_mobile_cash_actor)):
+                 actor: IdentityContext = Depends(_require_mobile_sale_actor)):
     user = actor.user.id
     with transaction(request, tenant_id, user) as cur:
         sale = read_sale(cur, sale_id, user)
@@ -203,6 +208,10 @@ def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
         except (PeyError, PeyTimeout):
             items = []
         with transaction(request, tenant_id, user) as cur:
+            cur.execute("""UPDATE sales SET
+                pey_last_failure_at = CASE WHEN %s THEN pey_last_failure_at ELSE clock_timestamp() END,
+                pey_last_success_at = CASE WHEN %s THEN clock_timestamp() ELSE pey_last_success_at END
+                WHERE id=%s""", (reconciled, reconciled, sale_id))
             candidates = []
             bank = sale["pey_bank_account_id"]
             for item in items:

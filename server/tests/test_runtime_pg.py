@@ -183,6 +183,7 @@ def _apply_migrations(dsn: str) -> None:
                 "021_fiado_payment_methods.sql",
                 "022_fiado_credit_controls.sql",
                 "023_purchase_suppliers_invoices.sql",
+                "024_management_lifecycle.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -2098,3 +2099,215 @@ def test_postgres_cash_handover_keeps_late_sales_separate_for_two_businesses(mig
         assert write(owners[1], f"/api/owner/till/shifts/{opens[1]}/review", {
             "decision": "observed", "reason": "Revisión de prueba", "lateCount": 0,
         }, csrf_tokens[1]).json()["status"] == "observed"
+
+
+def test_management_lifecycle_keeps_pending_codi_and_prior_offline_sales(migrated_dsn, pg_cluster, tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from datetime import datetime
+    import math
+    import psycopg
+
+    from server.identity import sha256_hex
+    from server.pey import PeyClient
+    from server.tests.conftest import sign_webhook
+
+    secret = "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
+    fixtures = []
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        for name in ("Lifecycle Norte SIMULADO", "Lifecycle Sur SIMULADO"):
+            tenant, _, owner = conn.execute(
+                "SELECT * FROM signup_tenant('phone',%s,'',%s,%s,%s,%s,'America/Mexico_City')",
+                (str(uuid.uuid4()), name, uuid.uuid4().hex, name, name),
+            ).fetchone()
+            code = secrets.token_urlsafe(32)
+            conn.execute("""INSERT INTO owner_auth.private_enrollments(code_hash,user_id,expires_at)
+                            VALUES (%s,%s,now()+interval '10 minutes')""", (sha256_hex(code), owner))
+            product = conn.execute("""INSERT INTO products(tenant_id,name,unit,price_cents,stock_milli)
+                VALUES (%s,'Artículo SIMULADO','pieza',8000,10000) RETURNING id""", (tenant,)).fetchone()[0]
+            fixtures.append((str(tenant), str(owner), code, str(product), str(uuid.uuid4())))
+        north = fixtures[0][0]
+        (stalled_order,) = conn.execute("""INSERT INTO purchase_orders(tenant_id,status,created_at)
+            VALUES (%s,'issued',now()-interval '10 days') RETURNING id""", (north,)).fetchone()
+        (stalled_receipt,) = conn.execute("""INSERT INTO receipts(tenant_id,purchase_order_id,created_at)
+            VALUES (%s,%s,now()-interval '8 days') RETURNING id""", (north, stalled_order)).fetchone()
+        (open_ticket,) = conn.execute("""INSERT INTO support_tickets(tenant_id,created_at)
+            VALUES (%s,now()-interval '2 days') RETURNING id""", (north,)).fetchone()
+
+    key_counts = {}
+    def provider(api_key):
+        def receive(request):
+            if request.method == "GET":
+                return httpx.Response(503)
+            key_counts[api_key] = key_counts.get(api_key, 0) + 1
+            return httpx.Response(201, json={"id": f"QR-{api_key}", "qrImage": "YWJj"})
+        return PeyClient(api_key, transport=httpx.MockTransport(receive))
+
+    monkeypatch.setattr("server.runtime.PeyClient", provider)
+    password = secrets.token_urlsafe(24)
+    monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_EMAIL", "management@example.test")
+    monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_PASSWORD", password)
+    app = create_production_app(env={
+        **_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
+        "ABARPAY_PLATFORM_DB": str(tmp_path / "platform.db"),
+        "ABARPAY_PG_CODI_CONFIGURATIONS": json.dumps([
+            {"tenantId": tenant, "id": config, "apiKey": f"SIMULADO-{index}",
+             "webhookSecret": secret if index == 0 else "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()}
+            for index, (tenant, _, _, _, config) in enumerate(fixtures)
+        ]),
+    })
+
+    def enroll(client, code):
+        private, public = _make_device_key()
+        device = str(uuid.uuid4())
+        proof = sign_device(private, f"abarpay-owner-private:{device}:{sha256_hex(code)}")
+        response = client.post("/api/auth/owner/private/redeem", json={
+            "deviceId": device, "publicKey": public, "enrollmentCode": code, "signature": proof,
+        })
+        assert response.status_code == 200, response.text
+        return private, device, {"Authorization": "Bearer " + response.json()["accessToken"]}
+
+    def sign_browser(client, tenant, identity):
+        private, device, headers = identity
+        qr = parse_qr(client.post("/api/auth/challenge", json={"intent": "browser_login"}).json()["qr"])
+        route = "/api/auth/challenge/" + qr["id"]
+        payload = NL.join([qr["id"], qr["nonce"], str(qr["exp"]), qr["intent"], tenant])
+        approved = client.post(route + "/approve", headers=headers, json={
+            "deviceId": device, "deviceSignature": sign_device(private, payload), "code": qr["code"], "tenantId": tenant,
+        })
+        assert approved.status_code == 200, approved.text
+        session = client.post(route + "/exchange")
+        assert session.status_code == 200, session.text
+        return {"X-CSRF-Token": session.json()["csrfToken"]}
+
+    def post(client, path, body, headers, key=None):
+        return client.post(path, json=body, headers={**headers, "Idempotency-Key": key or str(uuid.uuid4())})
+
+    mgmt = "/api/platform/management/tenants"
+    origin = {"Origin": "https://testserver"}
+    with ExitStack() as stack:
+        def client():
+            return stack.enter_context(TestClient(app, base_url="https://testserver"))
+
+        staff, phones, owner, other_owner = client(), client(), client(), client()
+        assert staff.post("/api/platform/auth/login", json={
+            "email": "management@example.test", "password": password,
+        }).status_code == 200
+        tenant, user, code, product, config = fixtures[0]
+        other, _, other_code, other_product, other_config = fixtures[1]
+        action = f"{mgmt}/{tenant}/lifecycle"
+        suspend = {"expectedStatus": "active", "status": "suspended", "reason": "Suspensión QA"}
+        assert post(staff, action, suspend, origin).status_code == 403
+        assert staff.post("/api/platform/auth/password", json={
+            "currentPassword": password, "newPassword": secrets.token_urlsafe(24),
+        }).status_code == 200
+
+        identity = enroll(phones, code)
+        other_id = enroll(phones, other_code)
+        owner_csrf = sign_browser(owner, tenant, identity)
+        sign_browser(other_owner, other, other_id)
+        auth, other_auth = identity[2], other_id[2]
+        pos, other_pos = f"/api/owner/pos/{tenant}", f"/api/owner/pos/{other}"
+        till = f"/api/mobile/{tenant}/till"
+        assert post(phones, till + "/open", {"openingFloatCents": 0}, auth).status_code == 200
+        lease = post(phones, pos + "/offline-lease", {}, auth).json()
+        invite = post(owner, "/api/employee-enrollment/invitations", {"name": "Empleado SIMULADO"}, owner_csrf)
+        assert invite.status_code == 201, invite.text
+        charge_body = {"items": [{"productId": product, "qtyMilli": 1000}], "expectedTotalCents": 8000}
+        cash = {**charge_body, "cashReceivedCents": 8000}
+        offline = {**cash, "leaseId": lease["leaseId"], "occurredAt": lease["issuedAt"]}
+        codi_key = str(uuid.uuid4())
+        pending = post(phones, pos + "/codi", charge_body, auth, codi_key)
+        assert pending.status_code == 200 and pending.json()["status"] == "pending", pending.text
+        qr, folio = pending.json()["qrId"], pending.json()["saleId"]
+
+        assert post(owner, action, suspend, owner_csrf).status_code == 401
+        assert post(staff, action, suspend, {}).status_code == 403
+        assert post(staff, action, {**suspend, "reason": " "}, origin).status_code == 422
+        suspend_key = str(uuid.uuid4())
+        suspended = post(staff, action, suspend, origin, suspend_key)
+        assert suspended.status_code == 200 and suspended.json()["status"] == "suspended", suspended.text
+        assert post(staff, action, suspend, origin, suspend_key).json() == suspended.json()
+        assert post(staff, action, {**suspend, "reason": "Otro motivo"}, origin, suspend_key).status_code == 409
+        assert post(staff, action, suspend, origin).status_code == 409
+
+        assert owner.get("/api/tenant").json()["status"] == "suspended"
+        assert owner.get("/api/catalog").status_code == 403
+        assert post(owner, "/api/employee-enrollment/invitations", {"name": "Otro SIMULADO"}, owner_csrf).status_code == 403
+        assert phones.post("/api/employee-enrollment/preview", json={"enrollmentCode": invite.json()["token"]}).status_code == 404
+        assert post(phones, pos + "/offline-lease", {}, auth).status_code == 403
+        assert post(phones, pos + "/sales", cash, auth).status_code == 403
+        assert post(phones, pos + "/codi", charge_body, auth).status_code == 403
+        assert post(phones, pos + "/codi", charge_body, auth, codi_key).json()["saleId"] == folio
+        assert other_owner.get("/api/catalog").status_code == 200
+        assert post(phones, other_pos + "/sales", {**cash, "items": [{"productId": other_product, "qtyMilli": 1000}]},
+                    other_auth).status_code == 200
+
+        cutoff = math.ceil(datetime.fromisoformat(suspended.json()["changedAt"]).timestamp())
+        assert post(phones, pos + "/offline-sales", {**offline, "occurredAt": cutoff}, auth).status_code == 409
+        assert post(phones, other_pos + "/offline-sales", offline, other_auth).status_code == 403
+        late_key = str(uuid.uuid4())
+        late = post(phones, pos + "/offline-sales", offline, auth, late_key)
+        assert late.status_code == 200, late.text
+        late_id = late.json()["saleId"]
+        assert post(phones, pos + "/offline-sales", offline, auth, late_key).json()["saleId"] == late_id
+        assert phones.get(pos + "/codi/" + folio, headers=auth).json()["status"] == "pending"
+
+        alerts = staff.get(mgmt + f"/{tenant}/alerts").json()
+        groups = {item["kind"]: item for item in alerts["alerts"]}
+        assert groups["codi_review"]["items"][0]["id"] == folio
+        assert groups["pey_failure"]["items"][0]["id"] == folio
+        assert groups["late_offline_sale"]["items"][0]["id"] == late_id
+        assert groups["pending_receipt"]["items"][0]["id"] == str(stalled_receipt)
+        assert groups["stalled_purchase"]["items"][0]["id"] == str(stalled_order)
+        assert groups["open_support"]["items"][0]["id"] == str(open_ticket)
+        assert alerts["provider"]["lastSuccessAt"]
+        assert alerts["connectivity"]["status"] == "unknown" and alerts["connectivity"]["lastObservedAt"]
+        assert not any(item["count"] for item in staff.get(mgmt + f"/{other}/alerts").json()["alerts"])
+        assert owner.get(mgmt + f"/{tenant}/alerts").status_code == 401
+
+        payload, hook_headers = sign_webhook({
+            "type": "codi.qr.payment_received", "codiQrId": qr, "transactionId": "qa-lifecycle-verified",
+            "amount": 0.01,
+        }, "qa-lifecycle-event", secret=secret)
+        assert staff.post("/webhooks/pey/" + other_config, content=payload, headers=hook_headers).status_code == 401
+        hook = "/webhooks/pey/" + config
+        assert staff.post(hook, content=payload, headers=hook_headers).json()["outcome"] == "applied"
+        assert staff.post(hook, content=payload, headers=hook_headers).json()["outcome"] == "duplicate"
+        assert phones.get(pos + "/codi/" + folio, headers=auth).json()["status"] == "paid_pey"
+        assert not any(group["count"] for group in staff.get(mgmt + f"/{tenant}/alerts").json()["alerts"]
+                       if group["kind"] in {"codi_review", "pey_failure"})
+
+        reactivated = {"expectedStatus": "suspended", "status": "active", "reason": "Reactivación QA"}
+        assert post(staff, action, reactivated, origin).json()["status"] == "active"
+        renewed = post(phones, pos + "/offline-lease", {}, auth).json()
+        assert renewed["leaseId"] != lease["leaseId"]
+        assert post(phones, pos + "/offline-sales", {**offline, "leaseId": renewed["leaseId"],
+                    "occurredAt": renewed["issuedAt"]}, auth).status_code == 200
+        assert post(phones, pos + "/sales", cash, auth).status_code == 200
+        assert post(staff, action, {"expectedStatus": "active", "status": "closed", "reason": "Cierre QA"},
+                    origin).json()["status"] == "closed"
+        assert post(staff, action, {**reactivated, "expectedStatus": "closed"}, origin).status_code == 409
+        assert owner.get("/api/catalog").status_code == 403
+        assert owner.get("/api/owner/fiado/export").status_code == 200
+        assert owner.get("/api/owner/closing-report?output=csv").status_code == 200
+        archived = client()
+        sign_browser(archived, tenant, identity)
+        assert archived.get("/api/tenant").json()["status"] == "closed"
+        assert archived.get("/api/owner/fiado/export").status_code == 200
+        assert post(phones, pos + "/offline-sales", offline, auth, late_key).json()["saleId"] == late_id
+        audit = staff.get(mgmt + f"/{tenant}/audit").json()["items"]
+        assert [(row["previousStatus"], row["newStatus"], row["reason"]) for row in audit] == [
+            ("active", "closed", "Cierre QA"), ("suspended", "active", "Reactivación QA"),
+            ("active", "suspended", "Suspensión QA"),
+        ]
+        assert len({row["staffId"] for row in audit}) == 1
+        assert other_owner.get("/api/tenant").json()["status"] == "active"
+        assert key_counts == {"SIMULADO-0": 1}
+
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        assert conn.execute("SELECT count(*) FROM payments WHERE sale_id=%s AND applied", (folio,)).fetchone() == (1,)
+        assert conn.execute("SELECT lifecycle_late FROM sales WHERE id=%s", (late_id,)).fetchone() == (True,)
+        assert conn.execute("SELECT count(*) FROM inventory_movements WHERE sale_id=%s", (late_id,)).fetchone() == (1,)
+        assert conn.execute("SELECT count(*),sum(amount_cents) FROM till_movements WHERE sale_id=%s",
+                            (late_id,)).fetchone() == (1, 8000)
+        assert conn.execute("SELECT count(*) FROM till_movements WHERE sale_id=%s", (folio,)).fetchone() == (0,)

@@ -19,7 +19,7 @@ from fastapi.responses import StreamingResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field, model_validator
 
-from .auth_routes import SessionContext, require_owner
+from .auth_routes import SessionContext, require_export_owner, require_owner
 from .business_pg import PG_INT_MAX, read_catalog, tracks_stock
 from .db_pg import set_tenant_context
 from .till_pg import lock_drawer
@@ -449,7 +449,7 @@ def save_credit_terms(customer_id: UUID, body: CreditTerms, request: Request,
 
 
 @router.get("/fiado/export")
-def export_fiado(request: Request, ctx: SessionContext = Depends(require_owner)):
+def export_fiado(request: Request, ctx: SessionContext = Depends(require_export_owner)):
     def lines():
         with _transaction(request, ctx.tenant_id, ctx.user_id, snapshot=True) as cur:
             zone = _tenant_zone(cur, ctx.tenant_id)
@@ -760,7 +760,7 @@ def _spreadsheet_cell(value):
 
 @router.get("/closing-report")
 def closing_report(
-    request: Request, owner: SessionContext = Depends(require_owner),
+    request: Request, owner: SessionContext = Depends(require_export_owner),
     start: date | None = None, end: date | None = None, employee: UUID | None = None,
     method: Literal["cash", "codi", "fiado"] | None = None,
     output: Literal["json", "csv"] = "json",

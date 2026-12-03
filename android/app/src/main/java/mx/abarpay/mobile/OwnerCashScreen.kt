@@ -253,7 +253,7 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
             )
             persist(state)
         }
-        if (cart.isEmpty()) refreshLease()
+        if (cart.isEmpty() && !store.syncOnly) refreshLease()
     }
 
     fun record(received: Long?) = runAction("Confirmando la venta…") {
@@ -341,7 +341,7 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
 
     LaunchedEffect(api, actor, networkAvailable) {
         codiAvailable = false
-        if (networkAvailable && actor != null) {
+        if (networkAvailable && actor != null && !store.syncOnly) {
             try {
                 codiAvailable = api.codiAvailable()
             } catch (cancelled: CancellationException) {
@@ -364,13 +364,13 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
             error = "No se pudo abrir la caja guardada. Contacta a Abarpay antes de cobrar."
         }
     }
-    LaunchedEffect(journal, local != null, networkAvailable) {
+    LaunchedEffect(journal, local != null, networkAvailable, store.syncOnly) {
         if (local != null && networkAvailable && !offlineSelected && pending == null) {
             if (local.pending.isNotEmpty()) syncCash()
-            else if (receipt == null && cart.isEmpty()) loadCatalog()
+            else if (receipt == null && cart.isEmpty() && !store.syncOnly) loadCatalog()
         }
     }
-    if (handoverOpen && actor != null) {
+    if (handoverOpen && actor != null && !store.syncOnly) {
         CashHandoverScreen(
             auth, baseUrl, store, actor, offlineJournal,
             hasPendingSales = local == null || !local.pending.isNullOrEmpty() || pending != null,
@@ -388,11 +388,12 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
         ) {
             Text(if (codiAvailable || codiIntent != null) "Cobrar" else "Caja en efectivo", style = MaterialTheme.typography.headlineSmall)
             Text(store.name, style = MaterialTheme.typography.titleMedium)
-            if (actor != null) OutlinedButton(
+            if (store.syncOnly) Text("El negocio sólo permite consultar y sincronizar ventas anteriores.")
+            if (actor != null && !store.syncOnly) OutlinedButton(
                 onClick = { handoverOpen = true }, enabled = working.isEmpty(),
                 modifier = Modifier.testTag("cash-handover"),
             ) { Text("Entrega de caja") }
-            if (offlineMode) Text("Sin conexión a la caja · Solo efectivo.")
+            if (offlineMode && !store.syncOnly) Text("Sin conexión a la caja · Solo efectivo.")
             if (!local?.pending.isNullOrEmpty()) {
                 Text("Ventas por sincronizar: ${local?.pending?.size}")
                 if (networkAvailable) {
@@ -436,11 +437,12 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
                                 if (status == "paid_pey") clearDraft()
                                 saveCodi(null)
                                 codiSale = null
-                                if (networkAvailable && offlineState?.pending.isNullOrEmpty()) refreshLease()
+                                if (!store.syncOnly && networkAvailable && offlineState?.pending.isNullOrEmpty()) refreshLease()
                             }
                         },
                         enabled = working.isEmpty(),
-                    ) { Text(if (status == "paid_pey") "Nueva venta" else "Volver al carrito") }
+                    ) { Text(if (store.syncOnly) "Cerrar comprobante"
+                        else if (status == "paid_pey") "Nueva venta" else "Volver al carrito") }
                 }
             } else if (savedSale != null) {
                 Text(
@@ -464,11 +466,11 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
                             } else {
                                 persist(checkNotNull(offlineState).copy(receipt = null))
                             }
-                            if (!offlineMode && offlineState?.pending.isNullOrEmpty()) refreshLease()
+                            if (!store.syncOnly && !offlineMode && offlineState?.pending.isNullOrEmpty()) refreshLease()
                         }
                     },
                     enabled = working.isEmpty(),
-                ) { Text("Nueva venta") }
+                ) { Text(if (store.syncOnly) "Cerrar comprobante" else "Nueva venta") }
             } else if (pending != null) {
                 Text("Venta por confirmar", style = MaterialTheme.typography.titleLarge)
                 Text("Total " + money(pending!!.getJSONObject("body").getLong("expectedTotalCents")))
@@ -476,6 +478,8 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
                 Button(onClick = { record(null) }, enabled = working.isEmpty() && networkAvailable) { Text("Consultar venta pendiente") }
             } else if (local == null) {
                 if (error.isBlank()) Text("Abriendo la caja guardada…")
+            } else if (store.syncOnly) {
+                if (local.pending.isEmpty()) Text("No hay ventas anteriores por sincronizar.")
             } else if (products.isEmpty()) {
                 if (working.isEmpty()) Text(
                     if (offlineMode) "Conéctate para preparar esta caja antes de cobrar."
@@ -574,7 +578,7 @@ internal fun OwnerCashScreen(auth: OwnerAuth, baseUrl: String, store: OwnerStore
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             OutlinedButton(onClick = onClose, enabled = working.isEmpty()) { Text("Volver") }
         }
-        if (local != null && savedSale == null && pending == null && codiIntent == null && products.isNotEmpty()) {
+        if (!store.syncOnly && local != null && savedSale == null && pending == null && codiIntent == null && products.isNotEmpty()) {
             Surface(tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     Modifier.padding(horizontal = 24.dp, vertical = 8.dp),

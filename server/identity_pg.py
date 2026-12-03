@@ -48,6 +48,7 @@ from psycopg_pool import ConnectionPool
 
 from . import db_pg
 from .identity import (
+    ForbiddenError,
     Challenge,
     Device,
     IdentityStore,
@@ -577,6 +578,9 @@ class PostgresIdentityStore(IdentityStore):
         with self._conn() as conn:
             db_pg.set_tenant_context(conn, tenant_id=invite.tenant_id, user_id=actor)
             with conn.cursor() as cur:
+                cur.execute("SELECT public.lock_commercial_tenant(%s)", (invite.tenant_id,))
+                if cur.fetchone()[0] != "active":
+                    raise ForbiddenError("El negocio no puede emitir invitaciones.")
                 cur.execute(
                     "SELECT public.create_invite("
                     "%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz)",
@@ -617,7 +621,7 @@ class PostgresIdentityStore(IdentityStore):
                     )
                 conn.commit()
             return user_id
-        except psycopg.errors.InvalidParameterValue:
+        except (psycopg.errors.InvalidParameterValue, psycopg.errors.InsufficientPrivilege):
             # 'invite not found / no longer valid / expired': lost the race or
             # the invite is gone; report a conflict rather than crashing.
             return ""

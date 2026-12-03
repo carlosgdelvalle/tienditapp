@@ -32,6 +32,14 @@ ProductKind = Literal["producto", "servicio", "platillo"]
 FRACTIONAL_UNITS = frozenset({"kg", "g", "litro"})
 
 
+def lock_commercial_tenant(cur, tenant_id: str, *, require_active: bool = True) -> str | None:
+    cur.execute("SELECT public.lock_commercial_tenant(%s) AS status", (tenant_id,))
+    status = cur.fetchone()["status"]
+    if require_active and status != "active":
+        raise HTTPException(403, "El negocio no está habilitado para operar.")
+    return status
+
+
 def tracks_stock(product):
     return product["kind"] == "producto" and not product["unlimited_stock"]
 
@@ -452,11 +460,14 @@ class PostgresBusinessStore:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id=actor.user_id)
             with conn.cursor(row_factory=dict_row) as cur:
+                lock_commercial_tenant(cur, tenant_id)
                 catalog = read_catalog(cur)
                 cur.execute(
                     """SELECT id, issued_at, expires_at FROM cash_offline_leases
                        WHERE device_id = %s AND items = %s
                          AND issued_at > now() - interval '5 minutes'
+                         AND EXISTS (SELECT 1 FROM public.offline_sale_lifecycle(tenant_id,issued_at)
+                                     WHERE was_active AND NOT late)
                        ORDER BY issued_at DESC LIMIT 1""",
                     (actor.device_id, Jsonb(catalog)),
                 )
@@ -465,8 +476,8 @@ class PostgresBusinessStore:
                     cur.execute(
                         """INSERT INTO cash_offline_leases
                                (tenant_id, user_id, device_id, issued_at, expires_at, items)
-                           VALUES (%s, %s, %s, date_trunc('second', now()),
-                                   date_trunc('second', now()) + interval '12 hours', %s)
+                           SELECT %s, %s, %s, issued, issued + interval '12 hours', %s
+                           FROM (SELECT clock_timestamp() AS issued) stamp
                            RETURNING id, issued_at, expires_at""",
                         (tenant_id, actor.user_id, actor.device_id, Jsonb(catalog)),
                     )
@@ -480,11 +491,11 @@ class PostgresBusinessStore:
         }
 
     @staticmethod
-    def _offline_prices(cur, device_id: str, body: OfflineCashIn, now: datetime):
+    def _offline_prices(cur, device_id: str, user_id: str, body: OfflineCashIn, now: datetime):
         cur.execute(
             """SELECT issued_at, expires_at, items FROM cash_offline_leases
-               WHERE id = %s AND device_id = %s""",
-            (body.leaseId, device_id),
+               WHERE id = %s AND device_id = %s AND user_id = %s""",
+            (body.leaseId, device_id, user_id),
         )
         lease = cur.fetchone()
         if lease is None:
@@ -493,9 +504,10 @@ class PostgresBusinessStore:
             occurred = datetime.fromtimestamp(body.occurredAt, tz=timezone.utc)
         except (ValueError, OverflowError, OSError):
             raise HTTPException(422, "La fecha de la venta no es válida.") from None
-        if not lease["issued_at"] <= occurred <= min(lease["expires_at"], now + timedelta(seconds=30)):
+        if not lease["issued_at"].replace(microsecond=0) <= occurred <= min(lease["expires_at"], now + timedelta(seconds=30)):
             raise HTTPException(409, "La venta quedó fuera del periodo autorizado. Revisa el folio con Abarpay.")
-        return occurred, {item["id"]: item for item in lease["items"]}
+        # The phone sends whole seconds. Its sale cannot predate the lease.
+        return max(occurred, lease["issued_at"]), {item["id"]: item for item in lease["items"]}
 
     def create_cash_sale(
         self,
@@ -519,7 +531,12 @@ class PostgresBusinessStore:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id=user_id)
             with conn.cursor(row_factory=dict_row) as cur:
-                occurred_at, snapshot = self._offline_prices(cur, device_id, offline, now) if offline else (None, None)
+                # Same lock order as handover: drawer, then tenant, then products.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"till:{tenant_id}",))
+                tenant_status = lock_commercial_tenant(cur, tenant_id, require_active=False)
+                occurred_at, snapshot = (
+                    self._offline_prices(cur, device_id, user_id, offline, now) if offline else (None, None)
+                )
                 if idempotency_key:
                     # Serialize attempts at the same sale before looking at stock.
                     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (sale_id,))
@@ -530,6 +547,16 @@ class PostgresBusinessStore:
                     self._verify_replay(existing, user_id, items, cash_received_cents, expected_total_cents)
                     conn.rollback()
                     return existing
+
+                late = False
+                if offline:
+                    cur.execute("SELECT * FROM public.offline_sale_lifecycle(%s,%s)", (tenant_id, occurred_at))
+                    lifecycle = cur.fetchone()
+                    if lifecycle is None or not lifecycle["was_active"]:
+                        raise HTTPException(409, "La venta ocurrió mientras el negocio estaba suspendido o cerrado.")
+                    late = lifecycle["late"]
+                elif tenant_status != "active":
+                    raise HTTPException(403, "El negocio no está habilitado para operar.")
 
                 cur.execute(
                     "SELECT id FROM stores WHERE tenant_id = %s::uuid", (tenant_id,)
@@ -594,14 +621,14 @@ class PostgresBusinessStore:
                     """INSERT INTO sales
                        (id, tenant_id, store_id, employee_id, status, payment_method,
                         total_cents, charged_cents, cash_received_cents, change_cents,
-                        paid_at, note, occurred_at, created_at)
+                        paid_at, note, occurred_at, created_at, lifecycle_late)
                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, 'paid_cash',
-                               'cash', %s, %s, %s, %s, %s, %s, %s, %s)
+                               'cash', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                        ON CONFLICT (id) DO NOTHING RETURNING id""",
                     (
                         sale_id, tenant_id, store_id, user_id,
                         total_cents, total_cents, received, change, occurred_at or now, note,
-                        occurred_at, occurred_at or now,
+                        occurred_at, occurred_at or now, late,
                     ),
                 )
                 if cur.fetchone() is None:
@@ -812,7 +839,7 @@ def get_sale(
     return sale
 
 
-def _require_mobile_cash_actor(
+def _require_mobile_sale_actor(
     tenant_id: uuid.UUID,
     request: Request,
     ctx: IdentityContext = Depends(require_identity),
@@ -820,9 +847,16 @@ def _require_mobile_cash_actor(
     if not isinstance(ctx.token, MobileIdentity):
         raise HTTPException(403, "Entra desde tu celular vinculado.")
     service: IdentityService = request.app.state.identity_service
-    membership = service.select_tenant(ctx.user.id, str(tenant_id))
+    membership = service.select_tenant(ctx.user.id, str(tenant_id), access="cash_history")
     if membership.role not in {"owner", "employee"} or not membership.can_sell:
         raise HTTPException(403, "No tienes permiso para cobrar en esta tienda.")
+    return ctx
+
+
+def _require_mobile_cash_actor(
+    tenant_id: uuid.UUID, request: Request, ctx: IdentityContext = Depends(_require_mobile_sale_actor),
+) -> IdentityContext:
+    request.app.state.identity_service.select_tenant(ctx.user.id, str(tenant_id))
     return ctx
 
 
@@ -839,7 +873,7 @@ def mobile_cash_catalog(
 def record_mobile_cash_sale(
     tenant_id: uuid.UUID,
     body: SaleIn,
-    ctx: IdentityContext = Depends(_require_mobile_cash_actor),
+    ctx: IdentityContext = Depends(_require_mobile_sale_actor),
     store: PostgresBusinessStore = Depends(_store),
     idempotency_key: str = Header(alias="Idempotency-Key", min_length=1),
 ):
@@ -864,7 +898,7 @@ def mobile_offline_cash_lease(
 def record_offline_cash_sale(
     tenant_id: uuid.UUID,
     body: OfflineCashIn,
-    ctx: IdentityContext = Depends(_require_mobile_cash_actor),
+    ctx: IdentityContext = Depends(_require_mobile_sale_actor),
     store: PostgresBusinessStore = Depends(_store),
     idempotency_key: uuid.UUID = Header(alias="Idempotency-Key"),
 ):
