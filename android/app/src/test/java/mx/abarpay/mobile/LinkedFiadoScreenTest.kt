@@ -3,6 +3,7 @@ package mx.abarpay.mobile
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -107,6 +108,53 @@ class LinkedFiadoScreenTest {
             assertEquals(7500, settlement.getInt("amountCents"))
             assertEquals("transfer", settlement.getString("paymentMethod"))
             assertEquals(true, settlement.getBoolean("settleBalance"))
+        }
+    }
+
+    @Test fun chargeAboveLimitRequestsApprovalAndKeepsTheBalance() {
+        MockWebServer().use { server ->
+            val base = server.url("/").toString().trimEnd('/')
+            val actor = UUID.randomUUID().toString()
+            val app = RuntimeEnvironment.getApplication()
+            val secret = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val keyProvider = object : KeyProvider {
+                override fun getOrCreate() = secret
+            }
+            val auth = object : OwnerAuth {
+                override suspend fun accessToken() = "synthetic-token"
+                override suspend fun startEnrollment(phone: String, inviteToken: String?): String = error("Already enrolled")
+                override suspend fun verifyEnrollment(challengeId: String, code: String) = Unit
+            }
+            fun reply(json: String) = server.enqueue(MockResponse().setBody(json))
+            fun nextRequest() = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            reply("""{"items":[{"id":"cliente","name":"Cliente SIMULADO"}]}""")
+            val journal = LinkedWorkspaceJournal(app, base, "negocio", actor, "fiado", keyProvider)
+            val api = EmployeeApi(base, auth)
+            compose.setContent {
+                LinkedFiadoScreen(api, base, "negocio", "Negocio SIMULADO", actor, {},
+                    journalOverride = journal)
+            }
+            awaitText("Cliente SIMULADO")
+            nextRequest()
+            reply("""{"balanceCents":4000,"creditLimitCents":5000,"dueDays":7,"overrideRequests":[]}""")
+            click("Cliente SIMULADO")
+            awaitText("Límite de fiado " + money(5000))
+            nextRequest()
+            click("Cargo manual")
+            awaitText("Plazo habitual: 7 días")
+            compose.onNodeWithTag("fiado-importe").performScrollTo().performTextInput("25")
+            compose.onNode(hasText("Concepto") and hasSetTextAction()).performScrollTo().performTextInput("Cargo QA")
+            reply("""{"id":"solicitud"}""")
+            reply("""{"balanceCents":4000,"creditLimitCents":5000,"dueDays":7,"overrideRequests":[{"id":"solicitud"}]}""")
+            click("Solicitar autorización")
+            awaitText("Solicitud enviada. El cargo queda pendiente hasta que el dueño lo autorice.")
+            awaitText("1 cargo pendiente de autorización")
+            awaitText("Saldo pendiente " + money(4000))
+            val submitted = nextRequest()
+            assertEquals("/api/mobile/negocio/fiado/customers/cliente/override-requests", submitted.path)
+            val body = JSONObject(submitted.body.readUtf8())
+            assertEquals(2500, body.getInt("amountCents"))
+            assertEquals("Cargo QA", body.getString("note"))
         }
     }
 

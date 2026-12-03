@@ -777,3 +777,133 @@ def test_fiado_partial_cash_retry_and_transfer_settlement_in_two_businesses(runt
         ]
         wrong_owner = owners[1 - index]
         assert wrong_owner.client.get(f"/api/owner/till/shifts/{shift_id}/movements").status_code == 404
+
+
+def test_fiado_credit_due_dates_owner_approval_and_gratis_export_in_two_businesses(runtime: Runtime):
+    import csv
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta
+    from io import StringIO
+    from zoneinfo import ZoneInfo
+
+    owners = [_signup_owner(runtime, store_name=f"Crédito {label} SIMULADO") for label in ("Norte", "Sur")]
+    customers = [_create_customer(owner, f"Persona {index} SIMULADA") for index, owner in enumerate(owners)]
+    employee = _enroll_phone(runtime)
+    for owner in owners:
+        invitation = _create_invite(owner, employee.phone, can_sell=False, can_fiado=True, can_inventory=False)
+        assert _accept_invite(runtime.client, invitation["token"], employee, name="Operador SIMULADO").status_code == 200
+
+    shared_request_key = str(uuid.uuid4())
+    for index, (owner, customer, zone_name) in enumerate(zip(
+        owners, customers, ("America/Tijuana", "America/Mexico_City"), strict=True,
+    )):
+        tenant_id, customer_id = owner.tenant_id, customer["id"]
+        my_path = f"/api/owner/fiado/customers/{customer_id}"
+        mobile = f"/api/mobile/{tenant_id}/fiado/customers/{customer_id}"
+        other_customer = customers[1 - index]["id"]
+        headers = _owner_headers(owner)
+        zone = ZoneInfo(zone_name)
+        today = datetime.now(zone).date()
+        due_days = index * 4
+        limit = 5000 + 1000 * index
+
+        with psycopg.connect(runtime.admin_dsn) as conn:
+            conn.execute("UPDATE tenants SET timezone=%s WHERE id=%s", (zone_name, tenant_id))
+
+        def send(path, data, key=None):
+            return runtime.client.post(path, headers={**employee.auth, "Idempotency-Key": key or str(uuid.uuid4())}, json=data)
+
+        terms = {"creditLimitCents": limit, "dueDays": due_days}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=terms).json() == terms
+        assert owner.client.patch(f"/api/owner/fiado/customers/{other_customer}/credit-terms",
+                                  headers=headers, json=terms).status_code == 404
+        assert runtime.client.patch(my_path + "/credit-terms", headers=employee.auth, json=terms).status_code in {401, 403}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers,
+                                  json={**terms, "dueDays": -1}).status_code == 422
+        assert owner.client.patch(my_path + "/contact", headers=headers,
+                                  json={"phone": "5512345678", "remindersConsent": True}).status_code == 200
+
+        charge = {"kind": "charge", "amountCents": 4000, "note": "Concepto privado SIMULADO"}
+        first_key = str(uuid.uuid4())
+        response = send(mobile + "/entries", charge, first_key)
+        assert response.status_code == 200, response.text
+        first = response.json()["id"]
+        historical_date = (today + timedelta(days=due_days)).isoformat()
+        initial = owner.client.get(my_path).json()
+        assert initial["items"][0]["dueDate"] == historical_date
+        assert initial["creditLimitCents"] == limit
+
+        changed_terms = {**terms, "dueDays": 12}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=changed_terms).status_code == 200
+        assert send(mobile + "/entries", charge, first_key).json() == {"id": first}
+        assert owner.client.get(my_path).json()["items"][0]["dueDate"] == historical_date
+
+        override_date = (today + timedelta(days=8)).isoformat()
+        above_limit = {**charge, "dueDate": override_date, "amountCents": 3500}
+        assert send(mobile + "/entries", above_limit).status_code == 409
+        assert send(mobile + "/entries", {**charge, "dueDate": (today - timedelta(days=1)).isoformat(),
+                                          "amountCents": 500}).status_code == 422
+        assert send(mobile + "/override-requests", {**above_limit, "amountCents": 500}).status_code == 409
+        result = send(mobile + "/override-requests", above_limit, shared_request_key)
+        assert result.status_code == 200, result.text
+        draft_id = result.json()["id"]
+        assert send(mobile + "/override-requests", above_limit, shared_request_key).json() == result.json()
+        assert send(mobile + "/override-requests", {**above_limit, "dueDate": historical_date}, shared_request_key).status_code == 409
+        assert send(f"/api/mobile/{tenant_id}/fiado/customers/{other_customer}/override-requests", above_limit).status_code == 404
+
+        pending = owner.client.get(my_path).json()
+        assert pending["balanceCents"] == 4000
+        assert len(pending["overrideRequests"]) == 1
+        assert pending["overrideRequests"][0]["id"] == draft_id
+        assert pending["overrideRequests"][0]["requester"] == "Operador SIMULADO"
+        assert pending["overrideRequests"][0]["dueDate"] == override_date
+        assert owner.client.get("/api/owner/fiado/portfolio?pending_override=true").json()["items"][0]["pendingOverrides"] == 1
+
+        approval = my_path + f"/override-requests/{draft_id}/approve"
+        reason = "Excepción autorizada SIMULADA"
+        assert send(approval, {"reason": reason}).status_code in {401, 403}
+        assert owner.client.post(approval, headers=headers, json={"reason": "  "}).status_code == 422
+        assert owners[1 - index].client.post(approval, headers=_owner_headers(owners[1 - index]),
+                                            json={"reason": reason}).status_code == 404
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            approvals = list(executor.map(lambda _: owner.client.post(approval, headers=headers, json={"reason": reason}), range(2)))
+        assert [item.status_code for item in approvals] == [200, 200]
+        assert all(item.json() == {"id": draft_id} for item in approvals)
+        assert owner.client.post(approval, headers=headers, json={"reason": "Otro motivo"}).status_code == 409
+
+        direct = {**above_limit, "amountCents": 500, "reason": "Excepción directa SIMULADA"}
+        direct_key = str(uuid.uuid4())
+        direct_response = owner.client.post(my_path + "/overrides", headers={**headers, "Idempotency-Key": direct_key}, json=direct)
+        assert direct_response.status_code == 200, direct_response.text
+        assert owner.client.post(my_path + "/overrides", headers={**headers, "Idempotency-Key": direct_key},
+                                 json=direct).json() == direct_response.json()
+
+        assert send(mobile + "/entries", {"kind": "payment", "paymentMethod": "transfer",
+                                         "amountCents": 8000, "note": "Liquidado", "settleBalance": True}).status_code == 200
+        detail = owner.client.get(my_path).json()
+        assert detail["balanceCents"] == 0
+        assert not detail["overrideRequests"]
+        applied = next(row for row in detail["items"] if row["id"] == draft_id)
+        assert (applied["overrideReason"], applied["dueDate"], applied["approvedBy"]) == (
+            reason, override_date, "Dueño " + owner.tenant_name,
+        )
+        with psycopg.connect(runtime.admin_dsn) as conn:
+            assert conn.execute("""SELECT e.employee_id = d.employee_id, e.override_by = %s
+                FROM fiado_entries e JOIN fiado_drafts d ON (e.tenant_id,e.override_request_id) = (d.tenant_id,d.id)
+                WHERE e.id=%s""", (owner.user_id, draft_id)).fetchone() == (True, True)
+
+        export = owner.client.get("/api/owner/fiado/export")
+        assert export.status_code == 200
+        assert export.headers["cache-control"] == "no-store"
+        assert "fiado.csv" in export.headers["content-disposition"]
+        rows = list(csv.DictReader(StringIO(export.text.lstrip("\ufeff"))))
+        assert len(rows) == 4 and {row["Cliente ID"] for row in rows} == {customer_id}
+        assert [row["Autorización"] for row in rows] == ["", "Sí", "Sí", ""]
+        assert [row["Vencimiento"] for row in rows] == [historical_date, override_date, override_date, ""]
+        signed_sum = sum(int(row["Centavos MXN"]) * (1 if row["Tipo"] == "charge" else -1) for row in rows)
+        assert signed_sum == detail["balanceCents"]
+        assert "5512345678" not in export.text and "Concepto privado" not in export.text and "Persona" not in export.text
+        reset = {"creditLimitCents": None, "dueDays": None}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=reset).json() == reset
+        assert owner.client.get(my_path).json()["items"] == detail["items"]
+        assert runtime.client.get("/api/owner/fiado/export", headers=employee.auth).status_code in {401, 403}

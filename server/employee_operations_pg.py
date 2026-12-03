@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from .auth_routes import IdentityContext, require_identity
 from .owner_operations_pg import (
     _transaction,
+    FiadoCharge,
     FiadoEntryCreate,
     StockAdjust,
     add_fiado_entry,
@@ -20,6 +21,7 @@ from .owner_operations_pg import (
     customer_detail,
     list_customers,
     list_inventory,
+    request_fiado_override,
 )
 from .owner_phone import MobileIdentity
 
@@ -131,6 +133,14 @@ def mobile_fiado_write(
     if body.kind == "payment" and body.paymentMethod is None:
         raise HTTPException(422, "Elige el método de pago del abono.")
     return add_fiado_entry(request, actor.tenant_id, actor.user_id, customer_id, body, key)
+
+
+@mobile_fiado_router.post("/{tenant_id}/fiado/customers/{customer_id}/override-requests")
+def mobile_fiado_override_request(
+    customer_id: UUID, request: Request, body: FiadoCharge,
+    key: UUID = Header(alias="Idempotency-Key"), actor: EmployeeContext = Depends(_require_mobile_fiado),
+):
+    return request_fiado_override(request, actor.tenant_id, actor.user_id, customer_id, body, key)
 
 
 @router.get("/{tenant_id}/tasks")

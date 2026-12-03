@@ -444,12 +444,14 @@
       <section aria-labelledby="fiado-title" class="stack">
         <h2 id="fiado-title">Fiado</h2>
         <p id="fiado-portfolio-total"></p>
+        <a href="/api/owner/fiado/export" download>Exportar movimientos CSV · Incluido en Gratis</a>
         <form id="fiado-filter">
           <label>Buscar cliente <input type="search" id="fiado-query" maxlength="120" autocomplete="off"></label>
           <label>Tiempo sin abono
             <select id="fiado-unpaid"><option value="">Todos</option><option value="7">7 días o más</option>
               <option value="30">30 días o más</option><option value="60">60 días o más</option></select>
           </label>
+          <label class="choice"><input type="checkbox" id="fiado-pending-only"> Sólo solicitudes de autorización</label>
           <button>Filtrar clientes</button>
         </form>
         <button id="refresh-fiado" type="button" class="secondary">Actualizar clientes</button>
@@ -469,16 +471,34 @@
         <strong id="fiado-balance"></strong>
         <button id="refresh-fiado-detail" type="button" class="secondary">Actualizar saldo</button>
         <p id="fiado-detail-status" class="status" role="status"></p>
+        <details id="fiado-credit-panel">
+          <summary>Límite y plazo de fiado</summary>
+          <form id="fiado-credit-form">
+            <label>Límite en pesos <input id="fiado-limit" inputmode="decimal" placeholder="Sin límite"></label>
+            <label>Plazo para cargos nuevos, en días <input id="fiado-days" type="number" min="0" max="3650" step="1" placeholder="Sin plazo"></label>
+            <button>Guardar límite y plazo</button>
+          </form>
+          <p id="fiado-credit-status" class="status" role="status"></p>
+        </details>
         <form id="fiado-entry-form">
           <label>Movimiento
             <select id="fiado-kind"><option value="charge">Cargo manual</option><option value="payment">Abono</option></select>
           </label>
           <label>Importe en pesos <input id="fiado-amount" inputmode="decimal" required></label>
           <label>Concepto <input id="fiado-note" maxlength="200" required></label>
+          <div id="fiado-charge-options" class="stack">
+            <label>Vencimiento <input id="fiado-due-date" type="date"></label>
+            <label class="choice"><input type="checkbox" id="fiado-override"> Autorizar excepción al límite</label>
+            <label id="fiado-override-reason-label" hidden>Motivo de la excepción <input id="fiado-override-reason" maxlength="300"></label>
+          </div>
           <button>Registrar movimiento</button>
         </form>
         <button id="retry-fiado" type="button" hidden>Confirmar movimiento pendiente</button>
         <p id="fiado-entry-status" class="status" role="status"></p>
+        <section id="fiado-requests" hidden aria-labelledby="fiado-requests-title">
+          <h3 id="fiado-requests-title">Solicitudes de autorización</h3>
+          <ul id="fiado-request-items" class="records"></ul>
+        </section>
         <h3>Recordatorios</h3>
         <form id="fiado-contact">
           <label>Número para WhatsApp <input type="tel" id="fiado-phone" maxlength="24" autocomplete="off"></label>
@@ -582,7 +602,7 @@
     </section>
   </div>
 </main>
-<script src="/console/operations.js?v=5"></script>
+<script src="/console/operations.js?v=6"></script>
 <script src="/console/modules.js?v=5"></script>
 <script>
 (() => {

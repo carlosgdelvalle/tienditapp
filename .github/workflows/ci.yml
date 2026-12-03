@@ -118,6 +118,7 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/019_pg_till_handover.sql
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/020_receipt_damage.sql
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/021_fiado_payment_methods.sql
+          psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/022_fiado_credit_controls.sql
       - name: Instalar dependencias del servidor
         run: |
           python -m venv .venv

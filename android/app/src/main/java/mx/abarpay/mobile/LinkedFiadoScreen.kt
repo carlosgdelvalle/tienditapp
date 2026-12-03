@@ -5,6 +5,11 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -27,8 +32,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LinkedFiadoScreen(
     api: EmployeeApi,
@@ -55,6 +65,9 @@ internal fun LinkedFiadoScreen(
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     var amount by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
+    var dueDate by remember { mutableStateOf<LocalDate?>(null) }
+    var choosingDate by remember { mutableStateOf(false) }
+    val dueFormat = remember { DateTimeFormatter.ofPattern("dd/MM/uuuu") }
     var payment by remember { mutableStateOf(true) }
     var settle by remember { mutableStateOf(false) }
     var method by remember { mutableStateOf<String?>(null) }
@@ -135,12 +148,16 @@ internal fun LinkedFiadoScreen(
         clearAttempt(attempt)
         amount = ""
         note = ""
+        dueDate = null
         settle = false
         method = null
         detail = null
-        notice = if (attempt.getJSONObject("body").optBoolean("settleBalance")) "Saldo liquidado."
-            else if (attempt.getJSONObject("body").optString("kind") == "payment") "Abono registrado."
-            else "Cargo registrado."
+        notice = when {
+            attempt.getString("url").endsWith("/override-requests") -> "Solicitud enviada. El cargo queda pendiente hasta que el dueño lo autorice."
+            attempt.getJSONObject("body").optBoolean("settleBalance") -> "Saldo liquidado."
+            attempt.getJSONObject("body").optString("kind") == "payment" -> "Abono registrado."
+            else -> "Cargo registrado."
+        }
         try {
             refreshData()
         } catch (cancelled: CancellationException) {
@@ -164,6 +181,20 @@ internal fun LinkedFiadoScreen(
             }
             if (!storageError && pending == null) refreshData()
         }
+    }
+    if (choosingDate) {
+        val picker = rememberDatePickerState(initialSelectedDateMillis = dueDate?.atStartOfDay()
+            ?.toInstant(ZoneOffset.UTC)?.toEpochMilli())
+        DatePickerDialog(
+            onDismissRequest = { choosingDate = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    dueDate = picker.selectedDateMillis?.let { Instant.ofEpochMilli(it).atOffset(ZoneOffset.UTC).toLocalDate() }
+                    choosingDate = false
+                }) { Text("Elegir fecha") }
+            },
+            dismissButton = { TextButton(onClick = { choosingDate = false }) { Text("Cancelar") } },
+        ) { DatePicker(state = picker) }
     }
     BackHandler { if (progress.isEmpty()) onClose() }
     EmployeeLayout {
@@ -195,6 +226,7 @@ internal fun LinkedFiadoScreen(
                         selected = row
                         amount = ""
                         note = ""
+                        dueDate = null
                         payment = true
                         settle = false
                         method = null
@@ -217,6 +249,11 @@ internal fun LinkedFiadoScreen(
                 }
             } else {
                 Text("Saldo pendiente " + money(balance))
+                val creditLimit = detail?.let { if (it.isNull("creditLimitCents")) null else it.getLong("creditLimitCents") }
+                creditLimit?.let { Text("Límite de fiado " + money(it)) }
+                val requestCount = detail?.optJSONArray("overrideRequests")?.length() ?: 0
+                if (requestCount > 0) Text(if (requestCount == 1) "1 cargo pendiente de autorización"
+                    else "$requestCount cargos pendientes de autorización")
                 val idle = progress.isEmpty()
                 FilterChip(selected = payment && !settle, onClick = { payment = true; settle = false }, enabled = idle,
                     label = { Text("Abono parcial") })
@@ -251,9 +288,22 @@ internal fun LinkedFiadoScreen(
                         enabled = idle, label = { Text(if (payment) "Concepto (opcional)" else "Concepto") },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (!payment) {
+                        val dueDays = detail?.let { if (it.isNull("dueDays")) null else it.getInt("dueDays") }
+                        Text(dueDate?.let { "Vence " + it.format(dueFormat) }
+                            ?: dueDays?.let { if (it == 0) "Vence hoy" else "Plazo habitual: $it días" }
+                            ?: "Sin fecha de vencimiento")
+                        OutlinedButton(onClick = { choosingDate = true }, enabled = idle) { Text("Elegir vencimiento") }
+                        if (dueDate != null) OutlinedButton(onClick = { dueDate = null }, enabled = idle) {
+                            Text("Usar plazo habitual")
+                        }
+                    }
                     val cents = (if (settle) balance else parseCashCents(amount))
                         ?.takeIf { it in 1..Int.MAX_VALUE.toLong() && (!payment || it <= balance) }
+                    val needsApproval = !payment && cents != null && creditLimit != null && balance + cents > creditLimit
+                    if (needsApproval) Text("El cargo supera el límite. El dueño puede autorizarlo en la consola.")
                     val label = when {
+                        needsApproval -> "Solicitar autorización"
                         settle -> "Confirmar liquidación"
                         payment -> "Registrar abono"
                         else -> "Registrar cargo"
@@ -265,7 +315,9 @@ internal fun LinkedFiadoScreen(
                                 .put("kind", if (payment) "payment" else "charge")
                                 .put("note", note.trim().ifBlank { if (settle) "Liquidación de saldo" else "Abono a fiado" })
                             if (payment) body.put("paymentMethod", method).put("settleBalance", settle)
-                            record(body, "$path/${item.getString("id")}/entries")
+                            else dueDate?.let { body.put("dueDate", it.toString()) }
+                            val operation = if (needsApproval) "override-requests" else "entries"
+                            record(body, "$path/${item.getString("id")}/$operation")
                         },
                         modifier = Modifier.fillMaxWidth().testTag("fiado-confirmar"),
                     ) { Text(label) }
