@@ -16,11 +16,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from psycopg.rows import dict_row
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .auth_routes import SessionContext, require_owner
 from .business_pg import PG_INT_MAX, read_catalog, tracks_stock
 from .db_pg import set_tenant_context
+from .till_pg import lock_drawer
 
 router = APIRouter(prefix="/api/owner")
 
@@ -63,6 +64,16 @@ class AmountNote(BaseModel):
 
 class FiadoEntryCreate(AmountNote):
     kind: Literal["charge", "payment"]
+    paymentMethod: Literal["cash", "transfer"] | None = None
+    settleBalance: bool = False
+
+    @model_validator(mode="after")
+    def validate_payment(self):
+        if self.kind == "charge" and self.paymentMethod is not None:
+            raise ValueError("El método de pago sólo se aplica a un abono.")
+        if self.settleBalance and self.paymentMethod is None:
+            raise ValueError("Elige el método de pago para liquidar el saldo.")
+        return self
 
 
 _SIGNED_AMOUNT = "CASE WHEN kind = 'charge' THEN amount_cents ELSE -amount_cents END"
@@ -211,7 +222,7 @@ def customer_detail(request: Request, tenant_id: str, user_id: str, customer_id:
     with _transaction(request, tenant_id, user_id) as cursor:
         customer = _customer(cursor, customer_id)
         cursor.execute(
-            f"""SELECT id, kind, amount_cents, note, created_at, SUM({_SIGNED_AMOUNT}) OVER () AS balance
+            f"""SELECT id, kind, amount_cents, note, created_at, payment_method, SUM({_SIGNED_AMOUNT}) OVER () AS balance
                 FROM fiado_entries WHERE customer_id = %s
                 ORDER BY created_at DESC, id DESC LIMIT 50""",
             (customer_id,),
@@ -223,40 +234,62 @@ def customer_detail(request: Request, tenant_id: str, user_id: str, customer_id:
             "balanceCents": entries[0]["balance"] if entries else 0,
             "phone": customer["phone"], "remindersConsent": customer["reminders_consent"],
             "lastReminderAt": cursor.fetchone()["last"],
-            "items": [{**_entry(row), "kind": row["kind"]} for row in entries],
+            "items": [{**_entry(row), "kind": row["kind"], "paymentMethod": row["payment_method"]} for row in entries],
         }
 
 
 def add_fiado_entry(
     request: Request, tenant_id: str, user_id: str,
-    customer_id: UUID, body: FiadoEntryCreate, key: UUID,
+    customer_id: UUID, body: FiadoEntryCreate, key: UUID, *, owner_only: bool = False,
 ) -> dict:
     note = _note(body)
     with _transaction(request, tenant_id, user_id) as cursor:
+        if body.paymentMethod == "cash":
+            lock_drawer(cursor, tenant_id)
+        cursor.execute("SELECT public.lock_fiado_actor(%s, %s, %s) AS allowed",
+                       (tenant_id, user_id, owner_only))
+        if not cursor.fetchone()["allowed"]:
+            raise HTTPException(403, "Tu permiso de fiado cambió.")
         entry_id = _lock_intent(cursor, tenant_id, "fiado-entry", key)
-        customer = _customer(cursor, customer_id, for_update=True)
         cursor.execute(
-            "SELECT customer_id, kind, amount_cents, note, employee_id FROM fiado_entries WHERE id = %s",
+            """SELECT customer_id, kind, amount_cents, note, employee_id, payment_method, settles_balance
+               FROM fiado_entries WHERE id = %s""",
             (entry_id,),
         )
         existing = cursor.fetchone()
         if existing:
             recorded = (existing["customer_id"], existing["kind"], existing["amount_cents"], existing["note"],
-                        str(existing["employee_id"]))
-            if recorded != (customer_id, body.kind, body.amountCents, note, user_id):
+                        str(existing["employee_id"]), existing["payment_method"], existing["settles_balance"])
+            if recorded != (customer_id, body.kind, body.amountCents, note, user_id,
+                            body.paymentMethod, body.settleBalance):
                 raise HTTPException(409, "El intento guardado corresponde a otro movimiento.")
             return {"id": str(entry_id)}
+        customer = _customer(cursor, customer_id, for_update=True)
         balance = _balance(cursor, customer_id)
+        if body.settleBalance and body.amountCents != balance:
+            raise HTTPException(409, "El saldo cambió. Revisa el saldo antes de liquidarlo.")
         if body.kind == "payment" and body.amountCents > balance:
             raise HTTPException(409, "El abono excede el saldo pendiente.")
         limit = customer["credit_limit_cents"]
         if body.kind == "charge" and limit is not None and balance + body.amountCents > limit:
             raise HTTPException(409, "El cargo excede el límite de fiado del cliente.")
         cursor.execute(
-            """INSERT INTO fiado_entries (id, tenant_id, customer_id, kind, amount_cents, note, employee_id)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-            (entry_id, tenant_id, customer_id, body.kind, body.amountCents, note, user_id),
+            """INSERT INTO fiado_entries
+               (id, tenant_id, customer_id, kind, amount_cents, note, employee_id, payment_method, settles_balance)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (entry_id, tenant_id, customer_id, body.kind, body.amountCents, note, user_id,
+             body.paymentMethod, body.settleBalance),
         )
+        if body.paymentMethod == "cash":
+            cursor.execute(
+                """INSERT INTO till_movements
+                       (tenant_id, shift_id, actor_id, kind, tender, amount_cents, reason, occurred_at, fiado_entry_id)
+                   SELECT tenant_id, id, %s, 'in', 'cash', %s, 'Abono a fiado', clock_timestamp(), %s
+                   FROM till_shifts WHERE tenant_id = %s AND status = 'open'""",
+                (user_id, body.amountCents, entry_id, tenant_id),
+            )
+            if not cursor.rowcount:
+                raise HTTPException(409, "Abre un turno de caja para registrar un abono en efectivo.")
         return {"id": str(entry_id)}
 
 
@@ -409,7 +442,7 @@ def add_fiado_entry_route(
     key: UUID = Header(alias="Idempotency-Key"),
     ctx: SessionContext = Depends(require_owner),
 ):
-    return add_fiado_entry(request, ctx.tenant_id, ctx.user_id, customer_id, body, key)
+    return add_fiado_entry(request, ctx.tenant_id, ctx.user_id, customer_id, body, key, owner_only=True)
 
 
 class TaskInput(BaseModel):

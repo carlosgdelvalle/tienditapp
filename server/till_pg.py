@@ -40,12 +40,16 @@ class Review(BaseModel):
     lateCount: int = Field(ge=0)
 
 
+def lock_drawer(cur, tenant):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"till:{tenant}",))
+
+
 @contextmanager
 def transaction(request, tenant, actor, *, write=False, owner=False):
     with request.app.state.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         set_tenant_context(conn, tenant_id=str(tenant), user_id=actor)
         if write:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"till:{tenant}",))
+            lock_drawer(cur, tenant)
             cur.execute("SELECT public.lock_till_actor(%s,%s,%s) AS allowed", (tenant, actor, owner))
             if not cur.fetchone()["allowed"]:
                 raise HTTPException(403, "Tu permiso de caja cambió.")
@@ -212,7 +216,8 @@ def owner_movements(shift_id: UUID, request: Request, late: bool = False, offset
         shift = get_shift(cur, shift_id)
         if shift["status"] not in {"delivered", "accepted", "observed"}:
             raise HTTPException(409, "El turno aún no se entrega.")
-        cur.execute("""SELECT id,kind,tender,amount_cents AS "amountCents",sale_id AS "saleId",reason,
+        cur.execute("""SELECT id,kind,tender,amount_cents AS "amountCents",sale_id AS "saleId",
+                              fiado_entry_id AS "fiadoEntryId",reason,
                        actor_id AS "actorId",occurred_at AS "occurredAt",recorded_at AS "recordedAt"
                        FROM till_movements WHERE shift_id=%s AND after_count=%s
                        ORDER BY recorded_at,id LIMIT 31 OFFSET %s""", (shift_id, late, offset))

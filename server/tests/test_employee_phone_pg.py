@@ -694,3 +694,86 @@ def test_live_employee_grants_cash_inventory_fiado_and_revocation(runtime: Runti
     assert _employee_fiado(
         employee_client, employee, owner_a.tenant_id
     ).status_code == 403
+
+
+def test_fiado_partial_cash_retry_and_transfer_settlement_in_two_businesses(runtime: Runtime):
+    from concurrent.futures import ThreadPoolExecutor
+
+    owners = [_signup_owner(runtime, store_name=f"{label} SIMULADO") for label in ("Fiado Norte", "Fiado Sur")]
+    customers = [_create_customer(owner, "Cliente SIMULADO") for owner in owners]
+    employee = _enroll_phone(runtime)
+    invitation = _create_invite(owners[0], employee.phone, can_sell=True, can_fiado=True, can_inventory=False)
+    assert _accept_invite(runtime.client, invitation["token"], employee, name="Cajero SIMULADO").status_code == 200
+    actors = [employee, owners[1].identity]
+    shared_cash_key = str(uuid.uuid4())
+
+    def write(path, payload, identity, key=None):
+        return runtime.client.post(path, json=payload, headers={
+            **identity.auth, "Idempotency-Key": key or str(uuid.uuid4()),
+        })
+
+    for index, (owner, customer, actor) in enumerate(zip(owners, customers, actors, strict=True)):
+        customer_id = customer["id"]
+        tenant = owner.tenant_id
+        directory = f"/api/mobile/{tenant}/fiado/customers"
+        detail = f"{directory}/{customer_id}"
+        entries = f"{detail}/entries"
+        till = f"/api/mobile/{tenant}/till"
+        web_detail = f"/api/owner/fiado/customers/{customer_id}"
+        cash_cents = (index + 1) * 2500
+        charge = {"kind": "charge", "amountCents": 10000, "note": "Venta fiada SIMULADA"}
+        cash = {"kind": "payment", "amountCents": cash_cents, "paymentMethod": "cash", "note": "Abono SIMULADO"}
+        assert runtime.client.get(directory, headers=actor.auth).json()["items"] == [
+            {"id": customer_id, "name": "Cliente SIMULADO"},
+        ]
+        other_customer = customers[1 - index]["id"]
+        assert write(f"{directory}/{other_customer}/entries", cash, actor).status_code == 404
+        other_tenant = owners[1 - index].tenant_id
+        assert write(f"/api/mobile/{other_tenant}/fiado/customers/{other_customer}/entries", cash, actor).status_code in {403, 404}
+        assert owner.client.get(directory).status_code in {401, 403}
+        assert write(entries, charge, actor).status_code == 200
+        assert write(entries, {**cash, "paymentMethod": None}, actor).status_code == 422
+
+        rejected = write(entries, cash, actor, shared_cash_key)
+        assert rejected.status_code == 409
+        assert runtime.client.get(detail, headers=actor.auth).json()["balanceCents"] == 10000
+
+        opened = write(f"{till}/open", {"openingFloatCents": 1000}, actor)
+        assert opened.status_code == 200, opened.text
+        shift_id = opened.json()["shift"]["id"]
+
+        # Either response may be lost. Simultaneous retries must return one entry.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            replies = list(executor.map(lambda _: write(entries, cash, actor, shared_cash_key), range(2)))
+        assert [reply.status_code for reply in replies] == [200, 200]
+        payment = replies[0].json()
+        assert replies[1].json() == payment
+        assert write(entries, {**cash, "paymentMethod": "transfer"}, actor, shared_cash_key).status_code == 409
+
+        settlement_key = str(uuid.uuid4())
+        settlement = {**cash, "amountCents": 10000 - cash_cents, "paymentMethod": "transfer", "settleBalance": True}
+        stale = write(entries, {**settlement, "amountCents": 10000 - cash_cents - 1}, actor)
+        assert stale.status_code == 409
+        settled = write(entries, settlement, actor, settlement_key)
+        assert settled.status_code == 200, settled.text
+        assert write(entries, settlement, actor, settlement_key).json() == settled.json()
+
+        counted = write(f"{till}/shifts/{shift_id}/count", {"countedCents": 1000 + cash_cents}, actor)
+        assert counted.status_code == 200, counted.text
+        assert write(entries, cash, actor, shared_cash_key).json() == payment
+        assert write(f"{till}/shifts/{shift_id}/deliver", {}, actor).status_code == 200
+        history = owner.client.get(web_detail).json()
+        assert history["balanceCents"] == 0
+        assert [(item["kind"], item["paymentMethod"], item["amountCents"]) for item in history["items"]] == [
+            ("payment", "transfer", 10000 - cash_cents), ("payment", "cash", cash_cents), ("charge", None, 10000),
+        ]
+        summary = owner.client.get("/api/owner/till").json()["items"]
+        shift = next(item for item in summary if item["id"] == shift_id)
+        assert shift["expectedCents"] == 1000 + cash_cents
+        assert shift["varianceCents"] == 0
+        result = owner.client.get(f"/api/owner/till/shifts/{shift_id}/movements").json()
+        assert [(move["kind"], move["tender"], move["amountCents"], move["fiadoEntryId"]) for move in result["items"]] == [
+            ("in", "cash", cash_cents, payment["id"]),
+        ]
+        wrong_owner = owners[1 - index]
+        assert wrong_owner.client.get(f"/api/owner/till/shifts/{shift_id}/movements").status_code == 404

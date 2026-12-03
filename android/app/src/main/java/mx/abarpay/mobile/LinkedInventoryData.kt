@@ -1,12 +1,7 @@
 package mx.abarpay.mobile
 
-import android.content.Context
-import android.util.AtomicFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import mx.abarpay.mobile.persistence.AndroidKeystoreKeyProvider
-import mx.abarpay.mobile.persistence.Ciphertext
-import mx.abarpay.mobile.persistence.CryptoBox
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -14,9 +9,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.math.BigDecimal
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -128,43 +121,6 @@ internal class LinkedInventoryApi(
                 throw InventoryRequestFailure(response.code, inner)
             }
             result
-        }
-    }
-}
-
-internal class InventoryJournal(context: Context, base: String, tenant: String, actor: String) {
-    private val scope = "${base.trimEnd('/')}:$tenant:$actor"
-    private val digest = MessageDigest.getInstance("SHA-256").digest(scope.encodeToByteArray())
-        .joinToString("") { "%02x".format(it.toInt() and 255) }
-    private val root = File(context.noBackupFilesDir, "inventory")
-    private val crypto by lazy { CryptoBox(AndroidKeystoreKeyProvider().getOrCreate()) }
-    private fun file(kind: String) = AtomicFile(File(root, "$digest.$kind"))
-
-    fun read(kind: String): JSONObject? {
-        val file = file(kind)
-        val stored = try {
-            file.readFully()
-        } catch (_: java.io.FileNotFoundException) {
-            return null
-        }
-        val encrypted = Ciphertext.decode(stored.decodeToString())
-        return JSONObject(crypto.decrypt(encrypted).decodeToString()).also {
-            check(it.getString("scope") == "$scope:$kind")
-        }.getJSONObject("data")
-    }
-
-    fun write(kind: String, data: JSONObject) {
-        check(root.isDirectory || root.mkdirs())
-        val scoped = JSONObject().put("scope", "$scope:$kind").put("data", data)
-        val bytes = crypto.encrypt(scoped.toString().encodeToByteArray()).encode().encodeToByteArray()
-        val file = file(kind)
-        val stream = file.startWrite()
-        try {
-            stream.write(bytes)
-            file.finishWrite(stream)
-        } catch (failure: Exception) {
-            file.failWrite(stream)
-            throw failure
         }
     }
 }

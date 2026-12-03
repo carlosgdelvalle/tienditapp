@@ -24,6 +24,7 @@ from .owner_operations_pg import (
 from .owner_phone import MobileIdentity
 
 router = APIRouter(prefix="/api/employee")
+mobile_fiado_router = APIRouter(prefix="/api/mobile")
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,42 @@ def employee_add_fiado_entry(
     key: UUID = Header(alias="Idempotency-Key"),
     actor: EmployeeContext = Depends(_require_employee("can_fiado")),
 ):
+    return add_fiado_entry(request, actor.tenant_id, actor.user_id, customer_id, body, key)
+
+
+def _require_mobile_fiado(
+    tenant_id: UUID, request: Request, ctx: IdentityContext = Depends(require_identity),
+) -> EmployeeContext:
+    if not isinstance(ctx.token, MobileIdentity):
+        raise HTTPException(403, "Entra desde tu celular vinculado.")
+    tenant = str(tenant_id)
+    membership = request.app.state.identity_service.select_tenant(ctx.user.id, tenant)
+    if membership.role != "owner" and not (membership.role == "employee" and membership.can_fiado):
+        raise HTTPException(403, "No tienes permiso para registrar fiado.")
+    return EmployeeContext(tenant, ctx.user.id)
+
+
+@mobile_fiado_router.get("/{tenant_id}/fiado/customers")
+def mobile_fiado_customers(request: Request, actor: EmployeeContext = Depends(_require_mobile_fiado)):
+    with _transaction(request, actor.tenant_id, actor.user_id) as cursor:
+        cursor.execute("SELECT id, name FROM fiado_customers WHERE active ORDER BY lower(name), id")
+        return {"items": cursor.fetchall()}
+
+
+@mobile_fiado_router.get("/{tenant_id}/fiado/customers/{customer_id}")
+def mobile_fiado_detail(
+    customer_id: UUID, request: Request, actor: EmployeeContext = Depends(_require_mobile_fiado),
+):
+    return customer_detail(request, actor.tenant_id, actor.user_id, customer_id)
+
+
+@mobile_fiado_router.post("/{tenant_id}/fiado/customers/{customer_id}/entries")
+def mobile_fiado_write(
+    customer_id: UUID, request: Request, body: FiadoEntryCreate,
+    key: UUID = Header(alias="Idempotency-Key"), actor: EmployeeContext = Depends(_require_mobile_fiado),
+):
+    if body.kind == "payment" and body.paymentMethod is None:
+        raise HTTPException(422, "Elige el método de pago del abono.")
     return add_fiado_entry(request, actor.tenant_id, actor.user_id, customer_id, body, key)
 
 

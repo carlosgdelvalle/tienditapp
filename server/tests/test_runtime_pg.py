@@ -180,6 +180,7 @@ def _apply_migrations(dsn: str) -> None:
                 "018_owner_phone_transfer.sql",
                 "019_pg_till_handover.sql",
                 "020_receipt_damage.sql",
+                "021_fiado_payment_methods.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:

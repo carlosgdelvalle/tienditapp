@@ -10,13 +10,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -30,7 +28,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -39,7 +36,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.UUID
 
 @Composable
 internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
@@ -150,8 +146,8 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             LinkedInventoryScreen(auth, baseUrl, access.tenantId, access.name, actor, false, closeOperation)
             return
         }
-        if (operation == "fiado" && access.canFiado) {
-            EmployeeFiadoScreen(api, baseUrl, access, closeOperation)
+        if (operation == "fiado" && access.canFiado && actor != null) {
+            LinkedFiadoScreen(api, baseUrl, access.tenantId, access.name, actor, closeOperation, legacyEmployee = true)
             return
         }
     }
@@ -171,7 +167,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
                 modifier = Modifier.fillMaxWidth().testTag("employee-cash")) { Text("Cobrar en efectivo") }
             if (access.canInventory && auth.inventoryActor(baseUrl) != null) Button(onClick = { operation = "inventory" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-inventory")) { Text("Inventario") }
-            if (access.canFiado) Button(onClick = { operation = "fiado" }, enabled = !busy,
+            if (access.canFiado && auth.inventoryActor(baseUrl) != null) Button(onClick = { operation = "fiado" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-fiado")) { Text("Fiado") }
             if (tasks.isNotEmpty()) {
                 Text("Tareas de hoy", style = MaterialTheme.typography.titleMedium)
@@ -198,158 +194,7 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
 }
 
 @Composable
-private fun EmployeeFiadoScreen(
-    api: EmployeeApi,
-    baseUrl: String,
-    access: EmployeeAccess,
-    onClose: () -> Unit,
-) {
-    val path = "/api/employee/" + access.tenantId + "/fiado/customers"
-    val context = LocalContext.current
-    val prefs = remember(context) { context.getSharedPreferences("abarpay_employee_work", Context.MODE_PRIVATE) }
-    val journal = baseUrl + ":" + access.tenantId + ":fiado"
-    val scope = rememberCoroutineScope()
-    var pending by remember(journal) { mutableStateOf(prefs.getString(journal, null)?.let(::JSONObject)) }
-    var rows by remember { mutableStateOf(emptyList<JSONObject>()) }
-    var selected by remember { mutableStateOf<JSONObject?>(null) }
-    var detail by remember { mutableStateOf<JSONObject?>(null) }
-    var amount by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf("") }
-    var payment by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf("") }
-    var notice by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf(false) }
-
-    fun run(message: String, work: suspend () -> Unit) {
-        if (progress.isNotEmpty()) return
-        progress = message
-        notice = ""
-        error = false
-        scope.launch {
-            try {
-                work()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (failure is ApiFailure && failure.code in setOf(401, 403)) {
-                    rows = emptyList()
-                    selected = null
-                    detail = null
-                }
-                notice = (failure as? ApiFailure)?.message ?: "No se pudo confirmar. Revisa tu conexión."
-                error = true
-            } finally {
-                progress = ""
-            }
-        }
-    }
-
-    suspend fun refreshData() {
-        rows = api.request(path).getJSONArray("items").objects()
-        selected?.let { item ->
-            val id = item.getString("id")
-            selected = rows.find { it.getString("id") == id }
-            detail = if (selected != null) api.request("$path/$id") else null
-        }
-    }
-
-    fun record(body: JSONObject?, endpoint: String?) = run("Guardando…") {
-        val attempt = pending ?: JSONObject().put("url", checkNotNull(endpoint))
-            .put("key", UUID.randomUUID().toString()).put("body", checkNotNull(body))
-        if (pending == null) {
-            check(prefs.edit().putString(journal, attempt.toString()).commit())
-            pending = attempt
-        }
-        try {
-            api.request(attempt.getString("url"), attempt.getJSONObject("body"), attempt.getString("key"))
-        } catch (failure: ApiFailure) {
-            if (failure.code in setOf(400, 404, 409, 422)) {
-                check(prefs.edit().remove(journal).commit())
-                pending = null
-            }
-            throw failure
-        }
-        check(prefs.edit().remove(journal).commit())
-        pending = null
-        amount = ""
-        note = ""
-        refreshData()
-        notice = "Registro guardado."
-    }
-
-    LaunchedEffect(journal) { run("Cargando…") { refreshData() } }
-    BackHandler { if (progress.isEmpty()) onClose() }
-    EmployeeLayout {
-        Text("Fiado", style = MaterialTheme.typography.headlineSmall)
-        Text(access.name)
-        val item = selected
-        if (pending != null) {
-            Text("Hay un registro por confirmar. Consulta el resultado antes de volver a registrar.")
-            Button(onClick = { record(null, null) }, enabled = progress.isEmpty()) { Text("Confirmar registro pendiente") }
-        } else if (item == null) {
-            if (progress.isEmpty() && rows.isEmpty() && !error) {
-                Text("Todavía no hay clientes de fiado.")
-            }
-            rows.forEach { row ->
-                val balance = money(row.optLong("balanceCents"))
-                OutlinedButton(
-                    onClick = {
-                        selected = row
-                        amount = ""
-                        note = ""
-                        run("Consultando saldo…") { refreshData() }
-                    },
-                    enabled = progress.isEmpty(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(row.getString("name") + " · " + balance) }
-            }
-            OutlinedButton(onClick = { run("Actualizando…") { refreshData() } }, enabled = progress.isEmpty()) {
-                Text("Actualizar")
-            }
-        } else {
-            Text(item.getString("name"), style = MaterialTheme.typography.titleMedium)
-            detail?.let { Text("Saldo pendiente " + money(it.optLong("balanceCents"))) }
-            OutlinedButton(onClick = { payment = !payment }, enabled = progress.isEmpty()) {
-                Text(if (payment) "Movimiento: Abono" else "Movimiento: Cargo manual")
-            }
-            OutlinedTextField(
-                value = amount, onValueChange = { amount = it }, singleLine = true,
-                enabled = progress.isEmpty(),
-                label = { Text("Importe en pesos") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = note, onValueChange = { note = it.take(200) }, singleLine = true,
-                enabled = progress.isEmpty(),
-                label = { Text("Concepto") },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            val id = item.getString("id")
-            val cents = parseCashCents(amount)?.takeIf { it in 1..Int.MAX_VALUE.toLong() }
-            Button(
-                enabled = progress.isEmpty() && note.isNotBlank() && cents != null,
-                onClick = {
-                    record(JSONObject().put("amountCents", cents).put("kind", if (payment) "payment" else "charge")
-                        .put("note", note.trim()), "$path/$id/entries")
-                },
-            ) { Text("Registrar movimiento") }
-            OutlinedButton(onClick = { selected = null; detail = null; notice = "" }, enabled = progress.isEmpty()) {
-                Text("Volver a la lista")
-            }
-        }
-        if (progress.isNotEmpty()) {
-            Text(progress)
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
-        if (notice.isNotBlank()) Text(notice,
-            color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-        OutlinedButton(onClick = onClose, enabled = progress.isEmpty()) { Text("Volver a mi turno") }
-    }
-}
-
-@Composable
-private fun EmployeeLayout(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+internal fun EmployeeLayout(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
     Column(
         Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),

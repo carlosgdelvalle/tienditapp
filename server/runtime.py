@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 020_receipt_damage.sql,
+runtime concern: apply migrations/001_schema.sql through 021_fiado_payment_methods.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -50,7 +50,7 @@ from .config import Settings
 from .pey import PeyClient
 from .private_employee_pg import enrollment_page, router as private_employee_router
 from .db_pg import SERVICE_ROLE, create_pool
-from .employee_operations_pg import router as employee_operations_router
+from .employee_operations_pg import mobile_fiado_router, router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
 from .mobile_inventory_pg import router as mobile_inventory_router
 from .mobile_receiving_pg import console_router as browser_receiving_router, router as mobile_receiving_router
@@ -513,6 +513,7 @@ def create_production_app(
         app.include_router(owner_operations_router)
         app.include_router(codi_router)
         app.include_router(employee_operations_router)
+        app.include_router(mobile_fiado_router)
         app.include_router(private_employee_router)
         app.get("/unirse", include_in_schema=False)(enrollment_page)
         app.include_router(mobile_inventory_router)

@@ -47,6 +47,7 @@ fun OwnerQrApprovalScreen(
     onClose: () -> Unit,
     startInCash: Boolean = false,
     startInInventory: Boolean = false,
+    startInFiado: Boolean = false,
     employeeInvitation: String? = null,
     onEmployeeJoined: () -> Unit = {},
 ) {
@@ -138,6 +139,7 @@ fun OwnerQrApprovalScreen(
             stores.isEmpty() -> "signup"
             startInCash -> "cash"
             startInInventory -> "inventory"
+            startInFiado -> "fiado"
             else -> "scanReady"
         }
     }
@@ -211,7 +213,7 @@ fun OwnerQrApprovalScreen(
 
     // An activity recreation can restore the confirmation but not the cached membership.
     LaunchedEffect(step) {
-        if (step in setOf("confirm", "cash", "inventory") && stores.isEmpty()) {
+        if (step in setOf("confirm", "cash", "inventory", "fiado") && stores.isEmpty()) {
             runAction("Cargando tu tienda…") {
                 val api = ownerApi()
                 stores = withContext(Dispatchers.IO) { api.ownerStores() }
@@ -242,6 +244,15 @@ fun OwnerQrApprovalScreen(
                     .putString("$apiBaseUrl:inventory:$actor:name", selected.name).apply()
             }
             LinkedInventoryScreen(ownerAuth, apiBaseUrl, selected.tenantId, selected.name, actor, true, onClose)
+            return
+        }
+    }
+
+    if (step == "fiado") {
+        val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
+        val actor = selected?.actorId
+        if (selected != null && actor != null) {
+            LinkedFiadoScreen(employeeApi, apiBaseUrl, selected.tenantId, selected.name, actor, onClose)
             return
         }
     }
@@ -521,12 +532,14 @@ fun OwnerQrApprovalScreen(
                 Text("Acceso aprobado", style = MaterialTheme.typography.headlineSmall)
                 Text("Continúa en tu computadora.")
             }
-            "cash", "inventory" -> {
-                Text(if (step == "inventory") "Elige la tienda para consultar Inventario." else "Elige la tienda donde vas a cobrar.", style = MaterialTheme.typography.headlineSmall)
+            "cash", "inventory", "fiado" -> {
+                val tool = if (step == "inventory") "Inventario" else "Fiado"
+                Text(if (step == "cash") "Elige la tienda donde vas a cobrar." else "Elige la tienda para abrir $tool.",
+                    style = MaterialTheme.typography.headlineSmall)
                 stores.forEach { store ->
-                    Button(onClick = { selectedId = store.tenantId }, enabled = step != "inventory" || store.actorId != null) { Text(store.name) }
+                    Button(onClick = { selectedId = store.tenantId }, enabled = step == "cash" || store.actorId != null) { Text(store.name) }
                 }
-                if (step == "inventory" && stores.isNotEmpty() && stores.none { it.actorId != null }) Text("Inventario no está disponible en este servidor.")
+                if (step != "cash" && stores.isNotEmpty() && stores.none { it.actorId != null }) Text("$tool no está disponible en este servidor.")
                 if (stores.isEmpty() && idle) {
                     OutlinedButton(onClick = { runAction("Cargando tu tienda…") { openStore() } }) {
                         Text("Volver a cargar")

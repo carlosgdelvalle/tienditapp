@@ -303,7 +303,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
         ? 'Último recordatorio registrado · ' + formatDate(Date.parse(data.lastReminderAt) / 1000) : 'Sin recordatorios registrados.';
       $('fiado-entries').replaceChildren(...data.items.map(entry => {
         const kind = entry.kind === 'payment' ? 'Abono' : 'Cargo';
-        return record(kind + ' · ' + money(entry.amountCents), [entry.note, formatDate(entry.createdAt)].filter(Boolean).join(' · '));
+        const methods = {cash: 'Efectivo', transfer: 'Transferencia'};
+        const method = entry.kind === 'payment' ? methods[entry.paymentMethod] || 'Método sin registrar' : '';
+        return record(kind + ' · ' + money(entry.amountCents), [method, entry.note, formatDate(entry.createdAt)].filter(Boolean).join(' · '));
       }));
       if (!data.items.length) status('fiado-detail-status', 'Todavía no hay movimientos.');
     });

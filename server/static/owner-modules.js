@@ -415,9 +415,10 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       const kinds = {sale: 'Venta en efectivo', in: 'Entrada', out: 'Salida'};
       const tenders = {cash: 'Efectivo', transfer: 'Transferencia', other: 'Otro medio'};
       rows.replaceChildren(...data.items.map(move => {
-        const details = [formatTimestamp(move.occurredAt), people[move.actorId], move.reason].filter(Boolean);
+        const details = [formatTimestamp(move.occurredAt), people[move.actorId], move.fiadoEntryId ? '' : move.reason].filter(Boolean);
+        const kind = move.fiadoEntryId ? 'Abono a fiado' : kinds[move.kind];
         if (late) details.push('Sincronizada ' + formatTimestamp(move.recordedAt));
-        const row = element('li', kinds[move.kind] + ' · ' + tenders[move.tender] + ' · ' + money(move.amountCents));
+        const row = element('li', kind + ' · ' + tenders[move.tender] + ' · ' + money(move.amountCents));
         row.append(element('p', details.join(' · ')));
         if (move.saleId) row.append(element('p', 'Folio ' + move.saleId));
         return row;

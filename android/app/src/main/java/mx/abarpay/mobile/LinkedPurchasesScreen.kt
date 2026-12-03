@@ -27,7 +27,7 @@ private data class PurchaseLine(val product: LinkedProduct, val quantity: String
 @Composable
 internal fun LinkedPurchasesScreen(
     api: LinkedInventoryApi,
-    journal: InventoryJournal,
+    journal: LinkedWorkspaceJournal,
     owner: Boolean,
     online: Boolean,
     onClose: () -> Unit,
