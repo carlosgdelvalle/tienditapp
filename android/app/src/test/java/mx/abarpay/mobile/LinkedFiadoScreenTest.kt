@@ -82,13 +82,14 @@ class LinkedFiadoScreenTest {
             compose.runOnIdle { version.intValue++ }
             awaitText("Confirmar registro pendiente")
             reply("""{"id":"abono"}""")
-            reply(directory)
+            server.enqueue(MockResponse().setBody(directory).setBodyDelay(250, TimeUnit.MILLISECONDS))
             click("Confirmar registro pendiente")
             awaitText("Abono registrado.")
             val replay = nextRequest()
             assertEquals(first.getHeader("Idempotency-Key"), replay.getHeader("Idempotency-Key"))
             assertEquals(body, replay.body.readUtf8())
-            nextRequest()
+            assertEquals("/api/mobile/negocio/fiado/customers", nextRequest().path)
+            awaitText("Cliente SIMULADO")
 
             reply("""{"balanceCents":7500}""")
             click("Cliente SIMULADO")
@@ -161,7 +162,7 @@ class LinkedFiadoScreenTest {
     private fun click(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
 
     private fun awaitText(text: String) {
-        compose.waitUntil(conditionDescription = "visible text: $text", timeoutMillis = 20_000) {
+        compose.waitUntil(conditionDescription = "visible text: $text", timeoutMillis = 5_000) {
             compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
         }
     }
