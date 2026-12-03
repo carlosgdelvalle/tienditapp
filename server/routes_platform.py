@@ -41,14 +41,16 @@ import os
 import secrets
 from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .db_pg import set_tenant_context
+from .management_pg import operational_alerts
 from .identity import sha256_hex
+from .owner_transfer_pg import review_recovery
 
 from .platform_auth import (
     COOKIE_NAME,
@@ -339,6 +341,12 @@ def _envelope(section_id: str, empty: bool) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Request bodies
 # ---------------------------------------------------------------------------
+
+
+class TenantLifecycleIn(BaseModel):
+    expectedStatus: Literal["active", "suspended", "closed"]
+    status: Literal["active", "suspended", "closed"]
+    reason: str = Field(min_length=1, max_length=300)
 
 
 class ProvisionTenantIn(BaseModel):
@@ -638,8 +646,42 @@ def register(app: Any) -> None:
         return JSONResponse(content={
             "items": items,
             "hasMore": len(rows) > 50,
+            "canManageLifecycle": staff.role in SUPER_ROLES,
             "canProvision": request.app.state.private_owner_enrollment and staff.role in SUPER_ROLES and not staff.must_change_password,
+            "canRecoverOwner": staff.role in SUPER_ROLES and getattr(request.app.state, "owner_phone", None) is not None,
         }, headers={"Cache-Control": "no-store"})
+
+    @api.get("/management/tenants/{tenant_id}/alerts")
+    def management_alerts(tenant_id: UUID, request: Request):
+        _, pool = management_reader(request)
+        return JSONResponse(operational_alerts(pool, tenant_id), headers={"Cache-Control": "no-store"})
+
+    @api.post("/management/tenants/{tenant_id}/lifecycle")
+    def management_lifecycle(tenant_id: UUID, body: TenantLifecycleIn, request: Request,
+                             key: UUID = Header(alias="Idempotency-Key")):
+        staff, pool = management_reader(request)
+        if staff.role not in SUPER_ROLES:
+            raise HTTPException(403, "Tu perfil no administra el estado de los comercios.")
+        base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
+        if request.headers.get("origin") != base.rstrip("/"):
+            raise HTTPException(403, "Abre Management desde la consola Abarpay.")
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Escribe el motivo del cambio.")
+        with pool.connection() as conn:
+            result = conn.execute("SELECT owner_auth.change_tenant_status(%s,%s,%s,%s,%s,%s)",
+                                  (tenant_id, str(staff.id), key, body.expectedStatus, body.status, reason)).fetchone()[0]
+        error = result.get("error")
+        if error == "missing":
+            raise HTTPException(404, "Comercio no encontrado.")
+        if error:
+            messages = {
+                "changed": "El estado cambió. Actualiza el comercio.",
+                "invalid": "La transición solicitada no está disponible.",
+                "reused": "La clave pertenece a otro cambio de estado.",
+            }
+            raise HTTPException(409, messages[error])
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @api.get("/management/tenants/{tenant_id}/support")
     def management_support(tenant_id: UUID, request: Request, offset: int = 0):
@@ -680,6 +722,26 @@ def register(app: Any) -> None:
         conn.execute("""INSERT INTO owner_auth.management_audit (staff_id,tenant_id,action,reason)
                         VALUES (%s,%s,%s,%s)""", (str(staff.id), tenant, action, reason))
 
+    @api.post("/management/tenants/{tenant_id}/owner-recovery/{transfer_id}/{action}")
+    def owner_recovery(
+        tenant_id: UUID, transfer_id: UUID, action: Literal["verify", "approve"],
+        body: OwnerEnrollmentIn, request: Request,
+    ):
+        staff = _require_staff(request, store, set(SUPER_ROLES))
+        if staff.must_change_password:
+            raise HTTPException(403, "Cambia tu contraseña para continuar.")
+        base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
+        if request.headers.get("origin") != base.rstrip("/"):
+            raise HTTPException(403, "Abre Management desde la consola Abarpay.")
+        pool = getattr(request.app.state, "pool", None)
+        if pool is None or getattr(request.app.state, "owner_phone", None) is None:
+            raise HTTPException(404, "Management requiere PostgreSQL.")
+        reason = body.reason.strip()
+        if not reason:
+            raise HTTPException(422, "Registra el motivo de la revisión.")
+        with pool.connection() as conn:
+            return review_recovery(conn, tenant_id, transfer_id, staff.id, action, reason)
+
     @api.post("/management/tenants", status_code=201)
     def provision_tenant(body: ProvisionTenantIn, request: Request, key: UUID = Header(alias="Idempotency-Key")):
         staff, pool = management_write(request)
@@ -710,6 +772,8 @@ def register(app: Any) -> None:
         code = secrets.token_urlsafe(32)
         with pool.connection() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"owner-enrollment:{tenant_id}",))
+            if conn.execute("SELECT public.lock_commercial_tenant(%s)", (tenant_id,)).fetchone()[0] != "active":
+                raise HTTPException(404, "Comercio activo con dueño no encontrado.")
             row = conn.execute(
                 """SELECT o.user_id,o.enrolled FROM tenants t
                    CROSS JOIN LATERAL owner_auth.management_owner(t.id) o
@@ -750,20 +814,22 @@ def register(app: Any) -> None:
         return JSONResponse(content={"revoked": bool(changed)}, headers={"Cache-Control": "no-store"})
 
     @api.get("/management/tenants/{tenant_id}/audit")
-    def management_audit(tenant_id: UUID, request: Request):
-        _require_staff(request, store, set(SUPER_ROLES))
-        pool = getattr(request.app.state, "pool", None)
-        if pool is None:
-            raise HTTPException(404, "Management requiere PostgreSQL.")
+    def management_audit(tenant_id: UUID, request: Request, offset: int = 0):
+        staff, pool = management_reader(request)
+        if staff.role not in SUPER_ROLES:
+            raise HTTPException(403, "Tu perfil no puede ver la auditoría.")
+        if offset < 0:
+            raise HTTPException(422, "Revisa la página solicitada.")
         with pool.connection() as conn:
             rows = conn.execute(
-                """SELECT staff_id,action,reason,created_at FROM owner_auth.management_audit
-                   WHERE tenant_id=%s ORDER BY created_at DESC LIMIT 50""", (tenant_id,),
+                """SELECT staff_id,action,reason,created_at,previous_status,new_status FROM owner_auth.management_audit
+                   WHERE tenant_id=%s ORDER BY created_at DESC,id DESC LIMIT 51 OFFSET %s""", (tenant_id, offset),
             ).fetchall()
         return JSONResponse(content={"items": [
-            {"staffId": staff, "action": action, "reason": reason, "createdAt": date.isoformat()}
-            for staff, action, reason, date in rows
-        ]}, headers={"Cache-Control": "no-store"})
+            {"staffId": actor, "action": action, "reason": reason, "createdAt": date.isoformat(),
+             "previousStatus": before, "newStatus": after}
+            for actor, action, reason, date, before, after in rows[:50]
+        ], "hasMore": len(rows) > 50}, headers={"Cache-Control": "no-store"})
 
     # -- catalog and sections -------------------------------------------
     @api.get("/meta")

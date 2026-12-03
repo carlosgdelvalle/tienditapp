@@ -22,6 +22,12 @@ internal data class OfflineCashState(
 
 internal data class CashDraft(val quantities: Map<String, Int> = emptyMap(), val cash: String = "")
 
+internal data class TillJournalState(
+    val shift: JSONObject? = null,
+    val countDraft: JSONObject? = null,
+    val pending: JSONObject? = null,
+)
+
 internal class OfflineCashJournal(context: Context, baseUrl: String, tenantId: String) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("abarpay_offline_cash", Context.MODE_PRIVATE)
@@ -40,6 +46,18 @@ internal class OfflineCashJournal(context: Context, baseUrl: String, tenantId: S
         val data = readEntry(draftKey) ?: return@withContext CashDraft()
         val quantities = data.getJSONObject("quantities")
         CashDraft(quantities.keys().asSequence().associateWith { quantities.getInt(it) }, data.getString("cash"))
+    }
+
+    suspend fun readTill(actorId: String): TillJournalState = withContext(Dispatchers.IO) {
+        val saved = readEntry("$key:$actorId:till") ?: return@withContext TillJournalState()
+        TillJournalState(saved.optJSONObject("shift"), saved.optJSONObject("countDraft"), saved.optJSONObject("pending"))
+    }
+
+    suspend fun saveTill(actorId: String, state: TillJournalState) = withContext(Dispatchers.IO) {
+        val entry = "$key:$actorId:till"
+        val data = JSONObject().put("shift", state.shift).put("countDraft", state.countDraft)
+            .put("pending", state.pending)
+        check(prefs.edit().putString(entry, encodeEntry(entry, data)).commit())
     }
 
     // The small draft is committed before the edit is reflected in the UI.

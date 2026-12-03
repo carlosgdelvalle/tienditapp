@@ -56,6 +56,7 @@ internal fun HomeScreen(
     startCheckout: () -> Unit,
     openCash: (() -> Unit)?,
     openInventory: (() -> Unit)?,
+    openFiado: (() -> Unit)?,
     openSettings: () -> Unit,
 ) {
     val employee = s.employee
@@ -121,7 +122,7 @@ internal fun HomeScreen(
             }
         }
         if (owner) {
-            ownerSections(s, vm, lowStock, openCash, openInventory) { expenseOpen = true }
+            ownerSections(s, vm, lowStock, openCash, openInventory, openFiado) { expenseOpen = true }
         } else {
             employeeSections(s, employee, lowStock) { expenseOpen = true }
         }
@@ -134,6 +135,7 @@ private fun LazyListScope.ownerSections(
     lowStock: List<Product>,
     openCash: (() -> Unit)?,
     openInventory: (() -> Unit)?,
+    openFiado: (() -> Unit)?,
     registerExpense: () -> Unit,
 ) {
     item { TodaySummary(s.report) }
@@ -150,6 +152,9 @@ private fun LazyListScope.ownerSections(
             HomeTool("Catálogo", Icons.Outlined.Inventory2, "abrir-catalogo", s.busy, vm::openCatalog)
             if (openInventory != null) {
                 HomeTool("Inventario de la tienda", Icons.Outlined.Inventory2, "abrir-inventario-vinculado", s.busy, openInventory)
+            }
+            if (openFiado != null) {
+                HomeTool("Fiado de la tienda", Icons.Outlined.Payments, "abrir-fiado-vinculado", s.busy, openFiado)
             }
             if (openCash != null) {
                 HomeTool("Caja en efectivo de la tienda", Icons.Outlined.Payments, "abrir-caja-efectivo", s.busy, openCash)

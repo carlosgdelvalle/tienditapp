@@ -1,0 +1,7 @@
+# Tipos de catálogo y recepción con daños
+
+- Catálogo web permite crear y editar productos, servicios y platillos, con categoría, unidad y duración opcional. Los productos pueden llevar existencia inicial y mínimo. Servicios y platillos se cobran sin descontar existencias. El mínimo aparece en Inventario; las unidades por peso admiten fracciones.
+- Cambiar la unidad requiere existencia cero. Cambiar la unidad o quitar el seguimiento de un producto requiere resolver sus pedidos activos y recepciones pendientes. Inventario conserva sus movimientos y las revisiones de stock.
+- Compras en web y Android registra el total entregado y la parte dañada. La aprobación añade sólo lo que llegó en buen estado. El excedente se calcula sobre esa cantidad y lo dañado permanece pendiente de recibir. El historial conserva el desglose. La migración 020 registra cero daños en recepciones preexistentes y conserva los reintentos de los clientes anteriores.
+- PostgreSQL aislado con rol restringido verificó dos negocios. Cada pedido tuvo 12 unidades, 8 entregadas y 1 dañada. Se añadieron 7 una sola vez y quedaron 5 pendientes. También se probó una entrega completamente dañada, el rechazo de cantidades inválidas, el aislamiento y los reintentos.
+- En Samsung Galaxy A16, el empleado registró y envió una entrega dañada. El dueño la aprobó en el navegador y el empleado volvió a abrir el pedido para verificar el saldo. El navegador registró y aprobó una entrega independiente del otro negocio y verificó la creación de un servicio y un producto por peso.

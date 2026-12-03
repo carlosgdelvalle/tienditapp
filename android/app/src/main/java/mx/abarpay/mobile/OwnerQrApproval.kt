@@ -84,7 +84,7 @@ object OwnerQrCrypto {
     }
 }
 
-data class OwnerStore(val tenantId: String, val name: String, val actorId: String? = null)
+data class OwnerStore(val tenantId: String, val name: String, val actorId: String? = null, val syncOnly: Boolean = false)
 
 /** Cliente HTTP para preparar y aprobar el ingreso a la consola. */
 class OwnerQrApi(private val baseUrl: String, private val accessToken: String) {
@@ -110,7 +110,7 @@ class OwnerQrApi(private val baseUrl: String, private val accessToken: String) {
 
     fun ownerStores(): List<OwnerStore> {
         val request = Request.Builder()
-            .url(baseUrl.trimEnd('/') + "/api/me/memberships")
+            .url(baseUrl.trimEnd('/') + "/api/me/memberships?include_inactive=true")
             .header("Authorization", "Bearer " + accessToken)
             .get()
             .build()
@@ -125,7 +125,8 @@ class OwnerQrApi(private val baseUrl: String, private val accessToken: String) {
                 for (i in 0 until items.length()) {
                     val member = items.getJSONObject(i)
                     if (member.optString("role") == "owner") {
-                        add(OwnerStore(member.getString("tenantId"), member.optString("storeName"), actor))
+                        add(OwnerStore(member.getString("tenantId"), member.optString("storeName"), actor,
+                            syncOnly = member.optString("tenantStatus", "active") != "active"))
                     }
                 }
             }

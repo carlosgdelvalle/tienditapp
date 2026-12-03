@@ -67,6 +67,7 @@ class MainActivity : ComponentActivity() {
     private var linkedEmployee by mutableStateOf(false)
     private val employeePrefs by lazy { getSharedPreferences("abarpay_employee_entry", MODE_PRIVATE) }
     private var openOwnerInventory by mutableStateOf(false)
+    private var openOwnerFiado by mutableStateOf(false)
     private val ownerAuth: OwnerAuth by lazy {
         OwnerPhoneAuth(applicationContext, BuildConfig.OWNER_API_BASE_URL)
     }
@@ -78,6 +79,7 @@ class MainActivity : ComponentActivity() {
         showOwnerApproval = savedInstanceState?.getBoolean("ownerApproval") == true
         openOwnerCash = savedInstanceState?.getBoolean("ownerCash") == true
         openOwnerInventory = savedInstanceState?.getBoolean("ownerInventory") == true
+        openOwnerFiado = savedInstanceState?.getBoolean("ownerFiado") == true
         linkedEmployee = ownerConfigured && employeePrefs.getBoolean("linked", false)
         handleIncomingIntent(intent)
         setContent {
@@ -105,13 +107,19 @@ class MainActivity : ComponentActivity() {
                         }
                     } else if (linkedEmployee) {
                         EmployeeWorkspace(ownerAuth, BuildConfig.OWNER_API_BASE_URL)
-                    } else if (showOwnerApproval || openOwnerCash || openOwnerInventory) {
+                    } else if (showOwnerApproval || openOwnerCash || openOwnerInventory || openOwnerFiado) {
                         OwnerQrApprovalScreen(
                             ownerAuth = ownerAuth,
                             apiBaseUrl = BuildConfig.OWNER_API_BASE_URL,
-                            onClose = { showOwnerApproval = false; openOwnerCash = false; openOwnerInventory = false },
+                            onClose = {
+                                showOwnerApproval = false
+                                openOwnerCash = false
+                                openOwnerInventory = false
+                                openOwnerFiado = false
+                            },
                             startInCash = openOwnerCash,
                             startInInventory = openOwnerInventory,
+                            startInFiado = openOwnerFiado,
                         )
                     } else {
                         val model: ShopViewModel = viewModel()
@@ -129,6 +137,7 @@ class MainActivity : ComponentActivity() {
                             openOwner = if (ownerConfigured) ({ showOwnerApproval = true }) else null,
                             openCash = if (ownerConfigured) ({ openOwnerCash = true }) else null,
                             openInventory = if (ownerConfigured) ({ openOwnerInventory = true }) else null,
+                            openFiado = if (ownerConfigured) ({ openOwnerFiado = true }) else null,
                         )
                         if (scanning) {
                             ContinuousScannerScreen(
@@ -155,6 +164,7 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("ownerApproval", showOwnerApproval)
         outState.putBoolean("ownerCash", openOwnerCash)
         outState.putBoolean("ownerInventory", openOwnerInventory)
+        outState.putBoolean("ownerFiado", openOwnerFiado)
         super.onSaveInstanceState(outState)
     }
 
@@ -198,7 +208,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOwner: (() -> Unit)?, openCash: (() -> Unit)?, openInventory: (() -> Unit)?) {
+private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOwner: (() -> Unit)?, openCash: (() -> Unit)?, openInventory: (() -> Unit)?, openFiado: (() -> Unit)?) {
     var settings by rememberSaveable { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current
 
@@ -286,7 +296,7 @@ private fun AbarpayApp(s: ShopState, vm: ShopViewModel, scan: () -> Unit, openOw
                     s.employee == null && !s.onboarded -> OnboardingScreen(s, vm)
                     s.employee == null && s.simulated -> AccessMockups(s, vm::select)
                     s.employee == null -> NoProfileScreen(s, vm)
-                    s.tab == TAB_HOME -> HomeScreen(s, vm, ::startCheckout, openCash, openInventory) { settings = true }
+                    s.tab == TAB_HOME -> HomeScreen(s, vm, ::startCheckout, openCash, openInventory, openFiado) { settings = true }
                     s.tab == TAB_SELL -> CheckoutScreen(s, vm, scan)
                     s.tab == TAB_FIADO -> FiadoScreen(s, vm)
                     s.tab == TAB_INVENTORY -> InventoryScreen(s, vm)

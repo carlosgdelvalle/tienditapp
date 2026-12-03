@@ -11,6 +11,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   let fiadoOffset = 0;
   let fiadoFilters = new URLSearchParams();
   let teamMember;
+  let teamItems = [];
+  let teamDevices = new Map();
+  let inviteRevision = 0;
   let adjustmentTrigger;
   let teamTrigger;
 
@@ -218,6 +221,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     const saved = syncForm('fiado', 'fiado-entry-form', 'fiado-entry-status');
     $('fiado-detail').hidden = !saved && !customer;
     $('refresh-fiado-detail').hidden = !customer;
+    $('fiado-credit-panel').hidden = !customer;
+    $('fiado-requests').hidden = !!saved || !customer || !$('fiado-request-items').childElementCount;
+    configureFiadoCharge();
     if (!customer) {
       $('fiado-customer').textContent = saved?.label || '';
       $('fiado-balance').textContent = '';
@@ -245,7 +251,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
         data.customersWithDebt + ' clientes con saldo';
       $('fiado-items').replaceChildren(...data.items.map(item => record(
         item.name,
-        item.lastPaymentAt ? 'Último abono ' + formatDate(Date.parse(item.lastPaymentAt) / 1000) : 'Sin abonos registrados',
+        [item.lastPaymentAt ? 'Último abono ' + formatDate(Date.parse(item.lastPaymentAt) / 1000) : 'Sin abonos registrados',
+          item.pendingOverrides ? item.pendingOverrides + (item.pendingOverrides === 1 ? ' solicitud pendiente' : ' solicitudes pendientes') : ''
+        ].filter(Boolean).join(' · '),
         actionButton('Ver cuenta', 'Ver cuenta de ' + item.name, () => openCustomer(item)),
       )));
       if (!data.items.length) status('fiado-status', 'No hay clientes que coincidan con la búsqueda.');
@@ -266,7 +274,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   function openCustomer(item) {
     if (writes.has('fiado')) return;
     const attempt = pending('fiado');
-    if (attempt && attempt.url !== customerRoute(item) + '/entries') {
+    if (attempt && !attempt.url.startsWith(customerRoute(item) + '/')) {
       syncFiadoForm();
       $('retry-fiado').focus();
       return;
@@ -274,6 +282,10 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     if (item.id !== customer?.id) {
       resetReminder();
       $('fiado-entry-form').reset();
+      $('fiado-credit-form').reset();
+      $('fiado-credit-panel').open = false;
+      status('fiado-credit-status', '');
+      $('fiado-request-items').replaceChildren();
       $('fiado-entries').replaceChildren();
       status('fiado-entry-status', '');
     }
@@ -294,6 +306,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     if (!customer) return;
     return loadSection('fiado-detail', customerRoute(customer), data => {
       $('fiado-balance').textContent = balanceLabel(data.balanceCents);
+      $('fiado-limit').value = data.creditLimitCents == null ? '' : (data.creditLimitCents / 100).toFixed(2);
+      $('fiado-days').value = data.dueDays ?? '';
+      renderFiadoRequests(data.overrideRequests || []);
       reminderContact = data;
       $('fiado-phone').value = data.phone || '';
       $('fiado-consent').checked = data.remindersConsent;
@@ -303,10 +318,61 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
         ? 'Último recordatorio registrado · ' + formatDate(Date.parse(data.lastReminderAt) / 1000) : 'Sin recordatorios registrados.';
       $('fiado-entries').replaceChildren(...data.items.map(entry => {
         const kind = entry.kind === 'payment' ? 'Abono' : 'Cargo';
-        return record(kind + ' · ' + money(entry.amountCents), [entry.note, formatDate(entry.createdAt)].filter(Boolean).join(' · '));
+        const methods = {cash: 'Efectivo', transfer: 'Transferencia'};
+        const method = entry.kind === 'payment' ? methods[entry.paymentMethod] || 'Método sin registrar' : '';
+        return record(kind + ' · ' + money(entry.amountCents), [method, entry.note, entry.dueDate ? 'Vence ' + displayFiadoDate(entry.dueDate) : '',
+          entry.overrideReason ? 'Excepción' + (entry.approvedBy ? ' autorizada por ' + entry.approvedBy : '') +
+            ': ' + entry.overrideReason : '', formatDate(entry.createdAt)].filter(Boolean).join(' · '));
       }));
       if (!data.items.length) status('fiado-detail-status', 'Todavía no hay movimientos.');
     });
+  }
+
+  function displayFiadoDate(date) {
+    return date.split('-').reverse().join('/');
+  }
+
+  function configureFiadoCharge() {
+    const charge = $('fiado-kind').value === 'charge';
+    $('fiado-charge-options').hidden = !charge;
+    const override = charge && $('fiado-override').checked;
+    $('fiado-override-reason-label').hidden = !override;
+    $('fiado-override-reason').required = override;
+  }
+
+  function renderFiadoRequests(requests) {
+    const selected = customer;
+    const items = requests.map(request => {
+      const item = record(money(request.amountCents), [
+        request.requester ? 'Solicitó ' + request.requester : '',
+        request.note,
+        request.dueDate ? 'Vence ' + displayFiadoDate(request.dueDate) : '',
+      ].filter(Boolean).join(' · '));
+      const form = document.createElement('form');
+      const label = document.createElement('label');
+      label.textContent = 'Motivo de la autorización';
+      const input = document.createElement('input');
+      input.required = true;
+      input.maxLength = 300;
+      label.append(input);
+      const button = document.createElement('button');
+      button.textContent = 'Autorizar y registrar cargo';
+      form.append(label, button);
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (customer !== selected || pending('fiado')) return;
+        const reason = input.value.trim();
+        if (!reason) { status('fiado-entry-status', 'Escribe el motivo de la autorización.', true); return; }
+        saveFiado({
+          url: customerRoute(selected) + '/override-requests/' + request.id + '/approve',
+          label: selected.name + ' · ' + money(request.amountCents), body: {reason},
+        });
+      });
+      item.append(form);
+      return item;
+    });
+    $('fiado-request-items').replaceChildren(...items);
+    $('fiado-requests').hidden = !items.length || !!pending('fiado');
   }
 
   function amountAndNote(prefix, statusId) {
@@ -339,14 +405,51 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     if (!name) { status('customer-status', 'Escribe el nombre del cliente.', true); return; }
     saveCustomer({url: '/api/owner/fiado/customers', label: name, body: {name}});
   });
+  $('fiado-kind').addEventListener('change', configureFiadoCharge);
+  $('fiado-override').addEventListener('change', configureFiadoCharge);
   $('fiado-entry-form').addEventListener('submit', event => {
     event.preventDefault();
-    if (!customer) return;
-    const payment = amountAndNote('fiado', 'fiado-entry-status');
-    if (payment) saveFiado({
-      url: customerRoute(customer) + '/entries', label: customer.name + ' · ' + money(payment.amountCents),
-      body: {...payment, kind: $('fiado-kind').value},
+    if (!customer || pending('fiado')) return;
+    const movement = amountAndNote('fiado', 'fiado-entry-status');
+    if (!movement) return;
+    const kind = $('fiado-kind').value;
+    const charge = kind === 'charge';
+    const override = charge && $('fiado-override').checked;
+    const reason = $('fiado-override-reason').value.trim();
+    if (override && !reason) {
+      status('fiado-entry-status', 'Escribe el motivo de la excepción.', true);
+      return;
+    }
+    const dueDate = charge ? $('fiado-due-date').value || null : null;
+    saveFiado({
+      url: customerRoute(customer) + (override ? '/overrides' : '/entries'),
+      label: customer.name + ' · ' + money(movement.amountCents),
+      body: override ? {...movement, dueDate, reason} : {...movement, kind, dueDate},
     });
+  });
+
+  $('fiado-credit-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const selected = customer;
+    const identity = session();
+    if (!selected || !identity) return;
+    const rawLimit = $('fiado-limit').value.trim();
+    const limit = rawLimit === '' ? null : scaledInput('fiado-limit', 2);
+    if (rawLimit !== '' && limit == null) {
+      status('fiado-credit-status', 'Escribe un límite válido con hasta dos decimales.', true);
+      return;
+    }
+    const rawDays = $('fiado-days').value;
+    const control = event.submitter;
+    if (control) control.disabled = true;
+    try {
+      await api(customerRoute(selected) + '/credit-terms', {
+        method: 'PATCH', body: {creditLimitCents: limit, dueDays: rawDays === '' ? null : Number(rawDays)},
+      });
+      if (session() === identity && customer === selected) status('fiado-credit-status', 'Límite y plazo guardados.');
+    } catch (error) {
+      if (session() === identity && customer === selected) requestError('fiado-credit-status', error, 'No se pudo guardar.');
+    } finally { if (control) control.disabled = false; }
   });
   $('retry-customer').addEventListener('click', () => saveCustomer());
   $('retry-fiado').addEventListener('click', () => saveFiado());
@@ -355,6 +458,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     event.preventDefault();
     fiadoFilters = new URLSearchParams({q: $('fiado-query').value});
     if ($('fiado-unpaid').value) fiadoFilters.set('unpaid_days', $('fiado-unpaid').value);
+    if ($('fiado-pending-only').checked) fiadoFilters.set('pending_override', 'true');
     loadFiado(0);
   });
   $('fiado-prev').addEventListener('click', () => loadFiado(Math.max(0, fiadoOffset - 20)));
@@ -448,24 +552,39 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   function syncTeam() {
     const saved = syncForm('team', 'team-form', 'team-edit-status');
     $('team-editor').hidden = !saved && !teamMember;
-    $('replace-team-device').hidden = !privateInvites || !teamMember?.active;
+    const device = teamDevices.get(teamMember?.userId);
+    $('replace-team-device').hidden = !privateInvites || !device?.canReplace;
+    $('team-device-status').textContent = teamMember ? deviceDetails(device).join(' · ') : '';
     if (saved) $('team-member').textContent = saved.label;
   }
 
   let privateInvites = false;
 
+  function deviceDetails(device) {
+    if (!device) return [];
+    const details = [device.status === 'linked' ? 'Celular vinculado' : 'Sin celular vinculado'];
+    if (device.linkedAt) details.push('Vinculado el ' + formatDate(Date.parse(device.linkedAt) / 1000));
+    if (device.replacementExpiresAt) {
+      details.push('Reemplazo pendiente hasta el ' + formatDate(Date.parse(device.replacementExpiresAt) / 1000));
+    }
+    return details;
+  }
+
   async function loadPrivateInvites() {
     const identity = session();
     if (!identity) return;
+    const revision = ++inviteRevision;
     let data;
-    try { data = await api('/api/employee-enrollment/invitations'); }
+    try { data = await api('/api/employee-enrollment/invitations?include_devices=true'); }
     catch (error) {
-      if (session() !== identity || error.status === 404) return;
+      if (session() !== identity || revision !== inviteRevision || error.status === 404) return;
       requestError('team-invite-status', error, 'No se pudieron cargar las invitaciones.');
       return;
     }
-    if (session() !== identity) return;
+    if (session() !== identity || revision !== inviteRevision) return;
     privateInvites = true;
+    teamDevices = new Map((data.devices || []).map(device => [device.userId, device]));
+    drawTeam();
     syncTeam();
     $('team-invite-phone-label').hidden = true;
     $('team-invite-phone').disabled = true;
@@ -487,36 +606,51 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
         }
         button.disabled = false;
       }) : null;
-      return record(item.name, labels[item.status], revoke);
+      const when = item.acceptedAt || item.revokedAt || item.expiresAt;
+      return record(item.name, [
+        item.replacement ? 'Reemplazo de celular' : 'Invitación de empleado',
+        labels[item.status], when && (item.status === 'pending' ? 'Vence el ' : '') + formatDate(Date.parse(when) / 1000),
+      ].filter(Boolean).join(' · '), revoke);
     }));
+    $('team-invite-empty').hidden = data.items.length > 0;
   }
 
   function loadTeam() {
     syncTeam();
     loadPrivateInvites();
     return loadSection('team', '/api/tenant/members', data => {
-      $('team-items').replaceChildren(...data.items.map(item => {
-        const name = memberName(item);
-        const role = item.role === 'owner' ? 'Dueño' : 'Empleado';
-        const details = [role, item.active ? 'Acceso activo' : 'Acceso suspendido'];
-        if (item.role !== 'owner') {
-          const permissions = [item.canSell && 'Cobrar', item.canFiado && 'Fiar', item.canInventory && 'Ajustar inventario']
-            .filter(Boolean);
-          details.push(permissions.length ? permissions.join(', ') : 'Sin permisos de operación');
-        }
-        const edit = item.role === 'owner' ? null : actionButton('Editar permisos', 'Editar permisos de ' + name, event => {
-          if (pending('team')) { syncTeam(); $('retry-team').focus(); return; }
-          teamMember = item;
-          teamTrigger = event.currentTarget;
-          $('team-member').textContent = name;
-          status('team-edit-status', '');
-          for (const [field, key] of Object.entries(teamFields)) $(field).checked = item[key];
-          syncTeam();
-          $('team-sell').focus();
-        });
-        return record(name, details.join(' · '), edit);
-      }));
+      teamItems = data.items;
+      drawTeam();
     });
+  }
+
+  function drawTeam() {
+    const activeMember = document.activeElement?.dataset.teamEdit;
+    const items = $('team-items');
+    items.replaceChildren(...teamItems.map(item => {
+      const name = memberName(item);
+      const role = item.role === 'owner' ? 'Dueño' : 'Empleado';
+      const details = [role, item.active ? 'Acceso activo' : 'Acceso suspendido'];
+      if (item.role !== 'owner') {
+        const permissions = [item.canSell && 'Cobrar', item.canFiado && 'Fiar', item.canInventory && 'Ajustar inventario']
+          .filter(Boolean);
+        details.push(permissions.length ? permissions.join(', ') : 'Sin permisos de operación');
+        details.push(...deviceDetails(teamDevices.get(item.userId)));
+      }
+      const edit = item.role === 'owner' ? null : actionButton('Editar permisos', 'Editar permisos de ' + name, event => {
+        if (pending('team')) { syncTeam(); $('retry-team').focus(); return; }
+        teamMember = item;
+        teamTrigger = event.currentTarget;
+        $('team-member').textContent = name;
+        status('team-edit-status', '');
+        for (const [field, key] of Object.entries(teamFields)) $(field).checked = item[key];
+        syncTeam();
+        $('team-sell').focus();
+      });
+      if (edit) edit.dataset.teamEdit = item.userId;
+      return record(name, details.join(' · '), edit);
+    }));
+    if (activeMember) items.querySelector('[data-team-edit="' + activeMember + '"]')?.focus();
   }
 
   function saveTeam(input) {
@@ -533,7 +667,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     saveTeam({url: '/api/tenant/members/' + teamMember.userId, method: 'PATCH', label: memberName(teamMember), body});
   });
   $('replace-team-device').addEventListener('click', async event => {
-    if (!teamMember || !privateInvites || !teamMember.active) return;
+    if (!teamDevices.get(teamMember?.userId)?.canReplace) return;
     const control = event.currentTarget;
     const identity = session();
     if (!confirm('Sincroniza las ventas del celular anterior antes de entregar este enlace. El acceso anterior se cerrará cuando se vincule el celular nuevo.')) return;
@@ -623,7 +757,11 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     },
     reset() {
       privateInvites = false;
+      inviteRevision += 1;
+      teamItems = [];
+      teamDevices.clear();
       $('team-invite-list').replaceChildren();
+      $('team-invite-empty').hidden = true;
       $('team-invite-phone-label').hidden = false;
       $('team-invite-phone').disabled = false;
       $('team-invite-name-label').hidden = true;
@@ -640,11 +778,11 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
       teamMember = null;
       clearInviteLink();
       for (const id of ['adjust-panel', 'fiado-detail', 'team-editor']) $(id).hidden = true;
-      for (const id of ['inventory-items', 'inventory-movements', 'fiado-items', 'fiado-entries', 'expenses-items',
+      for (const id of ['inventory-items', 'inventory-movements', 'fiado-items', 'fiado-entries', 'fiado-request-items', 'expenses-items',
         'team-items', 'expenses-total']) $(id).replaceChildren();
-      for (const id of ['adjust-status', 'customer-status', 'fiado-entry-status', 'expense-status', 'team-edit-status',
+      for (const id of ['adjust-status', 'customer-status', 'fiado-entry-status', 'fiado-credit-status', 'expense-status', 'team-edit-status',
         'team-invite-status']) status(id, '');
-      for (const id of ['adjust-form', 'customer-form', 'fiado-entry-form', 'expense-form', 'team-form', 'team-invite-form']) $(id).reset();
+      for (const id of ['adjust-form', 'customer-form', 'fiado-entry-form', 'fiado-credit-form', 'expense-form', 'team-form', 'team-invite-form']) $(id).reset();
     },
   };
 };

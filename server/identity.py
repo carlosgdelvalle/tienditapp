@@ -26,6 +26,7 @@ import hmac
 import secrets
 import threading
 import time
+from contextlib import nullcontext
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from typing import Any, Callable
@@ -717,6 +718,7 @@ class IdentityService:
         invite_ttl: int = INVITE_TTL_SECONDS,
         session_ttl: int = SESSION_TTL_SECONDS,
         device_recent_auth_seconds: int = DEVICE_RECENT_AUTH_SECONDS,
+        owner_archive: bool = False,
     ) -> None:
         self._store = store
         self._now = now or time.time
@@ -724,6 +726,7 @@ class IdentityService:
         self._invite_ttl = invite_ttl
         self._session_ttl = session_ttl
         self._device_recent_auth_seconds = device_recent_auth_seconds
+        self._owner_archive = owner_archive
 
     # -- identity ----------------------------------------------------------
     def resolve_user(self, idp: str, external_sub: str, email: str | None, name: str | None) -> User:
@@ -746,14 +749,15 @@ class IdentityService:
             if membership.active and self._active_tenant(membership.tenant_id) is not None
         ]
 
-    def select_tenant(self, user_id: str, tenant_id: str) -> Membership:
+    def select_tenant(self, user_id: str, tenant_id: str, *, access: str = "operate") -> Membership:
         membership = self._store.get_membership(user_id, tenant_id)
-        if (
-            membership is None
-            or not membership.active
-            or self._active_tenant(tenant_id) is None
+        tenant = self._store.get_tenant(tenant_id)
+        if membership is None or not membership.active or tenant is None:
+            raise ForbiddenError("No tienes acceso a esa tienda")
+        if tenant.status != "active" and not (
+            (access == "owner_archive" and self._owner_archive and membership.role == "owner") or
+            (access == "cash_history" and membership.can_sell)
         ):
-            # Missing, suspended and closed tenants are deliberately indistinct.
             raise ForbiddenError("No tienes acceso a esa tienda")
         return membership
 
@@ -780,6 +784,10 @@ class IdentityService:
 
     def now(self) -> float:
         return self._now()
+
+    def access_transaction(self, user_id: str | None):
+        lock = getattr(self._store, "access_transaction", None)
+        return lock(user_id) if lock and user_id else nullcontext()
 
     # -- devices -----------------------------------------------------------
     def list_devices(self, user_id: str) -> list[Device]:
@@ -875,7 +883,9 @@ class IdentityService:
         memberships = self.active_memberships(user_id)
         selected = tenant_id
         if challenge.intent == "browser_login":
-            owners = [m for m in memberships if m.role == "owner"]
+            candidates = self._store.list_memberships(user_id) if self._owner_archive else memberships
+            owners = [m for m in candidates
+                      if m.active and m.role == "owner" and self._store.get_tenant(m.tenant_id) is not None]
             if not owners:
                 raise ForbiddenError("Solo el dueño puede abrir la consola")
             if selected is None:
@@ -940,7 +950,7 @@ class IdentityService:
             raise ForbiddenError("El reto no seleccionó una tienda")
         if not device_id or self._store.get_device(user_id, device_id) is None:
             raise ForbiddenError("Este dispositivo ya no está vinculado")
-        membership = self.select_tenant(user_id, tenant_id)
+        membership = self.select_tenant(user_id, tenant_id, access="owner_archive")
         if membership.role != "owner":
             raise ForbiddenError("Solo el dueño puede abrir la consola")
 
@@ -963,7 +973,7 @@ class IdentityService:
     def create_session(
         self, user_id: str, tenant_id: str, *, rotate_from: str | None = None
     ) -> SessionRecord:
-        self.select_tenant(user_id, tenant_id)
+        self.select_tenant(user_id, tenant_id, access="owner_archive")
         if rotate_from:
             self._store.revoke_session(rotate_from)
         return self._issue_session(user_id, tenant_id)
@@ -1032,6 +1042,8 @@ class IdentityService:
             raise NotFoundError("Invitación no encontrada")
         if self._now() > invite.expires_at:
             raise NotFoundError("La invitación expiró")
+        if self._active_tenant(invite.tenant_id) is None:
+            raise NotFoundError("La invitación no está disponible")
         return invite
 
     def accept_invite(
@@ -1097,10 +1109,15 @@ class IdentityService:
         return self.patch_member(actor_user_id, tenant_id, member_user_id, active=False)
 
     # -- payload helpers --------------------------------------------------
-    def memberships_payload(self, user_id: str) -> list[dict[str, Any]]:
+    def memberships_payload(self, user_id: str, *, include_inactive=False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for membership in self.active_memberships(user_id):
+        for membership in self._store.list_memberships(user_id):
             tenant = self._store.get_tenant(membership.tenant_id)
+            if not membership.active or tenant is None:
+                continue
+            operating = tenant.status == "active"
+            if not operating and not (include_inactive and (membership.role == "owner" or membership.can_sell)):
+                continue
             store = self._store.get_store(membership.tenant_id)
             items.append(
                 {
@@ -1109,10 +1126,12 @@ class IdentityService:
                     "storeId": store.id if store else None,
                     "storeName": store.name if store else "",
                     "role": membership.role,
-                    "canSell": membership.can_sell,
-                    "canFiado": membership.can_fiado,
-                    "canInventory": membership.can_inventory,
+                    "canSell": operating and membership.can_sell,
+                    "canFiado": operating and membership.can_fiado,
+                    "canInventory": operating and membership.can_inventory,
                     "active": membership.active,
+                    **({"tenantStatus": tenant.status, "syncOnly": not operating and membership.can_sell}
+                       if include_inactive else {}),
                 }
             )
         return items

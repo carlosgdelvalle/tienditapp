@@ -120,6 +120,10 @@
     .controls label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted-app); cursor: pointer; }
 
     .panel { background: var(--card); border-radius: var(--radius-card); box-shadow: var(--shadow-card); padding: 26px; min-height: 320px; }
+    .management-panel { overflow-wrap: anywhere; }
+    .management-panel ul { padding-inline-start: 1.2rem; }
+    .management-panel select, .management-panel input, .management-panel button { max-width: 100%; }
+    .management-panel button { white-space: normal; overflow-wrap: anywhere; }
 
     .panel-head { margin-bottom: 18px; }
     .panel-head h2 { margin: 0 0 2px; font-size: 20px; }
@@ -210,6 +214,12 @@
       .team-form { grid-template-columns: 1fr; }
       .topbar { flex-direction: column; align-items: flex-start; }
       .spacer { display: none; }
+    }
+    @media (max-width: 420px) {
+      .shell { padding-inline: 12px; }
+      .management-panel { padding-inline: 12px; }
+      .account { min-width: 0; overflow-wrap: anywhere; }
+      .brand { flex-wrap: wrap; }
     }
   </style>
 </head>
@@ -687,6 +697,23 @@
       }
     }
 
+    function labelsStatus(status) {
+      return {active:"Activo",suspended:"Suspendido",closed:"Cerrado"}[status] || status;
+    }
+
+    function lifecycleForm(item) {
+      if (item.status === "closed") return "";
+      const action = item.status === "active" ? "suspended" : "active";
+      const label = action === "suspended" ? "Suspender" : "Reactivar";
+      return '<details><summary>Cambiar estado del negocio</summary><form data-lifecycle="' + esc(item.id) +
+        '" data-expected="' + esc(item.status) + '">' +
+        '<p>El dueño conserva sus exportaciones. Los cobros emitidos y las ventas offline previas pueden terminar de procesarse.</p>' +
+        '<label>Nuevo estado <select name="next"><option value="' + action + '">' + label + '</option>' +
+        '<option value="closed">Cerrar definitivamente</option></select></label>' +
+        '<label>Motivo <input name="reason" required maxlength="300" autocomplete="off"></label>' +
+        '<button>Aplicar cambio</button></form></details>';
+    }
+
     let managementRevision = 0;
     async function renderManagement(query = "", offset = 0) {
       const revision = ++managementRevision;
@@ -698,11 +725,10 @@
         const data = await api("/api/platform/management/tenants?q=" + encodeURIComponent(query) + "&offset=" + offset);
         if (!currentView()) return;
         const canProvision = view === "management" && data.canProvision;
-        const labels = {active: "Activo", suspended: "Suspendido", closed: "Cerrado"};
         $("panel").innerHTML =
           '<h2>' + (view === 'salud' ? 'Soporte de comercios' : 'Comercios') + '</h2><form id="merchant-search" class="row"><label>Nombre o ID <input id="merchant-query"></label>' +
           '<button>Buscar</button></form><ul>' +
-          data.items.map(item => '<li><strong>' + esc(item.name) + '</strong> · ' + esc(labels[item.status] || item.status) +
+          data.items.map(item => '<li><strong>' + esc(item.name) + '</strong> · ' + esc(labelsStatus(item.status)) +
             ' · CoDi ' + (item.codiConfigured ? 'configurado' : 'sin configurar') +
             ' · ' + (item.ownerEnrolled ? 'Dueño vinculado' : 'Dueño por vincular') +
             '<p>' + (item.employeeLinked ? 'Empleado vinculado' : 'Sin empleado vinculado') + ' · ' +
@@ -710,11 +736,21 @@
               esc(new Date(item.lastVerifiedPaymentAt).toLocaleString('es-MX', {timeZone: item.timezone})) : 'Sin pagos CoDi verificados') +
             ' · ' + esc(item.openTicketCount) + ' tickets abiertos</p>' +
             '<button type="button" data-merchant-support="' + esc(item.id) + '">Ver soporte</button> ' +
+            '<button type="button" data-merchant-alerts="' + esc(item.id) + '">Ver alertas operativas</button> ' +
             '<div class="muted">' + esc(item.id) + ' · ' + esc(item.timezone) + '</div>' +
             (canProvision && item.status === "active" && !item.ownerEnrolled ?
                '<button type="button" data-enroll-owner="' + esc(item.id) + '">Emitir código privado</button> ' +
               '<button type="button" data-revoke-owner="' + esc(item.id) + '">Revocar código pendiente</button> ' : '') +
-            (canProvision ? '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' : '') +
+            (view === "management" && data.canRecoverOwner && item.ownerEnrolled && item.status === "active" ?
+              '<details><summary>Recuperar acceso del dueño</summary><form data-owner-recovery="' + esc(item.id) + '">' +
+              '<p>Solicita el folio que aparece en el celular nuevo. El código de recuperación se introduce solamente en la app. ' +
+              'Una persona verifica la evidencia del alta y otra autoriza el cambio.</p>' +
+              '<label>Folio de recuperación <input name="folio" required maxlength="36" autocomplete="off"></label>' +
+              '<label>Motivo <input name="reason" required maxlength="300" autocomplete="off"></label>' +
+              '<button name="action" value="verify">Verificar evidencia</button>' +
+              '<button name="action" value="approve">Autorizar cambio</button></form></details>' : '') +
+            (view === "management" && data.canManageLifecycle ?
+              '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' + lifecycleForm(item) : '') +
             '</li>').join('') +
           '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
           (offset ? '<button id="merchants-prev">Anterior</button> ' : '') +
@@ -733,6 +769,65 @@
         $("merchants-prev")?.addEventListener("click", () => renderManagement(query, offset - 50));
         $("merchants-next")?.addEventListener("click", () => renderManagement(query, offset + 50));
         const panel = $("panel");
+        let detailRevision = 0;
+        function startDetail() {
+          const detail = ++detailRevision;
+          $("management-result").replaceChildren();
+          setStatus("management-status", "Cargando…", "");
+          return () => currentView() && detailRevision === detail;
+        }
+        for (const form of panel.querySelectorAll("[data-lifecycle]")) {
+          form.addEventListener("submit", async event => {
+            event.preventDefault();
+            const control = event.submitter;
+            const reason = form.elements.reason.value.trim();
+            if (!reason || control.disabled) return;
+            const status = form.elements.next.value;
+            if (status === "closed" && !confirm("¿Cerrar definitivamente este negocio? El cierre no permite reactivarlo.")) return;
+            const body = {expectedStatus: form.dataset.expected, status, reason};
+            const intent = JSON.stringify(body);
+            if (form.dataset.intent !== intent) {
+              form.dataset.intent = intent;
+              form.dataset.key = crypto.randomUUID();
+            }
+            control.disabled = true;
+            try {
+              await api("/api/platform/management/tenants/" + form.dataset.lifecycle + "/lifecycle",
+                        {method:"POST", body, key:form.dataset.key});
+              if (currentView()) await renderManagement(form.dataset.lifecycle);
+            } catch (error) {
+              if (currentView()) setStatus("management-status", error.message, "error");
+            } finally { control.disabled = false; }
+          });
+        }
+        for (const form of panel.querySelectorAll("[data-owner-recovery]")) {
+          form.addEventListener("submit", async event => {
+            event.preventDefault();
+            const action = event.submitter?.value;
+            if (!["verify", "approve"].includes(action)) return;
+            const folio = form.elements.folio.value.trim();
+            const reason = form.elements.reason.value.trim();
+            if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(folio) || !reason) {
+              setStatus("management-status", "Revisa el folio y escribe el motivo.", "error");
+              return;
+            }
+            const controls = Array.from(form.querySelectorAll("button"));
+            controls.forEach(button => { button.disabled = true; });
+            try {
+              await api("/api/platform/management/tenants/" + form.dataset.ownerRecovery +
+                "/owner-recovery/" + encodeURIComponent(folio) + "/" + action, {method: "POST", body: {reason}});
+              if (!currentView()) return;
+              form.reset();
+              setStatus("management-status", action === "verify" ?
+                "Evidencia verificada. Otra persona puede autorizar con el mismo folio." :
+                "Cambio autorizado. El dueño tiene hasta 10 minutos para terminar en el celular nuevo.", "ok");
+            } catch (error) {
+              if (currentView()) setStatus("management-status", error.message, "error");
+            } finally {
+              controls.forEach(button => { button.disabled = false; });
+            }
+          });
+        }
         $("merchant-provision")?.addEventListener("submit", async event => {
           event.preventDefault();
           const form = event.currentTarget;
@@ -793,9 +888,9 @@
             } finally { button.disabled = false; }
           });
         }
-        async function loadOpenTickets(tenantId, ticketOffset = 0) {
+        async function loadOpenTickets(tenantId, ticketOffset, currentDetail) {
           const support = await api("/api/platform/management/tenants/" + tenantId + "/support?offset=" + ticketOffset);
-          if (!currentView()) return;
+          if (!currentDetail()) return;
           const result = $("management-result");
           const title = document.createElement("h3");
           title.textContent = "Tickets abiertos · " + support.name;
@@ -824,11 +919,12 @@
           setStatus("management-status", "", "");
         }
         async function showSupport(tenantId, ticketOffset, control) {
+          const currentDetail = startDetail();
           control.disabled = true;
           try {
-            await loadOpenTickets(tenantId, ticketOffset);
+            await loadOpenTickets(tenantId, ticketOffset, currentDetail);
           } catch (error) {
-            if (currentView()) setStatus("management-status", error.message, "error");
+            if (currentDetail()) setStatus("management-status", error.message, "error");
           } finally {
             control.disabled = false;
           }
@@ -836,25 +932,90 @@
         for (const button of panel.querySelectorAll("[data-merchant-support]")) {
           button.addEventListener("click", () => showSupport(button.dataset.merchantSupport, 0, button));
         }
-        for (const button of panel.querySelectorAll("[data-merchant-audit]")) {
+        for (const button of panel.querySelectorAll("[data-merchant-alerts]")) {
           button.addEventListener("click", async () => {
+            const currentDetail = startDetail();
             button.disabled = true;
             try {
-              const audit = await api("/api/platform/management/tenants/" + button.dataset.merchantAudit + "/audit");
-              if (!currentView()) return;
-              const labels = {tenant_provisioned: "Comercio creado", owner_enrollment_issued: "Código emitido", owner_enrollment_revoked: "Código revocado"};
+              const info = await api("/api/platform/management/tenants/" + button.dataset.merchantAlerts + "/alerts");
+              if (!currentDetail()) return;
+              const h = document.createElement("h3");
+              h.textContent = "Alertas · " + info.name;
+              h.tabIndex = -1;
+              const coverage = document.createElement("p");
+              const stamp = value => new Date(value).toLocaleString("es-MX");
+              coverage.textContent = "Última actualización " + stamp(info.lastSuccessfulRefreshAt) +
+                " · Conexión de terminales: desconocida" +
+                (info.connectivity.lastObservedAt ? " · Última autorización de caja " + stamp(info.connectivity.lastObservedAt) : "") +
+                (info.provider.lastSuccessAt ? " · Última consulta PEY exitosa " + stamp(info.provider.lastSuccessAt) : "");
               const list = document.createElement("ul");
-              for (const entry of audit.items) {
+              for (const alert of info.alerts.filter(item => item.count)) {
                 const row = document.createElement("li");
-                row.textContent = (labels[entry.action] || entry.action) + " · " + entry.reason + " · " +
-                  new Date(entry.createdAt).toLocaleString("es-MX") + " · " + entry.staffId;
+                row.textContent = alert.action + " · " + alert.count;
+                const references = document.createElement("ul");
+                for (const item of alert.items) {
+                  const reference = document.createElement("li");
+                  reference.textContent = item.id + (item.occurredAt ? " · " + stamp(item.occurredAt) : "");
+                  references.append(reference);
+                }
+                row.append(references);
+                if (alert.kind === "open_support") {
+                  const support = document.createElement("button");
+                  support.type = "button";
+                  support.textContent = "Abrir cola de soporte";
+                  support.addEventListener("click", () => showSupport(button.dataset.merchantAlerts, 0, support));
+                  row.append(support);
+                }
                 list.append(row);
               }
-              $("management-result").replaceChildren(audit.items.length ? list : document.createTextNode("Sin cambios en Management."));
+              $("management-result").replaceChildren(h, coverage,
+                list.childElementCount ? list : document.createTextNode("Sin alertas en las fuentes consultadas."));
+              h.focus();
+              setStatus("management-status", "", "");
             } catch (error) {
-              if (currentView()) setStatus("management-status", error.message, "error");
+              if (currentDetail()) setStatus("management-status", error.message, "error");
             } finally { button.disabled = false; }
           });
+        }
+        async function showAudit(tenantId, auditOffset, control) {
+          const currentDetail = startDetail();
+          control.disabled = true;
+          try {
+            const audit = await api("/api/platform/management/tenants/" + tenantId + "/audit?offset=" + auditOffset);
+            if (!currentDetail()) return;
+            const labels = {tenant_provisioned: "Comercio creado", owner_enrollment_issued: "Código emitido", owner_enrollment_revoked: "Código revocado", tenant_suspended: "Negocio suspendido",
+              tenant_reactivated: "Negocio reactivado", tenant_closed: "Negocio cerrado"};
+            const list = document.createElement("ul");
+            for (const entry of audit.items) {
+              const row = document.createElement("li");
+              row.textContent = (labels[entry.action] || entry.action) +
+                (entry.newStatus ? " (" + labelsStatus(entry.previousStatus) + " → " + labelsStatus(entry.newStatus) + ")" : "") +
+                " · " + entry.reason + " · " +
+                new Date(entry.createdAt).toLocaleString("es-MX") + " · " + entry.staffId;
+              list.append(row);
+            }
+            const result = $("management-result");
+            const title = document.createElement("h3");
+            title.textContent = "Historial de Management";
+            title.tabIndex = -1;
+            result.replaceChildren(title, audit.items.length ? list : document.createTextNode("Sin cambios en Management."));
+            function page(label, next) {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.textContent = label;
+              button.addEventListener("click", () => showAudit(tenantId, next, button));
+              result.append(button);
+            }
+            if (auditOffset) page("Cambios más recientes", auditOffset - 50);
+            if (audit.hasMore) page("Cambios más antiguos", auditOffset + 50);
+            title.focus();
+            setStatus("management-status", "", "");
+          } catch (error) {
+            if (currentDetail()) setStatus("management-status", error.message, "error");
+          } finally { control.disabled = false; }
+        }
+        for (const button of panel.querySelectorAll("[data-merchant-audit]")) {
+          button.addEventListener("click", () => showAudit(button.dataset.merchantAudit, 0, button));
         }
 
       } catch (error) {
@@ -867,6 +1028,7 @@
 
     function render() {
       $("simulation-badge").hidden = ["salud", "management", "equipo"].includes(state.activeId);
+      $("panel").classList.toggle("management-panel", ["management", "salud"].includes(state.activeId));
       if (state.activeId === "equipo") renderTeam();
       else if (["management", "salud"].includes(state.activeId)) renderManagement();
       else renderSection();

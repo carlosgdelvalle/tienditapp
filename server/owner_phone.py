@@ -21,6 +21,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+from .db_pg import set_tenant_context
 from .identity import IdentityError, load_public_key, sha256_hex, verify_device_signature
 
 TOKEN_PREFIX = "abarpay_owner_"
@@ -161,7 +162,8 @@ class PhoneAuth:
                 raise HTTPException(503, "No se pudo enviar el SMS. Intenta de nuevo en un momento.") from None
         return challenge_id
 
-    def finish(self, challenge_id: UUID, signature: str, code: str | None = None) -> str:
+    def finish(self, challenge_id: UUID, signature: str, code: str | None = None,
+               recovery: dict | None = None) -> str:
         error = HTTPException(401, "El código o el acceso venció o no es válido. Intenta de nuevo.")
         token = None
         with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -197,10 +199,11 @@ class PhoneAuth:
                         verify_device_signature(row["public_key"], f"abarpay-owner-enroll:{challenge_id}", signature)
                     ):
                         cur.execute("UPDATE owner_auth.challenges SET used = true WHERE id = %s", (challenge_id,))
-                        token = self._enroll(cur, phone, device_id, row["public_key"])
+                        token = self._enroll(cur, phone, device_id, row["public_key"], recovery)
                         if token is None:
                             error = HTTPException(409, "Esta cuenta está vinculada a otro celular. Usa el celular anterior o contacta a Abarpay.")
                 else:
+                    cur.execute("SELECT device_id FROM owner_auth.credentials WHERE device_id=%s FOR SHARE", (device_id,))
                     public_key = self._device_key(cur, device_id)
                     if public_key and verify_device_signature(public_key, f"abarpay-owner-signin:{challenge_id}", signature):
                         cur.execute("UPDATE owner_auth.challenges SET used = true WHERE id = %s", (challenge_id,))
@@ -209,21 +212,34 @@ class PhoneAuth:
             raise error
         return token
 
-    def redeem_private(self, code: str, device_id: UUID, key: str, signature: str) -> str:
+    def redeem_private(self, code: str, device_id: UUID, key: str, signature: str,
+                       recovery: dict | None = None) -> str:
         error = HTTPException(401, "El código privado venció o no es válido.")
         digest = sha256_hex(code)
         if not verify_device_signature(key, f"abarpay-owner-private:{device_id}:{digest}", signature):
             raise error
         with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """UPDATE owner_auth.private_enrollments SET used_at = now()
-                   WHERE code_hash = %s AND used_at IS NULL AND expires_at > now()
-                   RETURNING user_id""", (digest,),
-            )
+            cur.execute("""SELECT user_id FROM owner_auth.private_enrollments
+                           WHERE code_hash=%s AND used_at IS NULL AND expires_at>now()""", (digest,))
             invitation = cur.fetchone()
             if not invitation:
                 raise error
             user_id = invitation["user_id"]
+            set_tenant_context(conn, tenant_id="", user_id=str(user_id))
+            cur.execute("""SELECT tenant_id FROM memberships
+                           WHERE user_id=%s AND role='owner' AND active ORDER BY tenant_id""", (user_id,))
+            memberships = cur.fetchall()
+            for membership in memberships:
+                cur.execute("SELECT public.lock_commercial_tenant(%s) AS status", (membership["tenant_id"],))
+                if cur.fetchone()["status"] == "active":
+                    break
+            else:
+                raise error
+            cur.execute("""UPDATE owner_auth.private_enrollments SET used_at=now()
+                           WHERE code_hash=%s AND used_at IS NULL AND expires_at>now() RETURNING user_id""",
+                        (digest,))
+            if cur.fetchone() is None:
+                raise error
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('owner-device'))", (str(device_id),))
             cur.execute(
                 """INSERT INTO owner_auth.credentials (phone, user_id, device_id)
@@ -234,13 +250,14 @@ class PhoneAuth:
                 raise HTTPException(409, "Esta cuenta o este celular ya está vinculado.")
             cur.execute("SELECT public.save_device(%s, %s, %s, 'Abarpay', now(), now())",
                         (user_id, str(device_id), key))
+            self._record_recovery(cur, user_id, recovery)
             return self._issue(cur, device_id)
 
-    def _enroll(self, cur, phone: str, device_id: UUID, key: str) -> str | None:
+    def _enroll(self, cur, phone: str, device_id: UUID, key: str, recovery: dict | None) -> str | None:
         # One first device for a verified number. An SMS on a different device
         # cannot replace a previously paired key even after a SIM swap.
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext('owner-device'))", (str(device_id),))
-        cur.execute("SELECT device_id FROM owner_auth.credentials WHERE phone = %s", (phone,))
+        cur.execute("SELECT device_id FROM owner_auth.credentials WHERE phone = %s FOR SHARE", (phone,))
         assigned = cur.fetchone()
         if assigned is not None:
             if assigned["device_id"] == device_id and self._device_key(cur, device_id) == key:
@@ -254,7 +271,16 @@ class PhoneAuth:
         cur.execute("SELECT public.save_device(%s, %s, %s, 'Abarpay', now(), now())",
                     (user_id, str(device_id), key))
         cur.execute("INSERT INTO owner_auth.credentials VALUES (%s, %s, %s)", (phone, user_id, device_id))
+        self._record_recovery(cur, user_id, recovery)
         return self._issue(cur, device_id)
+
+    @staticmethod
+    def _record_recovery(cur, user_id, output):
+        if output is not None:
+            code = secrets.token_urlsafe(32)
+            cur.execute("INSERT INTO owner_auth.enrollment_evidence (user_id,recovery_hash) VALUES (%s,%s)",
+                        (user_id, sha256_hex(code)))
+            output["recoveryCode"] = code
 
     @staticmethod
     def _device_key(cur, device_id: UUID) -> str | None:
@@ -315,12 +341,14 @@ class DeviceFinish(BaseModel):
 
 class PhoneFinish(DeviceFinish):
     code: str = Field(pattern=r"^[0-9]{6}$")
+    includeRecoveryCode: bool = False
 
 
 class PrivateEnroll(DeviceStart):
     publicKey: str = Field(min_length=256, max_length=1000)
     enrollmentCode: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
     signature: str = Field(min_length=1, max_length=800)
+    includeRecoveryCode: bool = False
 
 
 class PrivateInputRoute(APIRoute):
@@ -366,13 +394,19 @@ def redeem_private(body: PrivateEnroll, request: Request, response: Response):
     auth = request.app.state.owner_phone
     if auth.settings.send is not None:
         raise HTTPException(404, "El acceso privado no está habilitado.")
-    key = load_public_key(body.publicKey)
+    pem = owner_device_pem(body.publicKey)
+    response.headers["Cache-Control"] = "no-store"
+    result = {}
+    token = auth.redeem_private(body.enrollmentCode, body.deviceId, pem, body.signature,
+                                result if body.includeRecoveryCode else None)
+    return {"accessToken": token, "expiresIn": TOKEN_SECONDS, **result}
+
+
+def owner_device_pem(public_key: str) -> str:
+    key = load_public_key(public_key)
     if not isinstance(key, RSAPublicKey) or key.key_size not in (2048, 3072, 4096):
         raise HTTPException(422, "No se pudo verificar este celular.")
-    pem = key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
-    response.headers["Cache-Control"] = "no-store"
-    token = auth.redeem_private(body.enrollmentCode, body.deviceId, pem, body.signature)
-    return {"accessToken": token, "expiresIn": TOKEN_SECONDS}
+    return key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
 
 
 @router.post("/phone/start")
@@ -402,8 +436,10 @@ def finish_phone(body: PhoneFinish, request: Request, response: Response):
     if request.app.state.owner_phone.settings.send is None:
         raise HTTPException(404, "El acceso por SMS no está habilitado.")
     response.headers["Cache-Control"] = "no-store"
-    token = request.app.state.owner_phone.finish(body.challengeId, body.signature, body.code)
-    return {"accessToken": token, "expiresIn": TOKEN_SECONDS}
+    result = {}
+    token = request.app.state.owner_phone.finish(body.challengeId, body.signature, body.code,
+                                                 result if body.includeRecoveryCode else None)
+    return {"accessToken": token, "expiresIn": TOKEN_SECONDS, **result}
 
 
 @router.post("/device/verify")
@@ -414,5 +450,8 @@ def finish_device(body: DeviceFinish, request: Request, response: Response):
 
 
 def register_phone(app: FastAPI, service: PhoneAuth) -> None:
+    from .owner_transfer_pg import transfer_router
+
     app.state.owner_phone = service
     app.include_router(router)
+    app.include_router(transfer_router)

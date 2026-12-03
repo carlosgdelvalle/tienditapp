@@ -1,9 +1,11 @@
 """Linked purchase orders and receipts using the PostgreSQL inventory ledger."""
 
+from datetime import date
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, Field
 
 from .auth_routes import IdentityContext, SessionContext, require_owner
@@ -31,17 +33,50 @@ class OrderLine(Line):
 
 
 class Order(BaseModel):
-    supplier: str = Field(min_length=1, max_length=120)
+    supplier: str | None = Field(None, min_length=1, max_length=120)
+    supplierId: UUID | None = None
     lines: list[OrderLine] = Field(min_length=1, max_length=100)
+
+
+class ReceiptLine(Line):
+    damagedMilli: int = Field(0, ge=0, le=PG_INT_MAX, strict=True)
 
 
 class Receipt(BaseModel):
     shipmentRef: str = Field(min_length=1, max_length=120)
-    lines: list[Line] = Field(min_length=1, max_length=100)
+    lines: list[ReceiptLine] = Field(min_length=1, max_length=100)
 
 
 class Approval(BaseModel):
     excessReason: str = Field("", max_length=180)
+
+
+class Supplier(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    contact: str | None = Field(None, max_length=160)
+    active: bool = True
+
+
+class InvoiceLine(BaseModel):
+    productId: UUID
+    quantityMilli: int = Field(gt=0, le=100 * PG_INT_MAX, strict=True)
+    unitCostCents: int = Field(ge=0, le=PG_INT_MAX, strict=True)
+
+
+class Invoice(BaseModel):
+    reference: str = Field(min_length=1, max_length=120)
+    invoiceDate: date
+    receiptIds: list[UUID] = Field(min_length=1, max_length=100)
+    subtotalCents: int = Field(ge=0, le=9_007_199_254_740_991, strict=True)
+    lines: list[InvoiceLine] = Field(min_length=1, max_length=100)
+
+
+def supplier_name(value):
+    return " ".join(value.split())
+
+
+def supplier_payload(row):
+    return {"id": str(row["id"]), "name": row["name"], "contact": row["contact"], "active": row["active"]}
 
 
 def distinct_lines(lines):
@@ -61,17 +96,20 @@ def order_row(cur, order_id, *, lock=False):
 def order_lines(cur, order_id, owner):
     cur.execute(
         """SELECT l.*, p.name,
-                  COALESCE((SELECT sum(rl.qty_milli) FROM receipt_lines rl
-                   JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
-                   WHERE r.purchase_order_id = l.order_id AND r.status = 'approved'
-                     AND rl.product_id = l.product_id), 0) AS received
+                  COALESCE(t.received, 0) AS received, COALESCE(t.damaged, 0) AS damaged
            FROM purchase_order_lines l JOIN products p ON (p.tenant_id, p.id) = (l.tenant_id, l.product_id)
+           LEFT JOIN LATERAL (
+               SELECT sum(rl.qty_milli - rl.damaged_milli) AS received, sum(rl.damaged_milli) AS damaged
+               FROM receipt_lines rl JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
+               WHERE r.tenant_id = l.tenant_id AND r.purchase_order_id = l.order_id
+                 AND r.status = 'approved' AND rl.product_id = l.product_id
+           ) t ON TRUE
            WHERE l.order_id = %s ORDER BY lower(p.name), l.product_id""",
         (order_id,),
     )
     return [
         {"productId": str(row["product_id"]), "name": row["name"], "unit": row["unit"],
-         "orderedMilli": row["qty_milli"], "receivedMilli": row["received"],
+         "orderedMilli": row["qty_milli"], "receivedMilli": row["received"], "damagedMilli": row["damaged"],
          "pendingMilli": max(0, row["qty_milli"] - row["received"]),
          **({"unitCostCents": row["unit_cost_cents"]} if owner else {})}
         for row in cur.fetchall()
@@ -95,11 +133,20 @@ def orders(request: Request, tenant_id: UUID, ctx: IdentityContext = Depends(rec
 def create_order(request: Request, tenant_id: UUID, body: Order,
                  key: UUID = Header(alias="Idempotency-Key"), ctx: IdentityContext = Depends(receiving_actor)):
     lines = distinct_lines(body.lines)
-    supplier = body.supplier.strip()
-    if not supplier:
-        raise HTTPException(422, "Escribe el nombre del proveedor.")
+    supplier = body.supplier.strip() if body.supplier is not None else None
+    if bool(supplier) == bool(body.supplierId):
+        raise HTTPException(422, "Selecciona el proveedor o escribe su nombre.")
     with inventory_transaction(request, tenant_id, ctx, write=True, owner=True) as (cur, _):
         def apply():
+            name = supplier
+            if body.supplierId is not None:
+                cur.execute("SELECT name, active FROM purchase_suppliers WHERE id=%s FOR SHARE", (body.supplierId,))
+                selected = cur.fetchone()
+                if selected is None:
+                    raise HTTPException(404, "Proveedor no encontrado.")
+                if not selected["active"]:
+                    raise HTTPException(409, "El proveedor está archivado.")
+                name = selected["name"]
             prepared = []
             for line in lines:
                 product = product_row(cur, line.productId, lock=True)
@@ -108,8 +155,9 @@ def create_order(request: Request, tenant_id: UUID, body: Order,
                 validate_qty(line.quantityMilli, product)
                 prepared.append((line, product["unit"]))
             cur.execute(
-                "INSERT INTO purchase_orders (tenant_id, supplier_name, created_by) VALUES (%s, %s, %s) RETURNING id",
-                (tenant_id, supplier, ctx.user.id),
+                """INSERT INTO purchase_orders (tenant_id, supplier_name, supplier_id, created_by)
+                   VALUES (%s, %s, %s, %s) RETURNING id""",
+                (tenant_id, name, body.supplierId, ctx.user.id),
             )
             order_id = cur.fetchone()["id"]
             cur.executemany(
@@ -119,8 +167,10 @@ def create_order(request: Request, tenant_id: UUID, body: Order,
                  for line, unit in prepared],
             )
             return 201, {"id": str(order_id), "status": "draft"}
+        # Keep the fingerprint of orders submitted by previous versions.
+        source = {"supplierId": str(body.supplierId)} if body.supplierId is not None else {"supplier": supplier}
         return run_intent(cur, tenant_id, ctx.user.id, key, {
-            "action": "order", "supplier": supplier, "lines": [line.model_dump(mode="json") for line in lines],
+            "action": "order", **source, "lines": [line.model_dump(mode="json") for line in lines],
         }, apply)
 
 
@@ -159,7 +209,7 @@ def order_detail(request: Request, tenant_id: UUID, order_id: UUID,
             for r in cur.fetchall()
         ]
         cur.execute(
-            """SELECT rl.receipt_id, rl.product_id, rl.qty_milli FROM receipt_lines rl
+            """SELECT rl.receipt_id, rl.product_id, rl.qty_milli, rl.damaged_milli FROM receipt_lines rl
                JOIN receipts r ON (r.tenant_id, r.id) = (rl.tenant_id, rl.receipt_id)
                WHERE r.purchase_order_id = %s ORDER BY rl.product_id""", (order_id,),
         )
@@ -167,9 +217,14 @@ def order_detail(request: Request, tenant_id: UUID, order_id: UUID,
         for line in cur.fetchall():
             receipts_by_id[str(line["receipt_id"])].setdefault("lines", []).append({
                 "productId": str(line["product_id"]), "quantityMilli": line["qty_milli"],
+                "damagedMilli": line["damaged_milli"], "acceptedMilli": line["qty_milli"] - line["damaged_milli"],
             })
-        return {"id": str(order_id), "supplier": row["supplier_name"], "status": row["status"],
-                "items": lines, "receipts": receipts}
+        result = {"id": str(order_id), "supplier": row["supplier_name"], "status": row["status"],
+                  "items": lines, "receipts": receipts}
+        if role == "owner":
+            result["supplierId"] = row["supplier_id"]
+            result["invoices"] = order_invoices(cur, order_id)
+        return result
 
 
 @router.post("/orders/{order_id}/receipts")
@@ -187,7 +242,10 @@ def create_receipt(request: Request, tenant_id: UUID, order_id: UUID, body: Rece
             for line in lines:
                 if str(line.productId) not in units:
                     raise HTTPException(422, "El producto no pertenece al pedido.")
+                if line.damagedMilli > line.quantityMilli:
+                    raise HTTPException(422, "La cantidad dañada no puede superar la entregada.")
                 validate_qty(line.quantityMilli, {"unit": units[str(line.productId)]})
+                validate_qty(line.damagedMilli, {"unit": units[str(line.productId)]})
             cur.execute(
                 """INSERT INTO receipts (tenant_id, purchase_order_id, created_by, shipment_ref)
                    VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
@@ -197,13 +255,14 @@ def create_receipt(request: Request, tenant_id: UUID, order_id: UUID, body: Rece
             if not receipt:
                 return 409, {"code": "DUPLICATE_SHIPMENT", "message": "La entrega ya fue registrada."}
             cur.executemany(
-                "INSERT INTO receipt_lines (tenant_id, receipt_id, product_id, qty_milli) VALUES (%s, %s, %s, %s)",
-                [(tenant_id, receipt["id"], line.productId, line.quantityMilli) for line in lines],
+                """INSERT INTO receipt_lines (tenant_id, receipt_id, product_id, qty_milli, damaged_milli)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                [(tenant_id, receipt["id"], line.productId, line.quantityMilli, line.damagedMilli) for line in lines],
             )
             return 201, {"id": str(receipt["id"]), "status": "awaiting_approval"}
         return run_intent(cur, tenant_id, ctx.user.id, key, {
             "action": "receipt", "orderId": str(order_id), "shipmentRef": reference,
-            "lines": [line.model_dump(mode="json") for line in lines],
+            "lines": [line.model_dump(mode="json", exclude_defaults=True) for line in lines],
         }, apply)
 
 
@@ -225,17 +284,20 @@ def approve_receipt(request: Request, tenant_id: UUID, receipt_id: UUID, body: A
             if order["status"] not in {"issued", "partial", "received"}:
                 raise HTTPException(409, "El pedido ya no se puede recibir.")
             requested = {line["productId"]: line for line in order_lines(cur, order_id, False)}
-            cur.execute("SELECT product_id, qty_milli FROM receipt_lines WHERE receipt_id = %s ORDER BY product_id",
+            cur.execute("""SELECT product_id, qty_milli - damaged_milli AS accepted
+                           FROM receipt_lines WHERE receipt_id = %s ORDER BY product_id""",
                         (receipt_id,))
             lines = cur.fetchall()
             if not lines:
                 raise HTTPException(409, "La recepción no contiene productos.")
-            excess = any(line["qty_milli"] > requested[str(line["product_id"])]["pendingMilli"] for line in lines)
+            excess = any(line["accepted"] > requested[str(line["product_id"])]["pendingMilli"] for line in lines)
             if excess and not reason:
                 # This validation has no effect. The owner may add an explicit decision.
                 raise HTTPException(409, detail={"code": "EXCESS_REASON_REQUIRED", "message": "Escribe el motivo para aprobar el excedente."})
             for line in lines:
-                product_id, quantity = line["product_id"], line["qty_milli"]
+                product_id, quantity = line["product_id"], line["accepted"]
+                if not quantity:
+                    continue
                 product = product_row(cur, product_id, lock=True)
                 if not product["tracked"] or product["unit"] != requested[str(product_id)]["unit"]:
                     raise HTTPException(409, "La unidad o el seguimiento del producto cambió.")
@@ -292,6 +354,146 @@ def browser_receiving(request: Request, owner: SessionContext = Depends(require_
     if user is None:
         raise HTTPException(401, "Vuelve a iniciar sesión.")
     return UUID(owner.tenant_id), IdentityContext(user, owner.session)
+
+
+@console_router.get("/suppliers")
+def browser_suppliers(request: Request, actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    with inventory_transaction(request, tenant, ctx, owner=True) as (cur, _):
+        cur.execute("SELECT id,name,contact,active FROM purchase_suppliers ORDER BY active DESC,lower(name),id")
+        return {"items": [supplier_payload(row) for row in cur.fetchall()]}
+
+
+@console_router.post("/suppliers")
+def browser_create_supplier(request: Request, body: Supplier,
+                            key: UUID = Header(alias="Idempotency-Key"), actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    name = supplier_name(body.name)
+    contact = (body.contact or "").strip() or None
+    if not name:
+        raise HTTPException(422, "Escribe el nombre del proveedor.")
+    with inventory_transaction(request, tenant, ctx, write=True, owner=True) as (cur, _):
+        def apply():
+            cur.execute("""INSERT INTO purchase_suppliers(tenant_id,name,contact,active)
+                           VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id,name,contact,active""",
+                        (tenant,name,contact,body.active))
+            if (row := cur.fetchone()) is None:
+                raise HTTPException(409, "Ya existe un proveedor con ese nombre.")
+            return 201, supplier_payload(row)
+        return run_intent(cur, tenant, ctx.user.id, key, {
+            "action": "supplier", "name": name, "contact": contact, "active": body.active,
+        }, apply)
+
+
+@console_router.patch("/suppliers/{supplier_id}")
+def browser_edit_supplier(request: Request, supplier_id: UUID, body: Supplier, actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    name = supplier_name(body.name)
+    if not name:
+        raise HTTPException(422, "Escribe el nombre del proveedor.")
+    with inventory_transaction(request, tenant, ctx, write=True, owner=True) as (cur, _):
+        try:
+            cur.execute("""UPDATE purchase_suppliers SET name=%s,contact=%s,active=%s WHERE id=%s
+                           RETURNING id,name,contact,active""",
+                        (name,(body.contact or "").strip() or None,body.active,supplier_id))
+        except UniqueViolation:
+            raise HTTPException(409, "Ya existe un proveedor con ese nombre.") from None
+        if (row := cur.fetchone()) is None:
+            raise HTTPException(404, "Proveedor no encontrado.")
+        return supplier_payload(row)
+
+
+def order_invoices(cur, order_id):
+    cur.execute("""SELECT id, reference, invoice_date AS "invoiceDate", subtotal_cents AS "subtotalCents",
+                          inventory_actor_name(tenant_id,recorded_by) AS actor
+                   FROM purchase_invoices WHERE order_id=%s ORDER BY recorded_at,id""", (order_id,))
+    invoices = {row["id"]: {**row, "receiptIds": [], "lines": []} for row in cur.fetchall()}
+    if not invoices:
+        return []
+    cur.execute("""SELECT invoice_id,receipt_id FROM purchase_invoice_receipts
+                   WHERE order_id=%s ORDER BY receipt_id""", (order_id,))
+    for row in cur.fetchall():
+        invoices[row["invoice_id"]]["receiptIds"].append(row["receipt_id"])
+    cur.execute("""SELECT i.invoice_id, i.product_id AS "productId", i.qty_milli AS "quantityMilli",
+                          i.unit_cost_cents AS "unitCostCents", o.unit_cost_cents AS "orderedUnitCostCents"
+                   FROM purchase_invoice_lines i JOIN purchase_order_lines o
+                     ON (o.tenant_id,o.order_id,o.product_id)=(i.tenant_id,i.order_id,i.product_id)
+                   WHERE i.order_id=%s ORDER BY i.product_id""", (order_id,))
+    for row in cur.fetchall():
+        invoices[row.pop("invoice_id")]["lines"].append(row)
+    return list(invoices.values())
+
+
+def matched_invoice_lines(cur, order_id, receipts, lines):
+    cur.execute("""SELECT r.id,r.status,m.invoice_id FROM receipts r LEFT JOIN purchase_invoice_receipts m
+                     ON (m.tenant_id,m.order_id,m.receipt_id)=(r.tenant_id,r.purchase_order_id,r.id)
+                   WHERE r.purchase_order_id=%s AND r.id=ANY(%s)""", (order_id,receipts))
+    selected = cur.fetchall()
+    if len(selected) != len(receipts):
+        raise HTTPException(404, "Alguna recepción no pertenece al pedido.")
+    if any(row["status"] != "approved" or row["invoice_id"] is not None for row in selected):
+        raise HTTPException(409, "Selecciona recepciones aprobadas que aún no tengan factura.")
+    cur.execute("""SELECT o.product_id,o.unit,o.unit_cost_cents,p.name,
+                          sum(rl.qty_milli-rl.damaged_milli) AS accepted
+                   FROM receipt_lines rl JOIN purchase_order_lines o
+                     ON (o.tenant_id,o.product_id)=(rl.tenant_id,rl.product_id) AND o.order_id=%s
+                   JOIN products p ON (p.tenant_id,p.id)=(o.tenant_id,o.product_id)
+                   WHERE rl.receipt_id=ANY(%s)
+                   GROUP BY o.product_id,o.unit,o.unit_cost_cents,p.name
+                   HAVING sum(rl.qty_milli-rl.damaged_milli)>0""", (order_id,receipts))
+    expected = {row["product_id"]:row for row in cur.fetchall()}
+    if not expected or set(expected) != {line.productId for line in lines}:
+        raise HTTPException(409, "Incluye todos los productos aceptados de las recepciones seleccionadas.")
+    for line in lines:
+        row = expected[line.productId]
+        validate_qty(line.quantityMilli, row)
+        if line.quantityMilli != row["accepted"]:
+            raise HTTPException(409, f"La cantidad facturada de {row['name']} debe coincidir con la aceptada.")
+        if row["unit_cost_cents"] is not None and line.unitCostCents != row["unit_cost_cents"]:
+            raise HTTPException(409, f"El costo unitario de {row['name']} difiere del pedido.")
+    return "matched" if all(row["unit_cost_cents"] is not None for row in expected.values()) else "quantity_only"
+
+
+@console_router.post("/orders/{order_id}/invoices")
+def browser_create_invoice(request: Request, order_id: UUID, body: Invoice,
+                           key: UUID = Header(alias="Idempotency-Key"), actor=Depends(browser_receiving)):
+    tenant, ctx = actor
+    reference = body.reference.strip()
+    if not reference:
+        raise HTTPException(422, "Escribe el folio de la factura.")
+    lines = distinct_lines(body.lines)
+    receipts = sorted(set(body.receiptIds))
+    if len(receipts) != len(body.receiptIds):
+        raise HTTPException(422, "Selecciona cada recepción una sola vez.")
+    subtotal = sum((line.quantityMilli * line.unitCostCents + 500) // 1000 for line in lines)
+    if subtotal != body.subtotalCents:
+        raise HTTPException(422, "El subtotal sin impuestos debe coincidir con las líneas de la factura.")
+
+    with inventory_transaction(request, tenant, ctx, write=True, owner=True) as (cur, _):
+        def apply():
+            order = order_row(cur, order_id, lock=True)
+            match = matched_invoice_lines(cur, order_id, receipts, lines)
+            supplier_key = (f"id:{order['supplier_id']}" if order["supplier_id"] else
+                            "name:" + supplier_name(order["supplier_name"]).casefold())
+            cur.execute("""INSERT INTO purchase_invoices
+                               (tenant_id,order_id,supplier_key,reference,invoice_date,subtotal_cents,recorded_by)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+                        (tenant,order_id,supplier_key,reference,body.invoiceDate,body.subtotalCents,ctx.user.id))
+            if (row := cur.fetchone()) is None:
+                raise HTTPException(409, "Ya existe una factura de este proveedor con ese folio.")
+            invoice = row["id"]
+            cur.executemany("""INSERT INTO purchase_invoice_receipts (tenant_id,order_id,invoice_id,receipt_id)
+                               VALUES (%s,%s,%s,%s)""", [(tenant,order_id,invoice,receipt) for receipt in receipts])
+            cur.executemany("""INSERT INTO purchase_invoice_lines
+                               (tenant_id,order_id,invoice_id,product_id,qty_milli,unit_cost_cents)
+                               VALUES (%s,%s,%s,%s,%s,%s)""",
+                            [(tenant,order_id,invoice,line.productId,line.quantityMilli,line.unitCostCents) for line in lines])
+            return 201, {"id": str(invoice), "match": match}
+        return run_intent(cur, tenant, ctx.user.id, key, {
+            "action":"purchase-invoice", "orderId":str(order_id), "reference":reference,
+            "receiptIds":[str(receipt) for receipt in receipts], "invoiceDate":body.invoiceDate.isoformat(),
+            "subtotalCents":body.subtotalCents, "lines":[line.model_dump(mode="json") for line in lines],
+        }, apply)
 
 
 @console_router.get("/orders")

@@ -138,6 +138,7 @@
   .empty-space:not(:empty) { margin-block: .65rem; }
   .stack { display: grid; gap: 1rem; }
   .row { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; }
+  .task-filters [aria-current="page"] { font-weight: 750; text-decoration-thickness: .15em; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .7rem; margin-bottom: .85rem; }
   .metrics div { padding: .75rem; background: #f8fafb; border: 1px solid var(--line); border-radius: .5rem; }
   .metrics dt { color: var(--soft); font-size: .75rem; font-weight: 650; }
@@ -240,7 +241,7 @@
       </div>
     </div>
     <p class="status empty-space" id="session-status" role="status"></p>
-    <nav class="store-nav" aria-label="Mi negocio">
+    <nav id="store-navigation" class="store-nav" aria-label="Mi negocio">
       <div class="nav-primary">
         <span class="nav-label">Seguimiento</span>
         <a href="#/inicio" data-view="inicio">Hoy</a>
@@ -249,6 +250,7 @@
       </div>
       <div id="nav-groups">
         <a href="#/cierre" data-view="cierre">Cierre histórico</a>
+        <a href="#/caja" data-view="caja">Entregas de caja</a>
         <a href="#/gastos" data-view="gastos">Gastos</a>
         <a href="#/fiado" data-view="fiado">Fiado</a>
         <details class="nav-group" open>
@@ -266,6 +268,18 @@
         </details>
       </div>
     </nav>
+    <section id="owner-archive" class="stack" hidden aria-labelledby="archive-title">
+      <h2 id="archive-title">Exportaciones del negocio</h2>
+      <p id="archive-status"></p>
+      <a href="/api/owner/fiado/export" download>Descargar movimientos de Fiado</a>
+      <form action="/api/owner/closing-report" method="get">
+        <input type="hidden" name="output" value="csv">
+        <label>Desde <input type="date" name="start" required></label>
+        <label>Hasta <input type="date" name="end" required></label>
+        <p>Elige un periodo de hasta 31 días.</p>
+        <button>Descargar cierre histórico</button>
+      </form>
+    </section>
     <div id="view-inicio" class="stack" hidden>
       <div class="daily-heading">
         <h2 id="home-title">Hoy en mi negocio</h2>
@@ -367,14 +381,20 @@
         <button type="button" class="secondary" id="refresh-catalog">Actualizar catálogo</button>
       </section>
       <section aria-labelledby="product-title">
-        <h2 id="product-title">Agregar un producto</h2>
+        <h2 id="product-title">Agregar un artículo</h2>
         <form id="product-form">
           <label>Nombre <input id="product-name" required maxlength="120" autocomplete="off"></label>
-          <label>Unidad <input id="product-unit" required maxlength="30" value="pieza" autocomplete="off"></label>
+          <label>Tipo <select id="product-kind"><option value="producto">Producto</option><option value="servicio">Servicio</option><option value="platillo">Platillo</option></select></label>
+          <label>Categoría <input id="product-category" maxlength="160"></label>
+          <label>Unidad <input id="product-unit" required maxlength="30" value="pieza" list="catalog-units" autocomplete="off"></label>
+          <datalist id="catalog-units"><option value="pieza"></option><option value="kg"></option><option value="g"></option><option value="litro"></option><option value="servicio"></option><option value="porción"></option></datalist>
+          <label>Duración en minutos (opcional) <input id="product-duration" type="number" min="1" step="1" max="2147483647"></label>
           <label>Precio en pesos <input id="product-price" required inputmode="decimal" placeholder="18.00"></label>
+          <label class="choice" id="track-stock"><input type="checkbox" id="product-tracked" checked> Llevar inventario</label>
           <label id="initial-stock">Existencia inicial <input id="product-stock" required inputmode="decimal" value="0"></label>
+          <label id="minimum-stock">Existencia mínima <input id="product-minimum" required inputmode="decimal" value="5"></label>
           <div class="row">
-            <button id="save-product">Guardar producto</button>
+            <button id="save-product">Guardar artículo</button>
             <button id="cancel-product-edit" type="button" class="secondary" hidden>Cancelar edición</button>
           </div>
           <p class="status" id="product-status" role="status"></p>
@@ -398,6 +418,11 @@
         <button type="button" class="secondary" id="previous-sales" hidden>Anteriores</button>
         <button type="button" class="secondary" id="next-sales" hidden>Siguientes</button>
       </div>
+    </section>
+    <section id="view-caja" class="stack" aria-labelledby="caja-title" hidden>
+      <h2 id="caja-title">Entregas de caja</h2>
+      <p id="caja-status" class="status" role="status"></p>
+      <div id="caja-body" class="stack"></div>
     </section>
     <div id="view-inventario" class="stack" hidden>
       <div class="columns">
@@ -432,12 +457,14 @@
       <section aria-labelledby="fiado-title" class="stack">
         <h2 id="fiado-title">Fiado</h2>
         <p id="fiado-portfolio-total"></p>
+        <a href="/api/owner/fiado/export" download>Exportar movimientos CSV · Incluido en Gratis</a>
         <form id="fiado-filter">
           <label>Buscar cliente <input type="search" id="fiado-query" maxlength="120" autocomplete="off"></label>
           <label>Tiempo sin abono
             <select id="fiado-unpaid"><option value="">Todos</option><option value="7">7 días o más</option>
               <option value="30">30 días o más</option><option value="60">60 días o más</option></select>
           </label>
+          <label class="choice"><input type="checkbox" id="fiado-pending-only"> Sólo solicitudes de autorización</label>
           <button>Filtrar clientes</button>
         </form>
         <button id="refresh-fiado" type="button" class="secondary">Actualizar clientes</button>
@@ -457,16 +484,34 @@
         <strong id="fiado-balance"></strong>
         <button id="refresh-fiado-detail" type="button" class="secondary">Actualizar saldo</button>
         <p id="fiado-detail-status" class="status" role="status"></p>
+        <details id="fiado-credit-panel">
+          <summary>Límite y plazo de fiado</summary>
+          <form id="fiado-credit-form">
+            <label>Límite en pesos <input id="fiado-limit" inputmode="decimal" placeholder="Sin límite"></label>
+            <label>Plazo para cargos nuevos, en días <input id="fiado-days" type="number" min="0" max="3650" step="1" placeholder="Sin plazo"></label>
+            <button>Guardar límite y plazo</button>
+          </form>
+          <p id="fiado-credit-status" class="status" role="status"></p>
+        </details>
         <form id="fiado-entry-form">
           <label>Movimiento
             <select id="fiado-kind"><option value="charge">Cargo manual</option><option value="payment">Abono</option></select>
           </label>
           <label>Importe en pesos <input id="fiado-amount" inputmode="decimal" required></label>
           <label>Concepto <input id="fiado-note" maxlength="200" required></label>
+          <div id="fiado-charge-options" class="stack">
+            <label>Vencimiento <input id="fiado-due-date" type="date"></label>
+            <label class="choice"><input type="checkbox" id="fiado-override"> Autorizar excepción al límite</label>
+            <label id="fiado-override-reason-label" hidden>Motivo de la excepción <input id="fiado-override-reason" maxlength="300"></label>
+          </div>
           <button>Registrar movimiento</button>
         </form>
         <button id="retry-fiado" type="button" hidden>Confirmar movimiento pendiente</button>
         <p id="fiado-entry-status" class="status" role="status"></p>
+        <section id="fiado-requests" hidden aria-labelledby="fiado-requests-title">
+          <h3 id="fiado-requests-title">Solicitudes de autorización</h3>
+          <ul id="fiado-request-items" class="records"></ul>
+        </section>
         <h3>Recordatorios</h3>
         <form id="fiado-contact">
           <label>Número para WhatsApp <input type="tel" id="fiado-phone" maxlength="24" autocomplete="off"></label>
@@ -512,7 +557,7 @@
         <p id="team-status" class="status" role="status"></p>
         <ul id="team-items" class="records" aria-label="Personas vinculadas"></ul>
         <h3>Invitar al equipo</h3>
-        <p class="muted">Marca las tareas que podrá hacer esta persona. Podrás cambiar sus permisos después.</p>
+        <p class="muted">Elige los permisos de la persona. Podrás cambiarlos después.</p>
         <form id="team-invite-form">
           <label id="team-invite-phone-label">Número de celular (+52)
             <input id="team-invite-phone" type="tel" inputmode="tel" required maxlength="18" autocomplete="off">
@@ -524,7 +569,8 @@
           <button id="create-team-invite">Crear invitación</button>
         </form>
         <p id="team-invite-status" class="status" role="status"></p>
-        <ul id="team-invite-list" class="records" aria-label="Invitaciones privadas"></ul>
+        <ul id="team-invite-list" class="records" aria-label="Invitaciones y reemplazos"></ul>
+        <p id="team-invite-empty" class="muted" hidden>No hay invitaciones ni reemplazos.</p>
         <div id="team-invite-result" class="stack" hidden>
           <label>Enlace de invitación <input id="team-invite-url" readonly></label>
           <div class="row"><button id="copy-team-invite" type="button" class="secondary">Copiar enlace</button></div>
@@ -533,6 +579,7 @@
       </section>
       <section id="team-editor" aria-labelledby="team-member" hidden>
         <h2 id="team-member"></h2>
+        <p id="team-device-status" class="muted"></p>
         <form id="team-form">
           <label class="choice"><input id="team-sell" type="checkbox"> Puede cobrar</label>
           <label class="choice"><input id="team-fiado" type="checkbox"> Puede fiar</label>
@@ -553,8 +600,8 @@
       <p id="compras-status" role="status" class="status"></p>
       <div id="compras-body" class="stack"></div>
     </section>
-    <section id="view-tareas" class="stack" hidden>
-      <h2>Tareas</h2>
+    <section id="view-tareas" class="stack" hidden aria-labelledby="tasks-title">
+      <h2 id="tasks-title">Tareas</h2>
       <p id="tareas-status" role="status" class="status"></p>
       <div id="tareas-body" class="stack"></div>
     </section>
@@ -570,8 +617,8 @@
     </section>
   </div>
 </main>
-<script src="/console/operations.js?v=4"></script>
-<script src="/console/modules.js?v=2"></script>
+<script src="/console/operations.js?v=7"></script>
+<script src="/console/modules.js?v=7"></script>
 <script>
 (() => {
   'use strict';
@@ -582,6 +629,7 @@
   const money = cents => price.format(cents / 100);
   const authKey = 'abarpay.owner.browser';
   let auth = readStorage(authKey);
+  let archiveMode = false;
   let catalog = [];
   let pollTimer;
   let qrUrl;
@@ -605,7 +653,9 @@
     }).format(seconds * 1000),
   });
 
-  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth, uuidPattern});
+  const modules = window.ownerModules({api, status, requestError, money, quantity, scaledInput, session: () => auth, uuidPattern,
+    formatTimestamp: value => new Intl.DateTimeFormat('es-MX', {dateStyle: 'medium', timeStyle: 'short',
+      timeZone: storeZone}).format(new Date(value))});
 
   function readStorage(key) {
     try { return JSON.parse(sessionStorage.getItem(key)); }
@@ -747,6 +797,14 @@
     $('login').hidden = true;
     $('owner').hidden = false;
     $('store-name').textContent = tenant.name;
+    archiveMode = tenant.status === 'suspended' || tenant.status === 'closed';
+    $('store-navigation').hidden = archiveMode;
+    $('owner-archive').hidden = !archiveMode;
+    if (archiveMode) {
+      $('archive-status').textContent = tenant.status === 'closed' ?
+        'Negocio cerrado. Puedes descargar tus registros.' : 'Negocio suspendido. Puedes descargar tus registros.';
+      for (const link of views) $('view-' + link.dataset.view).hidden = true;
+    }
     status('session-status', '');
     try {
       new Intl.DateTimeFormat('es-MX', {timeZone: tenant.timezone});
@@ -762,7 +820,7 @@
     const activeSession = auth;
     let items = [];
     try {
-      const data = await api('/api/me/memberships');
+      const data = await api('/api/me/memberships?include_inactive=true');
       items = (data.items || []).filter(item => item.active !== false && item.role === 'owner');
     } catch (_) {
       if (auth === activeSession) $('store-picker').hidden = true;
@@ -808,7 +866,7 @@
   }
 
   function showView() {
-    if (!auth || $('owner').hidden) return;
+    if (!auth || $('owner').hidden || archiveMode) return;
     const current = viewFromHash();
     const search = new URLSearchParams(location.hash.split('?')[1]);
     setMenu(false);
@@ -982,8 +1040,13 @@
       edit.addEventListener('click', () => editProduct(product));
       title.append(name, edit);
       const detail = document.createElement('small');
-      detail.textContent = money(product.priceCents) + ' / ' + product.unit + ' · ' +
-        (product.unlimitedStock ? 'Existencia ilimitada' : quantity.format(product.stockMilli / 1000) + ' disponibles');
+      const kind = {producto: 'Producto', servicio: 'Servicio', platillo: 'Platillo'}[product.kind];
+      const stock = product.unlimitedStock ? 'Sin seguimiento de existencias' :
+        quantity.format(product.stockMilli / 1000) + ' disponibles · mínimo ' + quantity.format(product.lowStockMilli / 1000);
+      detail.textContent = [
+        kind, product.category, money(product.priceCents) + ' / ' + product.unit, stock,
+        product.durationMinutes ? product.durationMinutes + ' min' : '',
+      ].filter(Boolean).join(' · ');
       row.append(title, detail);
       list.append(row);
     }
@@ -991,12 +1054,21 @@
       (q ? 'No encontramos productos con esa búsqueda.' : 'Todavía no hay productos.'));
   }
 
+  function configureStockFields() {
+    const supportsStock = $('product-kind').value === 'producto';
+    const tracked = supportsStock && $('product-tracked').checked;
+    $('track-stock').hidden = !supportsStock;
+    $('initial-stock').hidden = !tracked || Boolean(editingProduct);
+    $('product-stock').required = tracked && !editingProduct;
+    $('minimum-stock').hidden = !tracked;
+    $('product-minimum').required = tracked;
+  }
+
   function resetProductForm() {
     editingProduct = null;
     $('product-form').reset();
-    $('product-title').textContent = 'Agregar un producto';
-    $('initial-stock').hidden = false;
-    $('product-stock').required = true;
+    $('product-title').textContent = 'Agregar un artículo';
+    configureStockFields();
     $('cancel-product-edit').hidden = true;
     status('product-status', '');
   }
@@ -1004,12 +1076,16 @@
   function editProduct(product) {
     if ($('save-product').disabled) return;
     editingProduct = product.id;
-    $('product-title').textContent = 'Editar producto';
+    $('product-title').textContent = 'Editar artículo';
     $('product-name').value = product.name;
     $('product-unit').value = product.unit;
     $('product-price').value = (product.priceCents / 100).toFixed(2);
-    $('initial-stock').hidden = true;
-    $('product-stock').required = false;
+    $('product-kind').value = product.kind;
+    $('product-category').value = product.category || '';
+    $('product-duration').value = product.durationMinutes ?? '';
+    $('product-tracked').checked = !product.unlimitedStock;
+    $('product-minimum').value = String(product.lowStockMilli / 1000);
+    configureStockFields();
     $('cancel-product-edit').hidden = false;
     status('product-status', '');
     $('product-name').focus();
@@ -1195,17 +1271,23 @@
     const name = $('product-name').value.trim();
     const unit = $('product-unit').value.trim();
     const priceCents = scaledInput('product-price', 2);
-    const stockMilli = scaledInput('product-stock', 3);
+    const kind = $('product-kind').value;
+    const tracked = kind === 'producto' && $('product-tracked').checked;
+    const stockMilli = tracked && !productId ? scaledInput('product-stock', 3) : 0;
+    const lowStockMilli = tracked ? scaledInput('product-minimum', 3) : null;
     if (!name || !unit || priceCents === null || priceCents > 2147483647 ||
-      (!productId && (stockMilli === null || stockMilli > 2147483647))) {
-      status('product-status', 'Revisa el nombre, la unidad, el precio y la existencia inicial.', true);
+      stockMilli === null || stockMilli > 2147483647 ||
+      (tracked && (lowStockMilli === null || lowStockMilli > 2147483647))) {
+      status('product-status', 'Revisa el nombre, la unidad, el precio y las cantidades de inventario.', true);
       return;
     }
     $('save-product').disabled = true;
     $('cancel-product-edit').disabled = true;
     status('product-status', 'Guardando el producto…');
     try {
-      const body = { name, unit, priceCents };
+      const body = {name, unit, priceCents, kind: kind || null, unlimitedStock: !tracked,
+        category: $('product-category').value, durationMinutes: $('product-duration').valueAsNumber || null};
+      if (tracked) body.lowStockMilli = lowStockMilli;
       if (!productId) body.stockMilli = stockMilli;
       const product = await api(productId ? '/api/catalog/' + encodeURIComponent(productId) : '/api/catalog', {
         method: productId ? 'PATCH' : 'POST', body,
@@ -1215,7 +1297,7 @@
         .sort((a, b) => a.name.localeCompare(b.name, 'es-MX'));
       resetProductForm();
       renderCatalog();
-      status('product-status', productId ? 'Cambios guardados.' : 'Producto guardado.');
+      status('product-status', productId ? 'Cambios guardados.' : 'Artículo guardado.');
     } catch (error) {
       if (auth !== identity) return;
       if (error.status === 401 || error.status === 403) {
@@ -1228,6 +1310,11 @@
       $('cancel-product-edit').disabled = false;
     }
   });
+  $('product-kind').addEventListener('change', () => {
+    $('product-tracked').checked = $('product-kind').value === 'producto';
+    configureStockFields();
+  });
+  $('product-tracked').addEventListener('change', configureStockFields);
 
   if (auth?.csrf) {
     status('login-status', 'Revisando tu sesión…');

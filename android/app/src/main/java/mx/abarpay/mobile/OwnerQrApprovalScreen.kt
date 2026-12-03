@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
@@ -46,6 +47,7 @@ fun OwnerQrApprovalScreen(
     onClose: () -> Unit,
     startInCash: Boolean = false,
     startInInventory: Boolean = false,
+    startInFiado: Boolean = false,
     employeeInvitation: String? = null,
     onEmployeeJoined: () -> Unit = {},
 ) {
@@ -85,6 +87,10 @@ fun OwnerQrApprovalScreen(
     var rawQr by rememberSaveable { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var privateCode by remember { mutableStateOf("") }
+    var enrollmentRecovery by remember { mutableStateOf("") }
+    var recoveryProof by remember { mutableStateOf("") }
+    var transferRequest by rememberSaveable { mutableStateOf("") }
+    var assistedTransfer by rememberSaveable { mutableStateOf(false) }
     var privateEnrollment by remember { mutableStateOf(false) }
     LaunchedEffect(ownerAuth, connected, employeeInvitation) {
         if (connected && employeeInvitation == null) {
@@ -133,7 +139,18 @@ fun OwnerQrApprovalScreen(
             stores.isEmpty() -> "signup"
             startInCash -> "cash"
             startInInventory -> "inventory"
+            startInFiado -> "fiado"
             else -> "scanReady"
+        }
+    }
+
+    suspend fun afterEnrollment() {
+        enrollmentRecovery = ownerAuth.takeEnrollmentRecoveryCode().orEmpty()
+        if (enrollmentRecovery.isNotEmpty() && employeeInvitation == null) {
+            step = "save-recovery"
+        } else {
+            enrollmentRecovery = ""
+            openStore()
         }
     }
 
@@ -175,6 +192,9 @@ fun OwnerQrApprovalScreen(
             "private" -> { privateCode = ""; step = "ready" }
             "phone" -> if (employeeInvitation != null) step = "invitation" else onClose()
             "confirm", "scanning" -> { rawQr = ""; step = "scanReady" }
+            "approve-transfer" -> { transferRequest = ""; step = "scanReady" }
+            "new-transfer", "pending-transfer" -> { recoveryProof = ""; step = "ready" }
+            "save-recovery" -> { enrollmentRecovery = ""; onClose() }
             else -> onClose()
         }
     }
@@ -193,7 +213,7 @@ fun OwnerQrApprovalScreen(
 
     // An activity recreation can restore the confirmation but not the cached membership.
     LaunchedEffect(step) {
-        if (step in setOf("confirm", "cash", "inventory") && stores.isEmpty()) {
+        if (step in setOf("confirm", "cash", "inventory", "fiado") && stores.isEmpty()) {
             runAction("Cargando tu tienda…") {
                 val api = ownerApi()
                 stores = withContext(Dispatchers.IO) { api.ownerStores() }
@@ -217,13 +237,22 @@ fun OwnerQrApprovalScreen(
     if (step == "inventory") {
         val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
         val actor = selected?.actorId
-        if (selected != null && actor != null) {
+        if (selected != null && actor != null && !selected.syncOnly) {
             LaunchedEffect(selected) {
                 ownerAuth.rememberInventoryActor(apiBaseUrl, actor)
                 cashStores.edit().putString("$apiBaseUrl:inventory:$actor:id", selected.tenantId)
                     .putString("$apiBaseUrl:inventory:$actor:name", selected.name).apply()
             }
             LinkedInventoryScreen(ownerAuth, apiBaseUrl, selected.tenantId, selected.name, actor, true, onClose)
+            return
+        }
+    }
+
+    if (step == "fiado") {
+        val selected = stores.singleOrNull() ?: stores.find { it.tenantId == selectedId }
+        val actor = selected?.actorId
+        if (selected != null && actor != null && !selected.syncOnly) {
+            LinkedFiadoScreen(employeeApi, apiBaseUrl, selected.tenantId, selected.name, actor, onClose)
             return
         }
     }
@@ -329,7 +358,7 @@ fun OwnerQrApprovalScreen(
                         runAction("Verificando tu celular…") {
                             ownerAuth.verifyEnrollment(challengeId, code)
                             code = ""
-                            openStore()
+                            afterEnrollment()
                         }
                     },
                     enabled = idle && code.length == 6,
@@ -356,7 +385,7 @@ fun OwnerQrApprovalScreen(
                         runAction("Vinculando celular…") {
                             ownerAuth.redeemPrivateEnrollment(privateCode)
                             privateCode = ""
-                            openStore()
+                            afterEnrollment()
                         }
                     },
                     enabled = idle && privateCode.length == 43,
@@ -396,6 +425,80 @@ fun OwnerQrApprovalScreen(
                 Text("Abre Abarpay en tu computadora y escanea el código que aparece ahí.")
                 Button(onClick = { error = ""; step = "scanning" },
                     modifier = Modifier.fillMaxWidth().testTag("owner-scan")) { Text("Escanear código QR") }
+                OutlinedButton(onClick = {
+                    error = ""
+                    transferRequest = ""
+                    selectedId = stores.singleOrNull()?.tenantId.orEmpty()
+                    step = "approve-transfer"
+                }, enabled = idle, modifier = Modifier.fillMaxWidth()) { Text("Cambiar mi celular") }
+            }
+            "save-recovery" -> {
+                Text("Guarda tu código de recuperación", style = MaterialTheme.typography.headlineSmall)
+                Text("Guárdalo fuera de este celular, por ejemplo en un gestor de contraseñas. Solo lo verás al vincularte. Si pierdes el celular, pégalo únicamente en la app Abarpay.")
+                SelectionContainer { Text(enrollmentRecovery) }
+                Button(onClick = {
+                    runAction("Abriendo tu negocio…") { openStore(); enrollmentRecovery = "" }
+                }, enabled = idle) { Text("Ya guardé el código") }
+            }
+            "new-transfer" -> {
+                Text("Vincular mi celular nuevo", style = MaterialTheme.typography.headlineSmall)
+                if (assistedTransfer) {
+                    Text("Pega el código que guardaste al vincular por primera vez. Abarpay revisará tu solicitud entre dos personas.")
+                    OutlinedTextField(value = recoveryProof, onValueChange = { recoveryProof = it.trim().take(43) },
+                        label = { Text("Código de recuperación") }, singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(), enabled = idle,
+                        modifier = Modifier.fillMaxWidth())
+                } else {
+                    Text("Ten a la mano el celular vinculado para aprobar el cambio.")
+                }
+                Button(onClick = {
+                    runAction("Iniciando la solicitud…") {
+                        transferRequest = ownerAuth.startTransfer(recoveryProof.takeIf { assistedTransfer })
+                        recoveryProof = ""
+                        step = "pending-transfer"
+                    }
+                }, enabled = idle && (!assistedTransfer || recoveryProof.length == 43)) { Text("Generar folio") }
+                if (ownerAuth.pendingTransfer() != null) {
+                    TextButton(onClick = { ownerAuth.clearPendingTransfer(); error = "" },
+                        enabled = idle) { Text("Descartar folio anterior") }
+                }
+            }
+            "pending-transfer" -> {
+                Text("Solicitud de cambio de celular", style = MaterialTheme.typography.headlineSmall)
+                Text(if (assistedTransfer) "Entrega solo este folio a Abarpay. Guarda tu código de recuperación en privado."
+                     else "En el celular anterior, entra a Consola, toca Cambiar mi celular y pega este folio.")
+                SelectionContainer { Text(transferRequest) }
+                Button(onClick = {
+                    runAction("Vinculando este celular…") {
+                        ownerAuth.redeemTransfer(transferRequest)
+                        transferRequest = ""
+                        openStore()
+                    }
+                }, enabled = idle) { Text("Ya aprobaron mi solicitud") }
+            }
+            "approve-transfer" -> {
+                Text("Aprueba el cambio de celular", style = MaterialTheme.typography.headlineSmall)
+                Text("Sincroniza las ventas pendientes antes de continuar. Pega el folio que ves en tu celular nuevo. Al vincularlo, perderás el acceso en este celular y se cerrarán tus sesiones web.")
+                OutlinedTextField(value = transferRequest, onValueChange = { transferRequest = it.trim().take(36) },
+                    label = { Text("Folio del celular nuevo") }, singleLine = true, enabled = idle,
+                    modifier = Modifier.fillMaxWidth())
+                if (stores.size > 1) stores.forEach { store ->
+                    OutlinedButton(onClick = { selectedId = store.tenantId }, enabled = idle) {
+                        Text(if (selectedId == store.tenantId) "Elegido: ${store.name}" else store.name)
+                    }
+                }
+                val validFolio = transferRequest.matches(Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"))
+                Button(onClick = {
+                    runAction("Aprobando el cambio…") {
+                        ownerAuth.approveTransfer(transferRequest, selectedId)
+                        transferRequest = ""
+                        step = "transfer-approved"
+                    }
+                }, enabled = idle && selectedId.isNotEmpty() && validFolio) { Text("Aprobar cambio") }
+            }
+            "transfer-approved" -> {
+                Text("Cambio aprobado", style = MaterialTheme.typography.headlineSmall)
+                Text("En el celular nuevo, toca Ya aprobaron mi solicitud para terminar el cambio.")
             }
             "confirm" -> {
                 val qr = remember(rawQr) { OwnerQrParser.parse(rawQr) }
@@ -429,12 +532,14 @@ fun OwnerQrApprovalScreen(
                 Text("Acceso aprobado", style = MaterialTheme.typography.headlineSmall)
                 Text("Continúa en tu computadora.")
             }
-            "cash", "inventory" -> {
-                Text(if (step == "inventory") "Elige la tienda para consultar Inventario." else "Elige la tienda donde vas a cobrar.", style = MaterialTheme.typography.headlineSmall)
+            "cash", "inventory", "fiado" -> {
+                val tool = if (step == "inventory") "Inventario" else "Fiado"
+                Text(if (step == "cash") "Elige la tienda donde vas a cobrar." else "Elige la tienda para abrir $tool.",
+                    style = MaterialTheme.typography.headlineSmall)
                 stores.forEach { store ->
-                    Button(onClick = { selectedId = store.tenantId }, enabled = step != "inventory" || store.actorId != null) { Text(store.name) }
+                    Button(onClick = { selectedId = store.tenantId }, enabled = step == "cash" || (!store.syncOnly && store.actorId != null)) { Text(store.name) }
                 }
-                if (step == "inventory" && stores.isNotEmpty() && stores.none { it.actorId != null }) Text("Inventario no está disponible en este servidor.")
+                if (step != "cash" && stores.isNotEmpty() && stores.none { !it.syncOnly && it.actorId != null }) Text("$tool no está disponible en este servidor.")
                 if (stores.isEmpty() && idle) {
                     OutlinedButton(onClick = { runAction("Cargando tu tienda…") { openStore() } }) {
                         Text("Volver a cargar")
@@ -445,6 +550,22 @@ fun OwnerQrApprovalScreen(
                 Text("Entra a tu tienda", style = MaterialTheme.typography.headlineSmall)
                 Button(onClick = { runAction("Abriendo tu tienda…") { openStore() } }, enabled = idle,
                     modifier = Modifier.fillMaxWidth().testTag("owner-start")) { Text("Entrar a mi tienda") }
+                if (employeeInvitation == null && connected) {
+                    OutlinedButton(onClick = {
+                        error = ""; assistedTransfer = false; step = "new-transfer"
+                    }, enabled = idle) { Text("Tengo un celular nuevo") }
+                    OutlinedButton(onClick = {
+                        error = ""; assistedTransfer = true; step = "new-transfer"
+                    }, enabled = idle) { Text("Perdí mi celular") }
+                    ownerAuth.pendingTransfer()?.let { pending ->
+                        TextButton(onClick = {
+                            transferRequest = pending
+                            assistedTransfer = ownerAuth.pendingTransferIsAssisted()
+                            error = ""
+                            step = "pending-transfer"
+                        }, enabled = idle) { Text("Continuar cambio de celular") }
+                    }
+                }
                 if (startInCash && cachedStore != null) {
                     OutlinedButton(onClick = {
                         stores = listOf(cachedStore)

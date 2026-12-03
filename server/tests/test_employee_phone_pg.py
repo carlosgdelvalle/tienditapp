@@ -102,7 +102,8 @@ def runtime(tmp_path_factory):
         _provision_service_role(cluster["superuser_dsn"])
         inbox: list[tuple[str, str]] = []
         app = create_production_app(
-            env={**_prod_env(cluster["service_dsn"]), "SECURE_COOKIES": "false"},
+            env={**_prod_env(cluster["service_dsn"]), "SECURE_COOKIES": "false",
+                 "ABARPAY_INVENTORY_V2": "1", "ABARPAY_INVENTORY_RECEIVING": "1"},
             phone_settings=PhoneSettings(
                 secrets.token_bytes(32),
                 lambda number, code: inbox.append((number, code)),
@@ -694,3 +695,370 @@ def test_live_employee_grants_cash_inventory_fiado_and_revocation(runtime: Runti
     assert _employee_fiado(
         employee_client, employee, owner_a.tenant_id
     ).status_code == 403
+
+
+def test_fiado_partial_cash_retry_and_transfer_settlement_in_two_businesses(runtime: Runtime):
+    from concurrent.futures import ThreadPoolExecutor
+
+    owners = [_signup_owner(runtime, store_name=f"{label} SIMULADO") for label in ("Fiado Norte", "Fiado Sur")]
+    customers = [_create_customer(owner, "Cliente SIMULADO") for owner in owners]
+    employee = _enroll_phone(runtime)
+    invitation = _create_invite(owners[0], employee.phone, can_sell=True, can_fiado=True, can_inventory=False)
+    assert _accept_invite(runtime.client, invitation["token"], employee, name="Cajero SIMULADO").status_code == 200
+    actors = [employee, owners[1].identity]
+    shared_cash_key = str(uuid.uuid4())
+
+    def write(path, payload, identity, key=None):
+        return runtime.client.post(path, json=payload, headers={
+            **identity.auth, "Idempotency-Key": key or str(uuid.uuid4()),
+        })
+
+    for index, (owner, customer, actor) in enumerate(zip(owners, customers, actors, strict=True)):
+        customer_id = customer["id"]
+        tenant = owner.tenant_id
+        directory = f"/api/mobile/{tenant}/fiado/customers"
+        detail = f"{directory}/{customer_id}"
+        entries = f"{detail}/entries"
+        till = f"/api/mobile/{tenant}/till"
+        web_detail = f"/api/owner/fiado/customers/{customer_id}"
+        cash_cents = (index + 1) * 2500
+        charge = {"kind": "charge", "amountCents": 10000, "note": "Venta fiada SIMULADA"}
+        cash = {"kind": "payment", "amountCents": cash_cents, "paymentMethod": "cash", "note": "Abono SIMULADO"}
+        assert runtime.client.get(directory, headers=actor.auth).json()["items"] == [
+            {"id": customer_id, "name": "Cliente SIMULADO"},
+        ]
+        other_customer = customers[1 - index]["id"]
+        assert write(f"{directory}/{other_customer}/entries", cash, actor).status_code == 404
+        other_tenant = owners[1 - index].tenant_id
+        assert write(f"/api/mobile/{other_tenant}/fiado/customers/{other_customer}/entries", cash, actor).status_code in {403, 404}
+        assert owner.client.get(directory).status_code in {401, 403}
+        assert write(entries, charge, actor).status_code == 200
+        assert write(entries, {**cash, "paymentMethod": None}, actor).status_code == 422
+
+        rejected = write(entries, cash, actor, shared_cash_key)
+        assert rejected.status_code == 409
+        assert runtime.client.get(detail, headers=actor.auth).json()["balanceCents"] == 10000
+
+        opened = write(f"{till}/open", {"openingFloatCents": 1000}, actor)
+        assert opened.status_code == 200, opened.text
+        shift_id = opened.json()["shift"]["id"]
+
+        # Either response may be lost. Simultaneous retries must return one entry.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            replies = list(executor.map(lambda _: write(entries, cash, actor, shared_cash_key), range(2)))
+        assert [reply.status_code for reply in replies] == [200, 200]
+        payment = replies[0].json()
+        assert replies[1].json() == payment
+        assert write(entries, {**cash, "paymentMethod": "transfer"}, actor, shared_cash_key).status_code == 409
+
+        settlement_key = str(uuid.uuid4())
+        settlement = {**cash, "amountCents": 10000 - cash_cents, "paymentMethod": "transfer", "settleBalance": True}
+        stale = write(entries, {**settlement, "amountCents": 10000 - cash_cents - 1}, actor)
+        assert stale.status_code == 409
+        settled = write(entries, settlement, actor, settlement_key)
+        assert settled.status_code == 200, settled.text
+        assert write(entries, settlement, actor, settlement_key).json() == settled.json()
+
+        counted = write(f"{till}/shifts/{shift_id}/count", {"countedCents": 1000 + cash_cents}, actor)
+        assert counted.status_code == 200, counted.text
+        assert write(entries, cash, actor, shared_cash_key).json() == payment
+        assert write(f"{till}/shifts/{shift_id}/deliver", {}, actor).status_code == 200
+        history = owner.client.get(web_detail).json()
+        assert history["balanceCents"] == 0
+        assert [(item["kind"], item["paymentMethod"], item["amountCents"]) for item in history["items"]] == [
+            ("payment", "transfer", 10000 - cash_cents), ("payment", "cash", cash_cents), ("charge", None, 10000),
+        ]
+        summary = owner.client.get("/api/owner/till").json()["items"]
+        shift = next(item for item in summary if item["id"] == shift_id)
+        assert shift["expectedCents"] == 1000 + cash_cents
+        assert shift["varianceCents"] == 0
+        result = owner.client.get(f"/api/owner/till/shifts/{shift_id}/movements").json()
+        assert [(move["kind"], move["tender"], move["amountCents"], move["fiadoEntryId"]) for move in result["items"]] == [
+            ("in", "cash", cash_cents, payment["id"]),
+        ]
+        wrong_owner = owners[1 - index]
+        assert wrong_owner.client.get(f"/api/owner/till/shifts/{shift_id}/movements").status_code == 404
+
+
+def test_fiado_credit_due_dates_owner_approval_and_gratis_export_in_two_businesses(runtime: Runtime):
+    import csv
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta
+    from io import StringIO
+    from zoneinfo import ZoneInfo
+
+    owners = [_signup_owner(runtime, store_name=f"Crédito {label} SIMULADO") for label in ("Norte", "Sur")]
+    customers = [_create_customer(owner, f"Persona {index} SIMULADA") for index, owner in enumerate(owners)]
+    employee = _enroll_phone(runtime)
+    for owner in owners:
+        invitation = _create_invite(owner, employee.phone, can_sell=False, can_fiado=True, can_inventory=False)
+        assert _accept_invite(runtime.client, invitation["token"], employee, name="Operador SIMULADO").status_code == 200
+
+    shared_request_key = str(uuid.uuid4())
+    for index, (owner, customer, zone_name) in enumerate(zip(
+        owners, customers, ("America/Tijuana", "America/Mexico_City"), strict=True,
+    )):
+        tenant_id, customer_id = owner.tenant_id, customer["id"]
+        my_path = f"/api/owner/fiado/customers/{customer_id}"
+        mobile = f"/api/mobile/{tenant_id}/fiado/customers/{customer_id}"
+        other_customer = customers[1 - index]["id"]
+        headers = _owner_headers(owner)
+        zone = ZoneInfo(zone_name)
+        today = datetime.now(zone).date()
+        due_days = index * 4
+        limit = 5000 + 1000 * index
+
+        with psycopg.connect(runtime.admin_dsn) as conn:
+            conn.execute("UPDATE tenants SET timezone=%s WHERE id=%s", (zone_name, tenant_id))
+
+        def send(path, data, key=None):
+            return runtime.client.post(path, headers={**employee.auth, "Idempotency-Key": key or str(uuid.uuid4())}, json=data)
+
+        terms = {"creditLimitCents": limit, "dueDays": due_days}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=terms).json() == terms
+        assert owner.client.patch(f"/api/owner/fiado/customers/{other_customer}/credit-terms",
+                                  headers=headers, json=terms).status_code == 404
+        assert runtime.client.patch(my_path + "/credit-terms", headers=employee.auth, json=terms).status_code in {401, 403}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers,
+                                  json={**terms, "dueDays": -1}).status_code == 422
+        assert owner.client.patch(my_path + "/contact", headers=headers,
+                                  json={"phone": "5512345678", "remindersConsent": True}).status_code == 200
+
+        charge = {"kind": "charge", "amountCents": 4000, "note": "Concepto privado SIMULADO"}
+        first_key = str(uuid.uuid4())
+        response = send(mobile + "/entries", charge, first_key)
+        assert response.status_code == 200, response.text
+        first = response.json()["id"]
+        historical_date = (today + timedelta(days=due_days)).isoformat()
+        initial = owner.client.get(my_path).json()
+        assert initial["items"][0]["dueDate"] == historical_date
+        assert initial["creditLimitCents"] == limit
+
+        changed_terms = {**terms, "dueDays": 12}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=changed_terms).status_code == 200
+        assert send(mobile + "/entries", charge, first_key).json() == {"id": first}
+        assert owner.client.get(my_path).json()["items"][0]["dueDate"] == historical_date
+
+        override_date = (today + timedelta(days=8)).isoformat()
+        above_limit = {**charge, "dueDate": override_date, "amountCents": 3500}
+        assert send(mobile + "/entries", above_limit).status_code == 409
+        assert send(mobile + "/entries", {**charge, "dueDate": (today - timedelta(days=1)).isoformat(),
+                                          "amountCents": 500}).status_code == 422
+        assert send(mobile + "/override-requests", {**above_limit, "amountCents": 500}).status_code == 409
+        result = send(mobile + "/override-requests", above_limit, shared_request_key)
+        assert result.status_code == 200, result.text
+        draft_id = result.json()["id"]
+        assert send(mobile + "/override-requests", above_limit, shared_request_key).json() == result.json()
+        assert send(mobile + "/override-requests", {**above_limit, "dueDate": historical_date}, shared_request_key).status_code == 409
+        assert send(f"/api/mobile/{tenant_id}/fiado/customers/{other_customer}/override-requests", above_limit).status_code == 404
+
+        pending = owner.client.get(my_path).json()
+        assert pending["balanceCents"] == 4000
+        assert len(pending["overrideRequests"]) == 1
+        assert pending["overrideRequests"][0]["id"] == draft_id
+        assert pending["overrideRequests"][0]["requester"] == "Operador SIMULADO"
+        assert pending["overrideRequests"][0]["dueDate"] == override_date
+        assert owner.client.get("/api/owner/fiado/portfolio?pending_override=true").json()["items"][0]["pendingOverrides"] == 1
+
+        approval = my_path + f"/override-requests/{draft_id}/approve"
+        reason = "Excepción autorizada SIMULADA"
+        assert send(approval, {"reason": reason}).status_code in {401, 403}
+        assert owner.client.post(approval, headers=headers, json={"reason": "  "}).status_code == 422
+        assert owners[1 - index].client.post(approval, headers=_owner_headers(owners[1 - index]),
+                                            json={"reason": reason}).status_code == 404
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            approvals = list(executor.map(lambda _: owner.client.post(approval, headers=headers, json={"reason": reason}), range(2)))
+        assert [item.status_code for item in approvals] == [200, 200]
+        assert all(item.json() == {"id": draft_id} for item in approvals)
+        assert owner.client.post(approval, headers=headers, json={"reason": "Otro motivo"}).status_code == 409
+
+        direct = {**above_limit, "amountCents": 500, "reason": "Excepción directa SIMULADA"}
+        direct_key = str(uuid.uuid4())
+        direct_response = owner.client.post(my_path + "/overrides", headers={**headers, "Idempotency-Key": direct_key}, json=direct)
+        assert direct_response.status_code == 200, direct_response.text
+        assert owner.client.post(my_path + "/overrides", headers={**headers, "Idempotency-Key": direct_key},
+                                 json=direct).json() == direct_response.json()
+
+        assert send(mobile + "/entries", {"kind": "payment", "paymentMethod": "transfer",
+                                         "amountCents": 8000, "note": "Liquidado", "settleBalance": True}).status_code == 200
+        detail = owner.client.get(my_path).json()
+        assert detail["balanceCents"] == 0
+        assert not detail["overrideRequests"]
+        applied = next(row for row in detail["items"] if row["id"] == draft_id)
+        assert (applied["overrideReason"], applied["dueDate"], applied["approvedBy"]) == (
+            reason, override_date, "Dueño " + owner.tenant_name,
+        )
+        with psycopg.connect(runtime.admin_dsn) as conn:
+            assert conn.execute("""SELECT e.employee_id = d.employee_id, e.override_by = %s
+                FROM fiado_entries e JOIN fiado_drafts d ON (e.tenant_id,e.override_request_id) = (d.tenant_id,d.id)
+                WHERE e.id=%s""", (owner.user_id, draft_id)).fetchone() == (True, True)
+
+        export = owner.client.get("/api/owner/fiado/export")
+        assert export.status_code == 200
+        assert export.headers["cache-control"] == "no-store"
+        assert "fiado.csv" in export.headers["content-disposition"]
+        rows = list(csv.DictReader(StringIO(export.text.lstrip("\ufeff"))))
+        assert len(rows) == 4 and {row["Cliente ID"] for row in rows} == {customer_id}
+        assert [row["Autorización"] for row in rows] == ["", "Sí", "Sí", ""]
+        assert [row["Vencimiento"] for row in rows] == [historical_date, override_date, override_date, ""]
+        signed_sum = sum(int(row["Centavos MXN"]) * (1 if row["Tipo"] == "charge" else -1) for row in rows)
+        assert signed_sum == detail["balanceCents"]
+        assert "5512345678" not in export.text and "Concepto privado" not in export.text and "Persona" not in export.text
+        reset = {"creditLimitCents": None, "dueDays": None}
+        assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=reset).json() == reset
+        assert owner.client.get(my_path).json()["items"] == detail["items"]
+        assert runtime.client.get("/api/owner/fiado/export", headers=employee.auth).status_code in {401, 403}
+
+
+def test_purchase_supplier_invoice_and_partial_deliveries_in_two_businesses(runtime: Runtime):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date
+
+    root = "/api/owner/purchases"
+    owners = [_signup_owner(runtime, store_name=f"Compras {label} SIMULADO") for label in ("Norte", "Sur")]
+    products = [_create_product(owner, "Cuaderno SIMULADO")["id"] for owner in owners]
+    employee = _enroll_phone(runtime)
+
+    def post(client, path, body, auth, key=None):
+        return client.post(path, json=body, headers={**auth, "Idempotency-Key": key or str(uuid.uuid4())})
+
+    supplier_body = {"name": "Distribuidor SIMULADO", "contact": "Contacto de prueba"}
+    shared_key = str(uuid.uuid4())
+    suppliers = []
+    orders = []
+    for owner, product in zip(owners, products, strict=True):
+        invitation = _create_invite(owner, employee.phone, can_inventory=True, can_sell=False, can_fiado=False)
+        assert _accept_invite(runtime.client, invitation["token"], employee, name="Receptor SIMULADO").status_code == 200
+        auth = _owner_headers(owner)
+        supplier = post(owner.client, root + "/suppliers", supplier_body, auth, shared_key)
+        assert supplier.status_code == 201, supplier.text
+        assert post(owner.client, root + "/suppliers", supplier_body, auth, shared_key).json() == supplier.json()
+        assert post(owner.client, root + "/suppliers", {**supplier_body, "name": " distribuidor simulado "},
+                    auth).status_code == 409
+        supplier_id = supplier.json()["id"]
+        suppliers.append(supplier_id)
+        purchase = {"supplierId": supplier_id, "lines": [
+            {"productId": product, "quantityMilli": 12000, "unitCostCents": 300},
+        ]}
+        order = post(owner.client, root + "/orders", purchase, auth)
+        assert order.status_code == 201, order.text
+        orders.append(order.json()["id"])
+        assert post(owner.client, root + "/orders", purchase, auth).status_code == 201
+        assert len(owner.client.get(root + "/suppliers").json()["items"]) == 1
+        renamed = {"name": "Distribuidor actualizado SIMULADO", "contact": "Otro contacto", "active": False}
+        edited = owner.client.patch(root + "/suppliers/" + supplier_id, json=renamed, headers=auth)
+        assert edited.status_code == 200, edited.text
+        assert post(owner.client, root + "/orders", purchase, auth).status_code == 409
+        assert owner.client.get(root + "/orders/" + orders[-1]).json()["supplier"] == supplier_body["name"]
+
+    receipts = []
+    for index, (owner, order, product) in enumerate(zip(owners, orders, products, strict=True)):
+        mobile = f"/api/mobile/{owner.tenant_id}/inventory/v2"
+        auth = _owner_headers(owner)
+        resource = root + "/orders/" + order
+        assert post(owner.client, root + "/orders", {"supplierId": suppliers[1-index], "lines": [
+            {"productId": product, "quantityMilli": 1000},
+        ]}, auth).status_code == 404
+        assert owner.client.patch(root + "/suppliers/" + suppliers[1-index], json=supplier_body, headers=auth).status_code == 404
+        assert post(owner.client, resource + "/issue", {}, auth).status_code == 200
+        batch = []
+        for number, qty, damage, state in ((1, 8000, 1000, "partial"), (2, 5000, 0, "received")):
+            delivery = {"shipmentRef": f"Entrega {number} SIMULADO", "lines": [
+                {"productId": product, "quantityMilli": qty, "damagedMilli": damage},
+            ]}
+            key = str(uuid.uuid4())
+            intake = post(runtime.client, mobile + f"/orders/{order}/receipts", delivery, employee.auth, key)
+            assert intake.status_code == 201, intake.text
+            assert post(runtime.client, mobile + f"/orders/{order}/receipts", delivery, employee.auth, key).json() == intake.json()
+            receipt = intake.json()["id"]
+            batch.append(receipt)
+            invoice = {"reference": "Factura SIMULADA", "invoiceDate": date.today().isoformat(),
+                       "receiptIds": [receipt], "subtotalCents": (qty - damage) * 300 // 1000,
+                       "lines": [{"productId": product, "quantityMilli": qty - damage, "unitCostCents": 300}]}
+            assert post(owner.client, resource + "/invoices", invoice, auth).status_code == 409
+            assert post(runtime.client, resource + "/invoices", invoice, employee.auth).status_code in {401, 403}
+            approved = post(owner.client, root + f"/receipts/{receipt}/approve", {}, auth)
+            assert approved.status_code == 200 and approved.json()["orderStatus"] == state
+
+            if index == 0:
+                invoice["reference"] += f" {number}"
+                if number == 1:
+                    billed_damage = {**invoice, "subtotalCents": 2400, "lines": [
+                        {**invoice["lines"][0], "quantityMilli": 8000},
+                    ]}
+                    assert post(owner.client, resource + "/invoices", billed_damage, auth).status_code == 409
+                    wrong_price = {**invoice, "subtotalCents": 2170, "lines": [
+                        {**invoice["lines"][0], "unitCostCents": 310},
+                    ]}
+                    assert post(owner.client, resource + "/invoices", wrong_price, auth).status_code == 409
+                    assert post(owner.client, resource + "/invoices", {**invoice, "subtotalCents": 2101}, auth).status_code == 422
+                    assert owner.client.get(resource).json()["items"][0]["pendingMilli"] == 5000
+                key = str(uuid.uuid4())
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    matches = list(executor.map(lambda _: post(owner.client, resource + "/invoices", invoice, auth, key), range(2)))
+                assert [match.status_code for match in matches] == [201, 201]
+                assert matches[0].json() == matches[1].json()
+                assert matches[0].json()["match"] == "matched"
+                assert post(owner.client, resource + "/invoices", invoice, auth).status_code == 409
+            else:
+                if number == 2:
+                    assert post(owner.client, resource + "/invoices", {**invoice, "receiptIds": [receipts[0][0]]},
+                                auth).status_code == 404
+                    grouped = {**invoice, "reference": "Factura SIMULADA 1", "receiptIds": batch, "subtotalCents": 3600,
+                               "lines": [{"productId": product, "quantityMilli": 12000, "unitCostCents": 300}]}
+                    result = post(owner.client, resource + "/invoices", grouped, auth)
+                    assert result.status_code == 201 and result.json()["match"] == "matched", result.text
+        receipts.append(batch)
+        detail = owner.client.get(resource).json()
+        assert detail["status"] == "received"
+        assert len(detail["invoices"]) == (2 if index == 0 else 1)
+        assert sum(invoice["subtotalCents"] for invoice in detail["invoices"]) == 3600
+        assert sum(line["quantityMilli"] for invoice in detail["invoices"] for line in invoice["lines"]) == 12000
+        employee_view = runtime.client.get(mobile + "/orders/" + order, headers=employee.auth).json()
+        assert "invoices" not in employee_view and "supplierId" not in employee_view
+        assert "unitCostCents" not in employee_view["items"][0]
+        assert owners[1-index].client.get(resource).status_code == 404
+        with psycopg.connect(runtime.admin_dsn) as conn:
+            assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (17000,)
+            assert conn.execute("SELECT delta_milli FROM inventory_movements WHERE receipt_id=ANY(%s::uuid[]) ORDER BY delta_milli",
+                                (batch,)).fetchall() == [(5000,), (7000,)]
+
+
+def test_purchase_invoice_without_legacy_order_price_and_fractional_quantity(runtime: Runtime):
+    owner = _signup_owner(runtime, store_name="Compra histórica SIMULADA")
+    auth = _owner_headers(owner)
+    piece = _create_product(owner, "Empaque SIMULADO")["id"]
+    measured = owner.client.post("/api/catalog", headers=auth, json={
+        "name": "Grano SIMULADO", "unit": "kg", "priceCents": 1000, "stockMilli": 5000,
+    }).json()["id"]
+    root = "/api/owner/purchases"
+
+    def send(path, body):
+        return owner.client.post(path, headers={**auth, "Idempotency-Key": str(uuid.uuid4())}, json=body)
+
+    order = send(root + "/orders", {"supplier": "Proveedor histórico SIMULADO", "lines": [
+        {"productId": piece, "quantityMilli": 1000},
+        {"productId": measured, "quantityMilli": 1005, "unitCostCents": 199},
+    ]})
+    assert order.status_code == 201, order.text
+    resource = root + "/orders/" + order.json()["id"]
+    assert send(resource + "/issue", {}).status_code == 200
+    delivery = send(resource + "/receipts", {"shipmentRef": "Legada SIMULADA", "lines": [
+        {"productId": piece, "quantityMilli": 1000}, {"productId": measured, "quantityMilli": 1005},
+    ]})
+    assert delivery.status_code == 201, delivery.text
+    receipt = delivery.json()["id"]
+    assert send(root + "/receipts/" + receipt + "/approve", {}).status_code == 200
+
+    body = {"reference": "Factura histórica SIMULADA", "invoiceDate": "2026-12-02",
+            "receiptIds": [receipt], "subtotalCents": 250, "lines": [
+                {"productId": piece, "quantityMilli": 1000, "unitCostCents": 50},
+                {"productId": measured, "quantityMilli": 1005, "unitCostCents": 199},
+            ]}
+    billed = send(resource + "/invoices", body)
+    assert billed.status_code == 201 and billed.json()["match"] == "quantity_only", billed.text
+    detail = owner.client.get(resource).json()
+    assert detail["supplier"] == "Proveedor histórico SIMULADO" and detail["supplierId"] is None
+    invoice, = detail["invoices"]
+    assert invoice["subtotalCents"] == 250
+    assert {line["productId"]: line["orderedUnitCostCents"] for line in invoice["lines"]} == {piece: None, measured: 199}

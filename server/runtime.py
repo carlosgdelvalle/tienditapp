@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 015_console_followup.sql,
+runtime concern: apply migrations/001_schema.sql through 025_task_completion.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -39,6 +39,7 @@ from pydantic import BaseModel
 
 from .auth import AuthConfig, TokenValidator, ValidatedToken
 from .business_pg import register as register_business_routes
+from .till_pg import router as till_router
 from .auth_routes import (
     IdentityContext,
     register as register_auth_routes,
@@ -49,7 +50,7 @@ from .config import Settings
 from .pey import PeyClient
 from .private_employee_pg import enrollment_page, router as private_employee_router
 from .db_pg import SERVICE_ROLE, create_pool
-from .employee_operations_pg import router as employee_operations_router
+from .employee_operations_pg import mobile_fiado_router, router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
 from .mobile_inventory_pg import router as mobile_inventory_router
 from .mobile_receiving_pg import console_router as browser_receiving_router, router as mobile_receiving_router
@@ -75,7 +76,7 @@ _TENANT_ISOLATION_TABLES = (
     "fiado_drafts", "expenses", "day_tasks", "bank_accounts",
     "purchase_orders", "receipts", "till_shifts", "outbox_devices",
     "outbox_applied", "cash_offline_leases", "webhook_events", "barcodes", "store_settings",
-    "support_tickets",
+    "support_tickets", "till_movements", "till_intents",
 )
 
 
@@ -405,9 +406,14 @@ def create_production_app(
     inventory_enabled = _env_bool(inventory_env, "ABARPAY_INVENTORY_V2", False)
     receiving_enabled = inventory_enabled and _env_bool(inventory_env, "ABARPAY_INVENTORY_RECEIVING", False)
     inventory_tables = ("inventory_intents", "inventory_cases") if inventory_enabled else ()
-    receiving_tables = ("purchase_order_lines", "receipt_lines") if receiving_enabled else ()
+    receiving_tables = (
+        "purchase_order_lines", "receipt_lines", "purchase_suppliers", "purchase_invoices",
+        "purchase_invoice_receipts", "purchase_invoice_lines",
+    ) if receiving_enabled else ()
     try:
         _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders",))
+        if receiving_enabled:
+            verify_conn.execute("SELECT damaged_milli FROM receipt_lines LIMIT 0")
         if codi_tenant or parsed_codi:
             verify_conn.execute(
                 "SELECT pey_bank_account_id, pey_qr_image, pey_intent, pey_last_checked_at, pey_configuration_id FROM sales LIMIT 0"
@@ -418,6 +424,14 @@ def create_production_app(
             raise RuntimeError("apply 004_owner_phone.sql before enabling owner phone sign-in")
         if not verify_conn.execute("SELECT to_regclass('owner_auth.management_audit')").fetchone()[0]:
             raise RuntimeError("apply 014_console_operations.sql before enabling the console")
+        if not verify_conn.execute(
+            "SELECT to_regprocedure('owner_auth.change_tenant_status(uuid,text,uuid,text,text,text)')"
+        ).fetchone()[0]:
+            raise RuntimeError("apply 024_management_lifecycle.sql before enabling Management")
+        if not verify_conn.execute(
+            "SELECT to_regprocedure('public.lock_task_employee(uuid,uuid)')"
+        ).fetchone()[0]:
+            raise RuntimeError("apply 025_task_completion.sql before enabling employee task completion")
         if private_enrollment and not all(verify_conn.execute(
             """SELECT to_regclass('owner_auth.private_enrollments'),
                       to_regclass('owner_auth.employee_enrollments')"""
@@ -502,13 +516,16 @@ def create_production_app(
             store=identity_store,
             validator=token_validator,
             auth_config=config,
+            owner_archive=True,
         )
         if phone_settings:
             register_phone(app, PhoneAuth(pool, phone_settings))
         register_business_routes(app, pool)
+        app.include_router(till_router)
         app.include_router(owner_operations_router)
         app.include_router(codi_router)
         app.include_router(employee_operations_router)
+        app.include_router(mobile_fiado_router)
         app.include_router(private_employee_router)
         app.get("/unirse", include_in_schema=False)(enrollment_page)
         app.include_router(mobile_inventory_router)

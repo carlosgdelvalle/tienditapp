@@ -246,6 +246,20 @@ def require_session(
     )
 
 
+def require_export_owner(request: Request, service: IdentityService = Depends(_service)) -> SessionContext:
+    session, from_cookie = _verified_request_session(request, service)
+    if session.tenant_id is None:
+        raise HTTPException(400, "No has seleccionado una tienda")
+    try:
+        membership = service.select_tenant(session.user_id, session.tenant_id, access="owner_archive")
+    except IdentityError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    if membership.role != "owner":
+        raise HTTPException(403, "Solo el dueño puede hacer esto")
+    return SessionContext(user_id=session.user_id, tenant_id=session.tenant_id, role=membership.role,
+                          session=session, from_cookie=from_cookie)
+
+
 def require_logout_session(
     request: Request,
     csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
@@ -396,25 +410,26 @@ def approve_challenge(
     service: IdentityService = Depends(_service),
 ):
     try:
-        device_id = body.deviceId
-        if isinstance(ctx.token, MobileIdentity) and device_id != ctx.token.device_id:
-            raise IdentityError("Este dispositivo no está vinculado", status_code=403)
-        if device_id is None:
-            devices = service.list_devices(ctx.user.id)
-            if len(devices) != 1:
-                raise IdentityError(
-                    "Especifica el dispositivo que aprueba", status_code=400
-                )
-            device_id = devices[0].device_id
-        challenge = service.approve_challenge(
-            user_id=ctx.user.id,
-            device_id=device_id,
-            challenge_id=challenge_id,
-            signature_b64=body.deviceSignature,
-            code=body.code,
-            tenant_id=body.tenantId,
-            token_issued_at=ctx.token.issued_at,
-        )
+        with service.access_transaction(ctx.user.id):
+            device_id = body.deviceId
+            if isinstance(ctx.token, MobileIdentity) and device_id != ctx.token.device_id:
+                raise IdentityError("Este dispositivo no está vinculado", status_code=403)
+            if device_id is None:
+                devices = service.list_devices(ctx.user.id)
+                if len(devices) != 1:
+                    raise IdentityError(
+                        "Especifica el dispositivo que aprueba", status_code=400
+                    )
+                device_id = devices[0].device_id
+            challenge = service.approve_challenge(
+                user_id=ctx.user.id,
+                device_id=device_id,
+                challenge_id=challenge_id,
+                signature_b64=body.deviceSignature,
+                code=body.code,
+                tenant_id=body.tenantId,
+                token_issued_at=ctx.token.issued_at,
+            )
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {
@@ -434,7 +449,11 @@ def exchange_challenge(
 ):
     browser_token = request.cookies.get(CHALLENGE_COOKIE_NAME)
     try:
-        session = service.exchange_challenge(challenge_id, browser_token)
+        challenge = service.get_challenge(challenge_id)
+        with service.access_transaction(challenge.approver_user_id):
+            if challenge.approver_user_id is None:
+                raise IdentityError("El reto aún no ha sido aprobado", status_code=409)
+            session = service.exchange_challenge(challenge_id, browser_token)
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -468,10 +487,11 @@ def revoke_device(
 
 @router.get("/me/memberships")
 def my_memberships(
+    include_inactive: bool = False,
     ctx: IdentityContext = Depends(require_identity_or_cookie_session),
     service: IdentityService = Depends(_service),
 ):
-    return {"items": service.memberships_payload(ctx.user.id), "actorId": ctx.user.id}
+    return {"items": service.memberships_payload(ctx.user.id, include_inactive=include_inactive), "actorId": ctx.user.id}
 
 
 @router.post("/session/store")
@@ -488,10 +508,11 @@ def session_store(
     if not isinstance(ctx.token, (ValidatedToken, SessionRecord)):
         raise HTTPException(403, "Abre la consola con el código QR.")
     try:
-        old_token = request.cookies.get(SESSION_COOKIE_NAME)
-        session = service.create_session(
-            ctx.user.id, body.tenantId, rotate_from=old_token
-        )
+        old_token = ctx.token.token if isinstance(ctx.token, SessionRecord) else request.cookies.get(SESSION_COOKIE_NAME)
+        with service.access_transaction(ctx.user.id):
+            if isinstance(ctx.token, SessionRecord) and service.verify_session(old_token) is None:
+                raise IdentityError("Sesión inválida o vencida", status_code=401)
+            session = service.create_session(ctx.user.id, body.tenantId, rotate_from=old_token)
         assert session.tenant_id is not None
         tenant = service.tenant_payload(session.tenant_id)
     except IdentityError as exc:
@@ -507,11 +528,15 @@ def session_store(
 
 @router.get("/tenant")
 def get_tenant(
-    ctx: SessionContext = Depends(require_session),
+    request: Request,
     service: IdentityService = Depends(_service),
 ):
+    session, _ = _verified_request_session(request, service)
+    if session.tenant_id is None:
+        raise HTTPException(400, "No has seleccionado una tienda")
     try:
-        return service.tenant_payload(ctx.tenant_id)
+        service.select_tenant(session.user_id, session.tenant_id, access="owner_archive")
+        return service.tenant_payload(session.tenant_id)
     except IdentityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
@@ -700,6 +725,7 @@ def register(
     validator: TokenValidator | None = None,
     auth_config: AuthConfig | None = None,
     now: Any = None,
+    owner_archive: bool = False,
 ) -> None:
     """Attach the identity router and its runtime state to an existing app.
 
@@ -716,7 +742,7 @@ def register(
         jwks_ttl_seconds=config.jwks_ttl_seconds,
         now=now,
     )
-    service = IdentityService(identity_store, now=now)
+    service = IdentityService(identity_store, now=now, owner_archive=owner_archive)
 
     app.state.identity_store = identity_store
     app.state.auth_validator = token_validator

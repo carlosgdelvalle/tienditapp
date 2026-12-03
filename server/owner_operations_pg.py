@@ -15,12 +15,14 @@ from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from psycopg.rows import dict_row
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from .auth_routes import SessionContext, require_owner
-from .business_pg import PG_INT_MAX, read_catalog
+from .auth_routes import SessionContext, require_export_owner, require_owner
+from .business_pg import PG_INT_MAX, read_catalog, tracks_stock
 from .db_pg import set_tenant_context
+from .till_pg import lock_drawer
 
 router = APIRouter(prefix="/api/owner")
 
@@ -61,8 +63,37 @@ class AmountNote(BaseModel):
     note: str = Field(min_length=1, max_length=200)
 
 
-class FiadoEntryCreate(AmountNote):
+class CreditTerms(BaseModel):
+    creditLimitCents: int | None = Field(ge=0, le=PG_INT_MAX)
+    dueDays: int | None = Field(ge=0, le=3650)
+
+
+class FiadoCharge(AmountNote):
+    dueDate: date | None = None
+
+
+class FiadoOverrideReason(BaseModel):
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class FiadoOverride(FiadoCharge, FiadoOverrideReason):
+    pass
+
+
+class FiadoEntryCreate(FiadoCharge):
     kind: Literal["charge", "payment"]
+    paymentMethod: Literal["cash", "transfer"] | None = None
+    settleBalance: bool = False
+
+    @model_validator(mode="after")
+    def validate_payment(self):
+        if self.kind == "payment" and self.dueDate is not None:
+            raise ValueError("El vencimiento sólo se aplica a un cargo.")
+        if self.kind == "charge" and self.paymentMethod is not None:
+            raise ValueError("El método de pago sólo se aplica a un abono.")
+        if self.settleBalance and self.paymentMethod is None:
+            raise ValueError("Elige el método de pago para liquidar el saldo.")
+        return self
 
 
 _SIGNED_AMOUNT = "CASE WHEN kind = 'charge' THEN amount_cents ELSE -amount_cents END"
@@ -75,8 +106,45 @@ def _note(body: AmountNote) -> str:
     return note
 
 
+def _fiado_actor(cursor, tenant_id, user_id, *, owner_only=False):
+    cursor.execute("SELECT public.lock_fiado_actor(%s, %s, %s) AS allowed", (tenant_id, user_id, owner_only))
+    if not cursor.fetchone()["allowed"]:
+        raise HTTPException(403, "Tu permiso de fiado cambió.")
+
+
+def _tenant_zone(cursor, tenant_id) -> ZoneInfo:
+    cursor.execute("SELECT timezone FROM tenants WHERE id=%s", (tenant_id,))
+    try:
+        return ZoneInfo(cursor.fetchone()["timezone"])
+    except (ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("America/Mexico_City")
+
+
+def _due_at(cursor, tenant_id, requested, due_days):
+    if requested is None and due_days is None:
+        return None
+    zone = _tenant_zone(cursor, tenant_id)
+    today = datetime.now(zone).date()
+    due_date = requested if requested is not None else today + timedelta(days=due_days)
+    if not today <= due_date < date.max:
+        raise HTTPException(422, "El vencimiento debe ser hoy o una fecha futura.")
+    return datetime.combine(due_date, time.min, zone)
+
+
+def _above_limit(customer, balance, amount):
+    limit = customer["credit_limit_cents"]
+    return limit is not None and balance + amount > limit
+
+
+def _override_reason(body):
+    reason = body.reason.strip()
+    if not reason:
+        raise HTTPException(422, "Escribe el motivo de la autorización.")
+    return reason
+
+
 def _customer(cursor, customer_id: UUID, *, for_update: bool = False):
-    query = """SELECT id, name, credit_limit_cents, phone, reminders_consent
+    query = """SELECT id, name, credit_limit_cents, due_days, phone, reminders_consent
                FROM fiado_customers WHERE id = %s AND active"""
     cursor.execute(query + (" FOR UPDATE" if for_update else ""), (customer_id,))
     row = cursor.fetchone()
@@ -136,7 +204,7 @@ def adjust_stock(
     with _transaction(request, tenant_id, user_id) as cursor:
         movement_id = _lock_intent(cursor, tenant_id, "inventory", key)
         cursor.execute(
-            "SELECT stock_milli, unlimited_stock FROM products WHERE id = %s FOR UPDATE",
+            "SELECT stock_milli, unlimited_stock, kind FROM products WHERE id = %s FOR UPDATE",
             (product_id,),
         )
         product = cursor.fetchone()
@@ -153,8 +221,8 @@ def adjust_stock(
             ):
                 raise HTTPException(409, "El intento guardado corresponde a otro ajuste.")
             return {"productId": str(product_id), "stockMilli": product["stock_milli"], "duplicate": True}
-        if product["unlimited_stock"]:
-            raise HTTPException(409, "Este producto tiene existencia ilimitada.")
+        if not tracks_stock(product):
+            raise HTTPException(409, "Este artículo no lleva inventario.")
         if product["stock_milli"] != body.expectedStockMilli:
             raise HTTPException(409, "La existencia cambió. Actualiza el inventario antes de guardar.")
         if delta:
@@ -210,54 +278,201 @@ def add_customer(
 def customer_detail(request: Request, tenant_id: str, user_id: str, customer_id: UUID) -> dict:
     with _transaction(request, tenant_id, user_id) as cursor:
         customer = _customer(cursor, customer_id)
+        zone = _tenant_zone(cursor, tenant_id)
         cursor.execute(
-            f"""SELECT id, kind, amount_cents, note, created_at, SUM({_SIGNED_AMOUNT}) OVER () AS balance
+            f"""SELECT id, kind, amount_cents, note, created_at, payment_method, due_at, override_reason,
+                       inventory_actor_name(tenant_id, override_by) AS approver,
+                       SUM({_SIGNED_AMOUNT}) OVER () AS balance
                 FROM fiado_entries WHERE customer_id = %s
                 ORDER BY created_at DESC, id DESC LIMIT 50""",
             (customer_id,),
         )
         entries = cursor.fetchall()
         cursor.execute("SELECT max(sent_at) AS last FROM fiado_reminders WHERE customer_id=%s", (customer_id,))
+        last_reminder = cursor.fetchone()["last"]
+        cursor.execute("""SELECT id, amount_cents AS "amountCents", note, due_at, created_at AS "createdAt",
+                                 inventory_actor_name(tenant_id, employee_id) AS requester
+                          FROM fiado_drafts WHERE customer_id=%s AND credit_override_requested AND status='pending'
+                          ORDER BY created_at,id LIMIT 30""", (customer_id,))
+        requests = cursor.fetchall()
+        def local_date(value):
+            return value.astimezone(zone).date() if value else None
+
         return {
             "id": str(customer_id), "name": customer["name"],
             "balanceCents": entries[0]["balance"] if entries else 0,
             "phone": customer["phone"], "remindersConsent": customer["reminders_consent"],
-            "lastReminderAt": cursor.fetchone()["last"],
-            "items": [{**_entry(row), "kind": row["kind"]} for row in entries],
+            "lastReminderAt": last_reminder,
+            "creditLimitCents": customer["credit_limit_cents"], "dueDays": customer["due_days"],
+            "overrideRequests": [{**{k: v for k, v in row.items() if k != "due_at"},
+                                  "dueDate": local_date(row["due_at"])} for row in requests],
+            "items": [{**_entry(row), "kind": row["kind"], "paymentMethod": row["payment_method"],
+                       "dueDate": local_date(row["due_at"]), "overrideReason": row["override_reason"],
+                       "approvedBy": row["approver"]} for row in entries],
         }
 
 
 def add_fiado_entry(
     request: Request, tenant_id: str, user_id: str,
-    customer_id: UUID, body: FiadoEntryCreate, key: UUID,
+    customer_id: UUID, body: FiadoEntryCreate, key: UUID, *, owner_only: bool = False,
+    override_reason: str | None = None,
 ) -> dict:
     note = _note(body)
     with _transaction(request, tenant_id, user_id) as cursor:
+        if body.paymentMethod == "cash":
+            lock_drawer(cursor, tenant_id)
+        _fiado_actor(cursor, tenant_id, user_id, owner_only=owner_only or override_reason is not None)
         entry_id = _lock_intent(cursor, tenant_id, "fiado-entry", key)
-        customer = _customer(cursor, customer_id, for_update=True)
         cursor.execute(
-            "SELECT customer_id, kind, amount_cents, note, employee_id FROM fiado_entries WHERE id = %s",
+            """SELECT customer_id, kind, amount_cents, note, employee_id, payment_method, settles_balance,
+                      requested_due_date, override_reason
+               FROM fiado_entries WHERE id = %s""",
             (entry_id,),
         )
         existing = cursor.fetchone()
         if existing:
             recorded = (existing["customer_id"], existing["kind"], existing["amount_cents"], existing["note"],
-                        str(existing["employee_id"]))
-            if recorded != (customer_id, body.kind, body.amountCents, note, user_id):
+                        str(existing["employee_id"]), existing["payment_method"], existing["settles_balance"],
+                        existing["requested_due_date"], existing["override_reason"])
+            if recorded != (customer_id, body.kind, body.amountCents, note, user_id,
+                            body.paymentMethod, body.settleBalance, body.dueDate, override_reason):
                 raise HTTPException(409, "El intento guardado corresponde a otro movimiento.")
             return {"id": str(entry_id)}
+        customer = _customer(cursor, customer_id, for_update=True)
         balance = _balance(cursor, customer_id)
+        if body.settleBalance and body.amountCents != balance:
+            raise HTTPException(409, "El saldo cambió. Revisa el saldo antes de liquidarlo.")
         if body.kind == "payment" and body.amountCents > balance:
             raise HTTPException(409, "El abono excede el saldo pendiente.")
-        limit = customer["credit_limit_cents"]
-        if body.kind == "charge" and limit is not None and balance + body.amountCents > limit:
+        exceeds_limit = body.kind == "charge" and _above_limit(customer, balance, body.amountCents)
+        if exceeds_limit and override_reason is None:
             raise HTTPException(409, "El cargo excede el límite de fiado del cliente.")
+        if override_reason is not None and not exceeds_limit:
+            raise HTTPException(409, "El cargo ya cabe en el límite. Regístralo como cargo regular.")
+        due_at = _due_at(cursor, tenant_id, body.dueDate, customer["due_days"]) if body.kind == "charge" else None
         cursor.execute(
-            """INSERT INTO fiado_entries (id, tenant_id, customer_id, kind, amount_cents, note, employee_id)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-            (entry_id, tenant_id, customer_id, body.kind, body.amountCents, note, user_id),
+            """INSERT INTO fiado_entries
+               (id, tenant_id, customer_id, kind, amount_cents, note, employee_id, payment_method, settles_balance,
+                due_at, requested_due_date, override_by, override_reason)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (entry_id, tenant_id, customer_id, body.kind, body.amountCents, note, user_id,
+             body.paymentMethod, body.settleBalance, due_at, body.dueDate,
+             user_id if override_reason is not None else None, override_reason),
         )
+        if body.paymentMethod == "cash":
+            cursor.execute(
+                """INSERT INTO till_movements
+                       (tenant_id, shift_id, actor_id, kind, tender, amount_cents, reason, occurred_at, fiado_entry_id)
+                   SELECT tenant_id, id, %s, 'in', 'cash', %s, 'Abono a fiado', clock_timestamp(), %s
+                   FROM till_shifts WHERE tenant_id = %s AND status = 'open'""",
+                (user_id, body.amountCents, entry_id, tenant_id),
+            )
+            if not cursor.rowcount:
+                raise HTTPException(409, "Abre un turno de caja para registrar un abono en efectivo.")
         return {"id": str(entry_id)}
+
+
+def request_fiado_override(request, tenant_id, user_id, customer_id, body: FiadoCharge, key):
+    note = _note(body)
+    with _transaction(request, tenant_id, user_id) as cursor:
+        _fiado_actor(cursor, tenant_id, user_id)
+        draft_id = _lock_intent(cursor, tenant_id, "fiado-override-request", key)
+        cursor.execute("""SELECT customer_id, employee_id, amount_cents, note, requested_due_date
+                          FROM fiado_drafts WHERE id=%s AND credit_override_requested""", (draft_id,))
+        existing = cursor.fetchone()
+        if existing:
+            recorded = (existing["customer_id"], str(existing["employee_id"]), existing["amount_cents"],
+                        existing["note"], existing["requested_due_date"])
+            if recorded != (customer_id, user_id, body.amountCents, note, body.dueDate):
+                raise HTTPException(409, "El intento guardado corresponde a otra solicitud.")
+        else:
+            customer = _customer(cursor, customer_id, for_update=True)
+            if not _above_limit(customer, _balance(cursor, customer_id), body.amountCents):
+                raise HTTPException(409, "El cargo ya cabe en el límite. Regístralo como cargo regular.")
+            due_at = _due_at(cursor, tenant_id, body.dueDate, customer["due_days"])
+            cursor.execute("""INSERT INTO fiado_drafts
+                              (id,tenant_id,customer_id,amount_cents,note,employee_id,due_at,
+                               requested_due_date,credit_override_requested)
+                              VALUES (%s,%s,%s,%s,%s,%s,%s,%s,true)""",
+                           (draft_id, tenant_id, customer_id, body.amountCents, note, user_id, due_at, body.dueDate))
+        return {"id": str(draft_id)}
+
+
+@router.post("/fiado/customers/{customer_id}/override-requests/{draft_id}/approve")
+def approve_fiado_override(customer_id: UUID, draft_id: UUID, body: FiadoOverrideReason,
+                           request: Request, ctx: SessionContext = Depends(require_owner)):
+    reason = _override_reason(body)
+    with _transaction(request, ctx.tenant_id, ctx.user_id) as cursor:
+        _fiado_actor(cursor, ctx.tenant_id, ctx.user_id, owner_only=True)
+        cursor.execute("""SELECT status FROM fiado_drafts
+                          WHERE id=%s AND customer_id=%s AND credit_override_requested FOR UPDATE""",
+                       (draft_id, customer_id))
+        draft = cursor.fetchone()
+        if draft is None:
+            raise HTTPException(404, "Solicitud de fiado no encontrada.")
+        if draft["status"] == "applied":
+            cursor.execute("SELECT override_reason, override_by FROM fiado_entries WHERE id=%s", (draft_id,))
+            prior = cursor.fetchone()
+            if prior is None or (prior["override_reason"], str(prior["override_by"])) != (reason, ctx.user_id):
+                raise HTTPException(409, "Esta solicitud ya fue autorizada.")
+        elif draft["status"] == "pending":
+            _customer(cursor, customer_id, for_update=True)
+            cursor.execute("""INSERT INTO fiado_entries
+                               (id,tenant_id,customer_id,kind,amount_cents,note,employee_id,due_at,
+                                requested_due_date,override_by,override_reason,override_request_id)
+                               SELECT id,tenant_id,customer_id,'charge',amount_cents,note,employee_id,due_at,
+                                      requested_due_date,%s,%s,id FROM fiado_drafts WHERE id=%s""",
+                           (ctx.user_id, reason, draft_id))
+            cursor.execute("UPDATE fiado_drafts SET status='applied' WHERE id=%s", (draft_id,))
+        else:
+            raise HTTPException(409, "La solicitud ya no está pendiente.")
+        return {"id": str(draft_id)}
+
+
+@router.post("/fiado/customers/{customer_id}/overrides")
+def record_fiado_override(customer_id: UUID, body: FiadoOverride, request: Request,
+                          key: UUID = Header(alias="Idempotency-Key"), ctx: SessionContext = Depends(require_owner)):
+    charge = FiadoEntryCreate(kind="charge", amountCents=body.amountCents, note=body.note, dueDate=body.dueDate)
+    return add_fiado_entry(request, ctx.tenant_id, ctx.user_id, customer_id, charge, key,
+                           owner_only=True, override_reason=_override_reason(body))
+
+
+@router.patch("/fiado/customers/{customer_id}/credit-terms")
+def save_credit_terms(customer_id: UUID, body: CreditTerms, request: Request,
+                      ctx: SessionContext = Depends(require_owner)):
+    with _transaction(request, ctx.tenant_id, ctx.user_id) as cursor:
+        _fiado_actor(cursor, ctx.tenant_id, ctx.user_id, owner_only=True)
+        _customer(cursor, customer_id, for_update=True)
+        cursor.execute("UPDATE fiado_customers SET credit_limit_cents=%s,due_days=%s WHERE id=%s",
+                       (body.creditLimitCents, body.dueDays, customer_id))
+    return body
+
+
+@router.get("/fiado/export")
+def export_fiado(request: Request, ctx: SessionContext = Depends(require_export_owner)):
+    def lines():
+        with _transaction(request, ctx.tenant_id, ctx.user_id, snapshot=True) as cur:
+            zone = _tenant_zone(cur, ctx.tenant_id)
+            with cur.connection.cursor(name="fiado_export", row_factory=dict_row) as batch:
+                batch.execute("""SELECT customer_id,id,kind,amount_cents,payment_method,due_at,created_at,
+                                        override_by IS NOT NULL AS authorized
+                                 FROM fiado_entries ORDER BY created_at,id""")
+                buffer = io.StringIO()
+                writer = csv.writer(buffer)
+                writer.writerow(["Cliente ID", "Movimiento ID", "Tipo", "Centavos MXN", "Método", "Vencimiento",
+                                 "Fecha local", "Autorización"])
+                yield "\ufeff" + buffer.getvalue()
+                for row in batch:
+                    buffer.seek(0)
+                    buffer.truncate()
+                    writer.writerow([row["customer_id"], row["id"], row["kind"], row["amount_cents"],
+                                     row["payment_method"] or "",
+                                     row["due_at"].astimezone(zone).date() if row["due_at"] else "",
+                                     row["created_at"].astimezone(zone).isoformat(), "Sí" if row["authorized"] else ""])
+                    yield buffer.getvalue()
+    return StreamingResponse(lines(), media_type="text/csv", headers={
+        "Content-Disposition": 'attachment; filename="fiado.csv"', "Cache-Control": "no-store",
+    })
 
 
 @router.get("/expenses")
@@ -325,7 +540,7 @@ def list_customers_route(request: Request, ctx: SessionContext = Depends(require
 @router.get("/fiado/portfolio")
 def fiado_portfolio(
     request: Request, ctx: SessionContext = Depends(require_owner),
-    q: str = Query("", max_length=120), unpaid_days: int | None = None,
+    q: str = Query("", max_length=120), unpaid_days: int | None = None, pending_override: bool = False,
     limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
 ):
     if unpaid_days not in (None, 7, 30, 60):
@@ -340,18 +555,25 @@ def fiado_portfolio(
                   ON (e.tenant_id, e.customer_id)=(c.tenant_id, c.id)
                 WHERE c.active GROUP BY c.id
             ), results AS (
-                SELECT id,name,last_payment FROM customers
+                SELECT id,name,last_payment,coalesce(p.pending,0) AS pending_override
+                FROM customers LEFT JOIN (
+                    SELECT customer_id, count(*) AS pending FROM fiado_drafts
+                    WHERE credit_override_requested AND status='pending' GROUP BY customer_id
+                ) p ON p.customer_id=customers.id
                 WHERE (%s = '' OR strpos(lower(name), lower(%s)) > 0) AND (
                     %s::int IS NULL OR (balance > 0 AND coalesce(last_payment,first_charge) <= now() - %s * interval '1 day')
-                )
+                ) AND (NOT %s OR p.pending > 0)
                 ORDER BY lower(name),id LIMIT %s OFFSET %s
             )
             SELECT
                 (SELECT count(*) FROM customers WHERE balance > 0) AS "customersWithDebt",
                 (SELECT coalesce(sum(balance),0) FROM customers WHERE balance > 0) AS "outstandingCents",
-                (SELECT coalesce(json_agg(json_build_object('id',id,'name',name,'lastPaymentAt',last_payment)
-                                         ORDER BY lower(name),id),'[]') FROM results) AS items
-        """, (q.strip(), q.strip(), unpaid_days, unpaid_days, limit + 1, offset))
+                (SELECT coalesce(jsonb_agg(
+                    jsonb_build_object('id',id,'name',name,'lastPaymentAt',last_payment) ||
+                    CASE WHEN pending_override > 0 THEN jsonb_build_object('pendingOverrides',pending_override)
+                         ELSE '{{}}'::jsonb END
+                    ORDER BY lower(name),id), '[]') FROM results) AS items
+        """, (q.strip(), q.strip(), unpaid_days, unpaid_days, pending_override, limit + 1, offset))
         row = cur.fetchone()
         return {**row, "items": row["items"][:limit], "hasMore": len(row["items"]) > limit}
 
@@ -409,21 +631,51 @@ def add_fiado_entry_route(
     key: UUID = Header(alias="Idempotency-Key"),
     ctx: SessionContext = Depends(require_owner),
 ):
-    return add_fiado_entry(request, ctx.tenant_id, ctx.user_id, customer_id, body, key)
+    return add_fiado_entry(request, ctx.tenant_id, ctx.user_id, customer_id, body, key, owner_only=True)
 
 
 class TaskInput(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     employeeId: UUID | None = None
     active: bool = True
+    dueDate: date | None = None
+
+
+TASK_FIELDS = """d.id,d.title,d.active,d.assigned_employee_id AS "employeeId",
+    d.due_date AS "dueDate",d.completed_at AS "completedAt",d.completed_by AS "completedBy",
+    CASE WHEN NOT d.active THEN 'archived'
+         WHEN d.completed_at IS NOT NULL THEN 'completed'
+         WHEN d.due_date < (now() AT TIME ZONE t.timezone)::date THEN 'overdue'
+         ELSE 'open' END AS status"""
 
 
 @router.get("/tasks")
-def owner_tasks(request: Request, owner: SessionContext = Depends(require_owner)):
+def owner_tasks(request: Request, owner: SessionContext = Depends(require_owner),
+                view: Literal["all", "open", "overdue", "completed", "archived"] = "all",
+                limit: int = Query(default=200, ge=1, le=200),
+                offset: int = Query(default=0, ge=0, le=PG_INT_MAX)):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("""SELECT id,title,active,assigned_employee_id AS "employeeId"
-                       FROM day_tasks ORDER BY active DESC, created_at DESC LIMIT 200""")
-        return {"items": cur.fetchall()}
+        cur.execute(f"""WITH tasks AS (
+            SELECT {TASK_FIELDS} FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id
+        )
+        SELECT status,count(*) AS total FROM tasks GROUP BY status""")
+        counts = dict.fromkeys(("open", "overdue", "completed", "archived"), 0)
+        counts.update({row["status"]: row["total"] for row in cur.fetchall()})
+        cur.execute(f"""WITH tasks AS (
+            SELECT {TASK_FIELDS},d.created_at FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id
+        ), members AS (
+            SELECT user_id,name FROM public.list_tenant_members(%s)
+        )
+        SELECT tasks.*,assigned.name AS "employeeName",completed.name AS "completedByName"
+        FROM tasks LEFT JOIN members assigned ON assigned.user_id=tasks."employeeId"
+                   LEFT JOIN members completed ON completed.user_id=tasks."completedBy"
+        WHERE %s='all' OR tasks.status=%s
+        ORDER BY CASE tasks.status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 WHEN 'completed' THEN 2 ELSE 3 END,
+                 CASE WHEN tasks.status IN ('open','overdue') THEN "dueDate" END NULLS LAST,
+                 "completedAt" DESC NULLS LAST, created_at DESC, id
+        LIMIT %s OFFSET %s""", (owner.tenant_id, view, view, limit+1, offset))
+        rows = cur.fetchall()
+        return {"items": rows[:limit], "counts": counts, "hasMore": len(rows) > limit}
 
 
 def save_task(request, owner, task_id, body, *, create=False):
@@ -431,7 +683,23 @@ def save_task(request, owner, task_id, body, *, create=False):
     if not title:
         raise HTTPException(422, "Escribe el título de la tarea.")
     with _transaction(request, owner.tenant_id, owner.user_id) as cur:
-        if body.employeeId is not None:
+        cur.execute("SELECT public.lock_till_actor(%s,%s,true) AS allowed", (owner.tenant_id, owner.user_id))
+        if not cur.fetchone()["allowed"]:
+            raise HTTPException(403, "No puedes administrar las tareas de este negocio.")
+        due = body.dueDate
+        current = None
+        if not create:
+            cur.execute("SELECT * FROM day_tasks WHERE id=%s FOR UPDATE", (task_id,))
+            current = cur.fetchone()
+            if current is None:
+                raise HTTPException(404, "Tarea no encontrada.")
+            if "dueDate" not in body.model_fields_set:
+                due = current["due_date"]
+            if current["completed_at"] is not None and (
+                title, body.employeeId, due
+            ) != (current["title"], current["assigned_employee_id"], current["due_date"]):
+                raise HTTPException(409, "Una tarea completada conserva el título, la asignación y su fecha límite.")
+        if body.employeeId is not None and (current is None or current["assigned_employee_id"] != body.employeeId):
             cur.execute(
                 """SELECT 1 FROM public.list_tenant_members(%s)
                    WHERE user_id=%s AND role='employee' AND active""", (owner.tenant_id, body.employeeId),
@@ -440,16 +708,17 @@ def save_task(request, owner, task_id, body, *, create=False):
                 raise HTTPException(422, "Elige un empleado activo de la tienda.")
         if create:
             cur.execute(
-                """INSERT INTO day_tasks (id,tenant_id,key,title,assigned_employee_id,active)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
-                (task_id, owner.tenant_id, str(task_id), title, body.employeeId, body.active),
+                """INSERT INTO day_tasks (id,tenant_id,key,title,assigned_employee_id,active,due_date)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
+                (task_id, owner.tenant_id, str(task_id), title, body.employeeId, body.active, due),
             )
         else:
             cur.execute(
-                "UPDATE day_tasks SET title=%s, assigned_employee_id=%s, active=%s WHERE id=%s",
-                (title, body.employeeId, body.active, task_id),
+                "UPDATE day_tasks SET title=%s, assigned_employee_id=%s, active=%s, due_date=%s WHERE id=%s",
+                (title, body.employeeId, body.active, due, task_id),
             )
-        cur.execute('SELECT id,title,assigned_employee_id AS "employeeId",active FROM day_tasks WHERE id=%s', (task_id,))
+        cur.execute(f"SELECT {TASK_FIELDS} FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id WHERE d.id=%s",
+                    (task_id,))
         row = cur.fetchone()
         if row is None:
             raise HTTPException(404, "Tarea no encontrada.")
@@ -538,7 +807,7 @@ def _spreadsheet_cell(value):
 
 @router.get("/closing-report")
 def closing_report(
-    request: Request, owner: SessionContext = Depends(require_owner),
+    request: Request, owner: SessionContext = Depends(require_export_owner),
     start: date | None = None, end: date | None = None, employee: UUID | None = None,
     method: Literal["cash", "codi", "fiado"] | None = None,
     output: Literal["json", "csv"] = "json",

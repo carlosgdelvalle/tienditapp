@@ -1,0 +1,9 @@
+# 2026-12-02 23:46 · Compras · Proveedores y conciliación de facturas
+
+- **Proveedores.** El dueño puede registrar, editar y archivar proveedores de su negocio, y reutilizarlos al crear pedidos. El pedido conserva el nombre con el que se creó. Se mantiene el flujo de pedidos anteriores con proveedor capturado como texto.
+- **Conciliación.** El dueño registra folio, fecha, cantidades, costos y subtotal sin impuestos. Cada factura puede cubrir varias recepciones aprobadas del mismo pedido y cada recepción se concilia completa una sola vez. Se comparan las cantidades aceptadas y los costos de pedido por producto. Si falta precio de referencia en alguna línea, se indica que sólo se conciliaron cantidades en esa línea. La factura no genera movimientos de existencias.
+- **Pruebas.** Dos negocios PostgreSQL 16 con invitaciones y teléfonos simulados. En cada negocio se pidieron 12 piezas, se recibieron 8 con 1 dañada y luego 5 en buen estado. El inventario aumentó 7 y 5 una sola vez. Norte concilió dos facturas y Sur una agrupada. Se probaron facturación de daño, precio diferente, subtotal incorrecto, reintentos concurrentes, lotes de otro negocio y ocultación de costos al empleado.
+- **Consola.** Chromium verificó alta de proveedor, emisión del pedido, registro y aprobación de las dos entregas y conciliación en cada negocio. También se probó la conservación de costos opcionales en un pedido histórico y el redondeo por línea para productos por peso.
+- **Migración.** 022 → 023 y reaplicación comprobadas. Se conservaron estado del pedido histórico, proveedor, cantidades y saldo de inventario. Tenencia verificada en PostgreSQL aislado.
+- **Verificador.** 403 pruebas de servidor y 16 de app aprobadas, 20 omitidas en la corrida general. 30 pruebas focalizadas y 13 de tenencia aprobadas en PostgreSQL aislado.
+- **Alcance.** Verificación local con datos simulados. La publicación en Render queda pendiente.

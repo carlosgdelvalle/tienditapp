@@ -1,0 +1,7 @@
+# Entrega de caja en PostgreSQL
+
+- Android abre el turno con un fondo inicial, registra entradas y salidas con su medio, guarda el conteo ciego y entrega el turno. El borrador y los intentos pendientes se guardan cifrados por servidor, negocio y operador. La confirmación requiere conexión y que la caja local haya sincronizado sus ventas pendientes.
+- En Entregas de caja, el dueño consulta el efectivo esperado y contado, la diferencia, los movimientos y sus folios. Acepta u observa el turno con un motivo. El cómputo usa ventas cobradas en efectivo, el fondo inicial y movimientos etiquetados como efectivo. Una venta fuera de un turno sigue en el historial de ventas.
+- Una venta offline se vincula por la hora de ocurrencia validada. Si llega después del conteo, conserva importe, folio y hora de sincronización en una sección separada. El conteo original permanece inmutable. La migración aditiva 019 no infiere movimientos de ventas anteriores.
+- PostgreSQL aislado comprobó el recorrido con dos negocios y el rol restringido. Tres ventas de $80 y un conteo de $220 dejaron −$20. Una venta offline posterior al visto bueno apareció una sola vez sin cambiar el conteo ni el motivo.
+- Samsung Galaxy A16 con una variante de QA aislada abrió, contó a ciegas y entregó un segundo negocio con $35 de fondo y $35 contados. Chromium verificó la aceptación, el folio tardío, el cambio de negocio y la observación del segundo turno. La vista quedó sin desbordamiento a 390 px.

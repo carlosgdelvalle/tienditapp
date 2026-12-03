@@ -28,6 +28,25 @@ from .parser import line_total_cents
 
 router = APIRouter(prefix="/api")
 PG_INT_MAX = 2_147_483_647
+ProductKind = Literal["producto", "servicio", "platillo"]
+FRACTIONAL_UNITS = frozenset({"kg", "g", "litro"})
+
+
+def lock_commercial_tenant(cur, tenant_id: str, *, require_active: bool = True) -> str | None:
+    cur.execute("SELECT public.lock_commercial_tenant(%s) AS status", (tenant_id,))
+    status = cur.fetchone()["status"]
+    if require_active and status != "active":
+        raise HTTPException(403, "El negocio no está habilitado para operar.")
+    return status
+
+
+def tracks_stock(product):
+    return product["kind"] == "producto" and not product["unlimited_stock"]
+
+
+def validate_stock_quantity(quantity, unit):
+    if quantity % 1000 and unit not in FRACTIONAL_UNITS:
+        raise HTTPException(422, "Captura unidades enteras para este producto.")
 
 
 # ---------------------------------------------------------------------------
@@ -40,10 +59,11 @@ class ProductIn(BaseModel):
     unit: str
     priceCents: int
     stockMilli: int | None = None
+    lowStockMilli: int | None = Field(None, ge=0, le=PG_INT_MAX)
     unlimitedStock: bool | None = None
-    kind: str | None = None
-    category: str | None = None
-    durationMinutes: int | None = None
+    kind: ProductKind | None = None
+    category: str | None = Field(None, max_length=160)
+    durationMinutes: int | None = Field(None, gt=0, le=PG_INT_MAX)
     quick: bool | None = None
     imageUrl: str | None = None
 
@@ -52,6 +72,11 @@ class ProductEditIn(BaseModel):
     name: str = Field(max_length=120)
     unit: str = Field(max_length=30)
     priceCents: int = Field(ge=0, le=PG_INT_MAX)
+    kind: ProductKind | None = None
+    category: str | None = Field(None, max_length=160)
+    durationMinutes: int | None = Field(None, gt=0, le=PG_INT_MAX)
+    unlimitedStock: bool | None = None
+    lowStockMilli: int | None = Field(None, ge=0, le=PG_INT_MAX)
 
 
 class BarcodeLinkIn(BaseModel):
@@ -113,7 +138,7 @@ def _product_dict(row: dict) -> dict[str, Any]:
         "stockMilli": row["stock_milli"],
         "lowStockMilli": row["low_stock_milli"],
         "quick": bool(row["quick"]),
-        "unlimitedStock": bool(row["unlimited_stock"]),
+        "unlimitedStock": not tracks_stock(row),
         "kind": row["kind"],
         "category": row["category"],
         "durationMinutes": row["duration_minutes"],
@@ -197,8 +222,8 @@ class PostgresBusinessStore:
         quick: bool,
         image_url: str | None,
         aliases: list[str],
+        low_stock_milli: int,
     ) -> dict[str, Any]:
-        low_stock_milli = 0 if unlimited_stock else 5000
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
@@ -251,16 +276,46 @@ class PostgresBusinessStore:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id="")
             with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(
-                    """UPDATE products SET name = %s, unit = %s, price_cents = %s
-                       WHERE id = %s
-                       RETURNING *""",
-                    (body.name.strip(), body.unit.strip(), body.priceCents, product_id),
-                )
-                row = cur.fetchone()
-                if row is None:
+                cur.execute("SELECT * FROM products WHERE id=%s FOR UPDATE", (product_id,))
+                current = cur.fetchone()
+                if current is None:
                     raise HTTPException(404, "Producto no encontrado")
-                return _product_dict(row)
+                fields = body.model_fields_set
+                kind = body.kind or current["kind"]
+                unit = body.unit.strip()
+                unlimited = kind != "producto" or (
+                    body.unlimitedStock if body.unlimitedStock is not None else current["unlimited_stock"]
+                )
+                old_tracked = tracks_stock(current)
+                tracked = kind == "producto" and not unlimited
+                minimum = current["low_stock_milli"] if body.lowStockMilli is None else body.lowStockMilli
+                if unit != current["unit"] or (old_tracked and not tracked):
+                    cur.execute("""SELECT EXISTS (
+                        SELECT FROM purchase_order_lines l JOIN purchase_orders o
+                            ON (o.tenant_id,o.id)=(l.tenant_id,l.order_id)
+                        WHERE l.product_id=%s AND (o.status IN ('draft','issued','partial') OR EXISTS (
+                            SELECT FROM receipts r WHERE r.tenant_id=o.tenant_id AND r.purchase_order_id=o.id
+                            AND r.status='awaiting_approval'))
+                    ) AS pending""", (product_id,))
+                    if cur.fetchone()["pending"]:
+                        raise HTTPException(409, "Resuelve los pedidos pendientes antes de cambiar la unidad o desactivar el inventario.")
+                if unit != current["unit"] and current["stock_milli"] != 0:
+                    raise HTTPException(409, "Deja la existencia en cero antes de cambiar la unidad.")
+                if tracked and (not old_tracked or unit != current["unit"] or body.lowStockMilli is not None):
+                    validate_stock_quantity(minimum, unit)
+                if tracked and (not old_tracked or unit != current["unit"]):
+                    validate_stock_quantity(current["stock_milli"], unit)
+                category = (body.category or "").strip() or None
+                cur.execute(
+                    """UPDATE products SET name=%s,unit=%s,price_cents=%s,kind=%s,
+                           category=%s,duration_minutes=%s,unlimited_stock=%s,low_stock_milli=%s
+                       WHERE id=%s RETURNING *""",
+                    (body.name.strip(), unit, body.priceCents, kind,
+                     category if "category" in fields else current["category"],
+                     body.durationMinutes if "durationMinutes" in fields else current["duration_minutes"],
+                     unlimited, minimum, product_id),
+                )
+                return _product_dict(cur.fetchone())
 
     def overview(self, tenant_id: str) -> dict[str, Any]:
         with self._pool.connection() as conn:
@@ -405,11 +460,14 @@ class PostgresBusinessStore:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id=actor.user_id)
             with conn.cursor(row_factory=dict_row) as cur:
+                lock_commercial_tenant(cur, tenant_id)
                 catalog = read_catalog(cur)
                 cur.execute(
                     """SELECT id, issued_at, expires_at FROM cash_offline_leases
                        WHERE device_id = %s AND items = %s
                          AND issued_at > now() - interval '5 minutes'
+                         AND EXISTS (SELECT 1 FROM public.offline_sale_lifecycle(tenant_id,issued_at)
+                                     WHERE was_active AND NOT late)
                        ORDER BY issued_at DESC LIMIT 1""",
                     (actor.device_id, Jsonb(catalog)),
                 )
@@ -418,8 +476,8 @@ class PostgresBusinessStore:
                     cur.execute(
                         """INSERT INTO cash_offline_leases
                                (tenant_id, user_id, device_id, issued_at, expires_at, items)
-                           VALUES (%s, %s, %s, date_trunc('second', now()),
-                                   date_trunc('second', now()) + interval '12 hours', %s)
+                           SELECT %s, %s, %s, issued, issued + interval '12 hours', %s
+                           FROM (SELECT clock_timestamp() AS issued) stamp
                            RETURNING id, issued_at, expires_at""",
                         (tenant_id, actor.user_id, actor.device_id, Jsonb(catalog)),
                     )
@@ -433,11 +491,11 @@ class PostgresBusinessStore:
         }
 
     @staticmethod
-    def _offline_prices(cur, device_id: str, body: OfflineCashIn, now: datetime):
+    def _offline_prices(cur, device_id: str, user_id: str, body: OfflineCashIn, now: datetime):
         cur.execute(
             """SELECT issued_at, expires_at, items FROM cash_offline_leases
-               WHERE id = %s AND device_id = %s""",
-            (body.leaseId, device_id),
+               WHERE id = %s AND device_id = %s AND user_id = %s""",
+            (body.leaseId, device_id, user_id),
         )
         lease = cur.fetchone()
         if lease is None:
@@ -446,9 +504,10 @@ class PostgresBusinessStore:
             occurred = datetime.fromtimestamp(body.occurredAt, tz=timezone.utc)
         except (ValueError, OverflowError, OSError):
             raise HTTPException(422, "La fecha de la venta no es válida.") from None
-        if not lease["issued_at"] <= occurred <= min(lease["expires_at"], now + timedelta(seconds=30)):
+        if not lease["issued_at"].replace(microsecond=0) <= occurred <= min(lease["expires_at"], now + timedelta(seconds=30)):
             raise HTTPException(409, "La venta quedó fuera del periodo autorizado. Revisa el folio con Abarpay.")
-        return occurred, {item["id"]: item for item in lease["items"]}
+        # The phone sends whole seconds. Its sale cannot predate the lease.
+        return max(occurred, lease["issued_at"]), {item["id"]: item for item in lease["items"]}
 
     def create_cash_sale(
         self,
@@ -472,7 +531,12 @@ class PostgresBusinessStore:
         with self._pool.connection() as conn:
             set_tenant_context(conn, tenant_id=tenant_id, user_id=user_id)
             with conn.cursor(row_factory=dict_row) as cur:
-                occurred_at, snapshot = self._offline_prices(cur, device_id, offline, now) if offline else (None, None)
+                # Same lock order as handover: drawer, then tenant, then products.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"till:{tenant_id}",))
+                tenant_status = lock_commercial_tenant(cur, tenant_id, require_active=False)
+                occurred_at, snapshot = (
+                    self._offline_prices(cur, device_id, user_id, offline, now) if offline else (None, None)
+                )
                 if idempotency_key:
                     # Serialize attempts at the same sale before looking at stock.
                     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (sale_id,))
@@ -483,6 +547,16 @@ class PostgresBusinessStore:
                     self._verify_replay(existing, user_id, items, cash_received_cents, expected_total_cents)
                     conn.rollback()
                     return existing
+
+                late = False
+                if offline:
+                    cur.execute("SELECT * FROM public.offline_sale_lifecycle(%s,%s)", (tenant_id, occurred_at))
+                    lifecycle = cur.fetchone()
+                    if lifecycle is None or not lifecycle["was_active"]:
+                        raise HTTPException(409, "La venta ocurrió mientras el negocio estaba suspendido o cerrado.")
+                    late = lifecycle["late"]
+                elif tenant_status != "active":
+                    raise HTTPException(403, "El negocio no está habilitado para operar.")
 
                 cur.execute(
                     "SELECT id FROM stores WHERE tenant_id = %s::uuid", (tenant_id,)
@@ -499,7 +573,7 @@ class PostgresBusinessStore:
                 for product_id in product_ids:
                     cur.execute(
                         """SELECT id, name, unit, price_cents, stock_milli,
-                                  unlimited_stock
+                                  unlimited_stock, kind
                            FROM products WHERE id = %s::uuid FOR UPDATE""",
                         (product_id,),
                     )
@@ -512,7 +586,7 @@ class PostgresBusinessStore:
                 lines: list[dict[str, Any]] = []
                 for item in items:
                     product = products[item["product_id"]]
-                    oversold = not product["unlimited_stock"] and product["stock_milli"] < item["qty_milli"]
+                    oversold = tracks_stock(product) and product["stock_milli"] < item["qty_milli"]
                     if oversold and snapshot is None:
                         raise HTTPException(
                             status_code=409,
@@ -547,14 +621,14 @@ class PostgresBusinessStore:
                     """INSERT INTO sales
                        (id, tenant_id, store_id, employee_id, status, payment_method,
                         total_cents, charged_cents, cash_received_cents, change_cents,
-                        paid_at, note, occurred_at, created_at)
+                        paid_at, note, occurred_at, created_at, lifecycle_late)
                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, 'paid_cash',
-                               'cash', %s, %s, %s, %s, %s, %s, %s, %s)
+                               'cash', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                        ON CONFLICT (id) DO NOTHING RETURNING id""",
                     (
                         sale_id, tenant_id, store_id, user_id,
                         total_cents, total_cents, received, change, occurred_at or now, note,
-                        occurred_at, occurred_at or now,
+                        occurred_at, occurred_at or now, late,
                     ),
                 )
                 if cur.fetchone() is None:
@@ -578,18 +652,18 @@ class PostgresBusinessStore:
                             line["qty_milli"], int(product["price_cents"]), line["line_total"],
                         ),
                     )
-                    if not bool(product["unlimited_stock"]):
+                    if tracks_stock(product):
                         cur.execute(
                             "UPDATE products SET stock_milli = stock_milli - %s "
                             "WHERE id = %s::uuid AND unlimited_stock = false",
                             (line["qty_milli"], product_id),
                         )
-                    cur.execute(
-                        """INSERT INTO inventory_movements
-                           (tenant_id, product_id, delta_milli, reason, sale_id, employee_id)
-                           VALUES (%s::uuid, %s::uuid, %s, %s, %s::uuid, %s::uuid)""",
-                        (tenant_id, product_id, -line["qty_milli"], line["reason"], sale_id, user_id),
-                    )
+                        cur.execute(
+                            """INSERT INTO inventory_movements
+                               (tenant_id, product_id, delta_milli, reason, sale_id, employee_id)
+                               VALUES (%s::uuid, %s::uuid, %s, %s, %s::uuid, %s::uuid)""",
+                            (tenant_id, product_id, -line["qty_milli"], line["reason"], sale_id, user_id),
+                        )
 
                 cur.execute(
                     """INSERT INTO payments
@@ -636,8 +710,12 @@ def create_catalog_item(
     stock = 0 if body.stockMilli is None else int(body.stockMilli)
     if not 0 <= stock <= PG_INT_MAX:
         raise HTTPException(status_code=400, detail="La existencia está fuera del rango permitido")
-    kind = (body.kind or "").strip() or "producto"
-    unlimited = body.unlimitedStock if body.unlimitedStock is not None else kind != "producto"
+    kind = body.kind or "producto"
+    unlimited = kind != "producto" or bool(body.unlimitedStock)
+    minimum = (0 if unlimited else 5000) if body.lowStockMilli is None else body.lowStockMilli
+    if not unlimited:
+        validate_stock_quantity(stock, unit)
+        validate_stock_quantity(minimum, unit)
     return store.add_product(
         tenant_id=ctx.tenant_id,
         name=name,
@@ -651,6 +729,7 @@ def create_catalog_item(
         quick=bool(body.quick),
         image_url=body.imageUrl,
         aliases=[],
+        low_stock_milli=minimum,
     )
 
 
@@ -760,7 +839,7 @@ def get_sale(
     return sale
 
 
-def _require_mobile_cash_actor(
+def _require_mobile_sale_actor(
     tenant_id: uuid.UUID,
     request: Request,
     ctx: IdentityContext = Depends(require_identity),
@@ -768,9 +847,16 @@ def _require_mobile_cash_actor(
     if not isinstance(ctx.token, MobileIdentity):
         raise HTTPException(403, "Entra desde tu celular vinculado.")
     service: IdentityService = request.app.state.identity_service
-    membership = service.select_tenant(ctx.user.id, str(tenant_id))
+    membership = service.select_tenant(ctx.user.id, str(tenant_id), access="cash_history")
     if membership.role not in {"owner", "employee"} or not membership.can_sell:
         raise HTTPException(403, "No tienes permiso para cobrar en esta tienda.")
+    return ctx
+
+
+def _require_mobile_cash_actor(
+    tenant_id: uuid.UUID, request: Request, ctx: IdentityContext = Depends(_require_mobile_sale_actor),
+) -> IdentityContext:
+    request.app.state.identity_service.select_tenant(ctx.user.id, str(tenant_id))
     return ctx
 
 
@@ -787,7 +873,7 @@ def mobile_cash_catalog(
 def record_mobile_cash_sale(
     tenant_id: uuid.UUID,
     body: SaleIn,
-    ctx: IdentityContext = Depends(_require_mobile_cash_actor),
+    ctx: IdentityContext = Depends(_require_mobile_sale_actor),
     store: PostgresBusinessStore = Depends(_store),
     idempotency_key: str = Header(alias="Idempotency-Key", min_length=1),
 ):
@@ -812,7 +898,7 @@ def mobile_offline_cash_lease(
 def record_offline_cash_sale(
     tenant_id: uuid.UUID,
     body: OfflineCashIn,
-    ctx: IdentityContext = Depends(_require_mobile_cash_actor),
+    ctx: IdentityContext = Depends(_require_mobile_sale_actor),
     store: PostgresBusinessStore = Depends(_store),
     idempotency_key: uuid.UUID = Header(alias="Idempotency-Key"),
 ):

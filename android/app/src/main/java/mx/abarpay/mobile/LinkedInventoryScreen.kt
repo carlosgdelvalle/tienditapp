@@ -47,7 +47,7 @@ internal fun LinkedInventoryScreen(
 ) {
     val context = LocalContext.current
     val api = remember(baseUrl, tenantId, actorId) { LinkedInventoryApi(baseUrl, tenantId, auth, actorId) }
-    val journal = remember(baseUrl, tenantId, actorId) { InventoryJournal(context, baseUrl, tenantId, actorId) }
+    val journal = remember(baseUrl, tenantId, actorId) { LinkedWorkspaceJournal(context, baseUrl, tenantId, actorId, "inventory") }
     val scope = rememberCoroutineScope()
     val connected = cashNetworkAvailable()
     var online by remember { mutableStateOf(false) }

@@ -1,8 +1,8 @@
 'use strict';
 
-window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern}) => {
+window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern, formatTimestamp}) => {
   const $ = id => document.getElementById(id);
-  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre'];
+  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre', 'caja'];
   const orderLabels = {draft: 'Borrador', issued: 'Emitido', partial: 'Recepción parcial', received: 'Recibido', canceled: 'Cancelado'};
   const purchases = '/api/owner/purchases';
   const taskPath = '/api/owner/tasks';
@@ -133,8 +133,37 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('compras-status', data.items.length ? '' : 'No hay resultados para este filtro.');
   }
 
+  async function loadSuppliers(valid) {
+    const {items} = await api(purchases + '/suppliers');
+    if (!valid()) return;
+    const panel = $('compras-body');
+    function supplierForm(supplier) {
+      const name = input('Nombre del proveedor', {required: true, maxLength: 120, value: supplier?.name || ''});
+      const contact = input('Contacto (opcional)', {maxLength: 160, value: supplier?.contact || ''});
+      const active = input('Proveedor activo', {type: 'checkbox', checked: supplier?.active ?? true});
+      active.label.className = 'choice';
+      return form(supplier ? 'Guardar proveedor' : 'Agregar proveedor', operation('compras', async check => {
+        await write(purchases + '/suppliers' + (supplier ? '/' + supplier.id : ''), {
+          name: name.field.value, contact: contact.field.value, active: active.field.checked,
+        }, supplier ? 'PATCH' : 'POST');
+        if (check() && valid()) {
+          await loadSuppliers(check);
+          if (check()) status('compras-status', 'Proveedor guardado.');
+        }
+      }), [name.label, contact.label, ...(supplier ? [active.label] : [])]);
+    }
+    panel.replaceChildren(link('Volver a pedidos', '#/compras'), element('h3', 'Proveedores'),
+      supplierForm(), ...items.map(supplier => element('details', null, [
+        element('summary', supplier.name + (supplier.active ? '' : ' · Archivado')),
+        supplierForm(supplier),
+      ])));
+    status('compras-status', '');
+  }
+
   async function loadPurchases(valid) {
-    const [data, catalog] = await Promise.all([api(purchases + '/orders'), api('/api/catalog')]);
+    const [data, catalog, directory] = await Promise.all([
+      api(purchases + '/orders'), api('/api/catalog'), api(purchases + '/suppliers'),
+    ]);
     if (!valid()) return;
     const panel = $('compras-body');
     const list = element('ul');
@@ -142,13 +171,15 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       list.append(element('li', null, [link(order.supplier + ' · ' + orderLabels[order.status], '#/compras?pedido=' + order.id)]));
     }
     if (!data.items.length) list.append(element('li', 'Todavía no hay pedidos.'));
-    const supplier = input('Proveedor', {required: true, maxLength: 120});
+    const suppliers = directory.items.filter(item => item.active);
+    const supplier = select('Proveedor', [['', 'Elige un proveedor'], ...suppliers.map(item => [item.id, item.name])]);
+    supplier.field.required = true;
     const rows = element('div');
     const products = (catalog.items || catalog.products || []).filter(p => p.kind === 'producto' && !p.unlimitedStock);
     const lines = [];
     function addLine() {
       if (lines.length >= 100) return;
-      const product = select('Producto', products.map(p => [p.id, p.name + ' (' + units(p) + ')']));
+      const product = select('Producto', [['', 'Elige un producto'], ...products.map(p => [p.id, p.name + ' (' + units(p) + ')'])]);
       product.field.required = true;
       const qty = input('Cantidad', {required: true, inputMode: 'decimal'});
       const cost = input('Costo unitario MXN', {inputMode: 'decimal'});
@@ -163,21 +194,99 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     }
     addLine();
     const queues = element('div', null, [
+      link('Proveedores', '#/compras?proveedores=1'),
       link('Recepciones por aprobar', '#/compras?filtro=por_aprobar'),
       link('Pedidos con cantidades pendientes', '#/compras?filtro=pendientes'),
       link('Entregas sin avance', '#/compras?filtro=sin_avance'),
     ]);
     queues.className = 'row';
-    panel.replaceChildren(queues, list, element('h3', 'Nuevo pedido'), products.length ?
+    panel.replaceChildren(queues, list, element('h3', 'Nuevo pedido'), products.length && suppliers.length ?
       form('Guardar borrador', operation('compras', async check => {
-        const result = await write(purchases + '/orders', {supplier: supplier.field.value, lines: lines.map(line => ({
+        const result = await write(purchases + '/orders', {supplierId: supplier.field.value, lines: lines.map(line => ({
           productId: line.product.field.value, quantityMilli: amount(line.qty.field, 3),
           unitCostCents: line.cost.field.value.trim() ? amount(line.cost.field, 2) : null,
         }))});
         if (check()) location.hash = '/compras?pedido=' + result.id;
       }), [supplier.label, rows, button('Agregar línea', addLine)]) :
-      element('p', 'Agrega un producto con inventario para crear un pedido.'));
+      element('p', suppliers.length ? 'Agrega un producto con inventario para crear un pedido.'
+        : 'Agrega un proveedor activo para crear un pedido.'));
     status('compras-status', '');
+  }
+
+  function invoiceSection(order, root, reloadOrder) {
+    const invoices = order.invoices || [];
+    const items = new Map(order.items.map(item => [item.productId, item]));
+    const receipts = new Map(order.receipts.map(receipt => [receipt.id, receipt]));
+    const billed = new Set(invoices.flatMap(invoice => invoice.receiptIds));
+    const section = element('section', null, [element('h3', 'Facturas')]);
+    for (const invoice of invoices) {
+      const quantityOnly = invoice.lines.some(line => line.orderedUnitCostCents === null);
+      section.append(element('section', null, [
+        element('h4', invoice.reference + ' · ' + (quantityOnly ? 'Cantidades conciliadas' : 'Conciliada')),
+        element('p', invoice.invoiceDate.split('-').reverse().join('/') + ' · Subtotal ' + money(invoice.subtotalCents)),
+        element('p', 'Entregas: ' + invoice.receiptIds.map(id => receipts.get(id).shipmentRef).join(', ')),
+        element('ul', null, invoice.lines.map(line => element('li',
+          items.get(line.productId).name + ' · ' + showQty(line.quantityMilli) + ' facturadas · ' +
+          money(line.unitCostCents) + ' por unidad' + (line.orderedUnitCostCents === null ? ' · Sin costo en el pedido' : '')))),
+      ]));
+    }
+    const eligible = order.receipts.filter(receipt => receipt.status === 'approved' && !billed.has(receipt.id) &&
+      (receipt.lines || []).some(line => line.acceptedMilli > 0));
+    if (!eligible.length) {
+      section.append(element('p', 'No hay entregas aprobadas por conciliar.'));
+      return section;
+    }
+    const reference = input('Folio de factura', {required: true, maxLength: 120});
+    const date = input('Fecha de factura', {type: 'date', required: true});
+    const subtotal = input('Subtotal de factura sin impuestos (MXN)', {required: true, inputMode: 'decimal'});
+    const rows = element('div');
+    const choices = eligible.map(receipt => {
+      const checkbox = input(receipt.shipmentRef, {type: 'checkbox', value: receipt.id});
+      checkbox.label.className = 'choice';
+      checkbox.field.addEventListener('change', drawLines);
+      return checkbox;
+    });
+    const checkedReceipts = () => choices.filter(choice => choice.field.checked).map(choice => choice.field.value);
+    const fields = new Map();
+    function drawLines() {
+      const accepted = new Map();
+      for (const receiptId of checkedReceipts()) {
+        for (const line of receipts.get(receiptId).lines) {
+          if (line.acceptedMilli > 0) accepted.set(line.productId, (accepted.get(line.productId) || 0) + line.acceptedMilli);
+        }
+      }
+      const previous = new Map(fields);
+      fields.clear();
+      rows.replaceChildren(...order.items.filter(item => accepted.has(item.productId)).map(item => {
+        const old = previous.get(item.productId);
+        const qty = input('Facturadas de ' + item.name, {required: true, inputMode: 'decimal', value: old?.qty.field.value || ''});
+        const cost = input('Costo facturado de ' + item.name + ' (MXN)', {
+          required: true, inputMode: 'decimal', value: old?.cost.field.value || '',
+        });
+        fields.set(item.productId, {qty, cost});
+        return element('fieldset', null, [
+          element('legend', item.name),
+          element('p', showQty(item.orderedMilli) + ' en pedido · ' + showQty(accepted.get(item.productId)) +
+            ' aceptadas en la selección (' + item.unit + ')' + (item.unitCostCents == null
+              ? ' · Sin costo de referencia en el pedido' : ' · Costo de pedido ' + money(item.unitCostCents))),
+          qty.label, cost.label,
+        ]);
+      }));
+    }
+    const selectors = element('fieldset', null, [element('legend', 'Entregas incluidas en la factura'),
+      ...choices.map(choice => choice.label)]);
+    section.append(form('Conciliar factura', operation('compras', async check => {
+      const receiptIds = checkedReceipts();
+      if (!receiptIds.length) throw new Error('Selecciona al menos una entrega aprobada.');
+      await write(root + '/invoices', {
+        reference: reference.field.value, invoiceDate: date.field.value, subtotalCents: amount(subtotal.field, 2),
+        receiptIds, lines: [...fields].map(([productId, line]) => ({
+          productId, quantityMilli: amount(line.qty.field, 3), unitCostCents: amount(line.cost.field, 2),
+        })),
+      });
+      if (check()) await reloadOrder(check);
+    }), [reference.label, date.label, selectors, rows, subtotal.label]));
+    return section;
   }
 
   async function openOrder(id, valid, receiptId = null) {
@@ -200,20 +309,29 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       })));
     const lines = element('ul', null, order.items.map(item => element('li',
       item.name + ' · ' + showQty(item.orderedMilli) + ' pedidas · ' + showQty(item.receivedMilli) +
-      ' recibidas · ' + showQty(item.pendingMilli) + ' pendientes (' + item.unit + ')' +
+      ' aceptadas · ' + showQty(item.pendingMilli) + ' pendientes (' + item.unit + ')' +
+      (item.damagedMilli ? ' · ' + showQty(item.damagedMilli) + ' dañadas' : '') +
       (item.unitCostCents === null ? '' : ' · ' + money(item.unitCostCents) + ' por unidad'))));
     panel.replaceChildren(element('h3', order.supplier + ' · ' + orderLabels[order.status]), ...controls, lines);
     if (['issued', 'partial'].includes(order.status)) {
       const reference = input('Referencia de entrega', {required: true, maxLength: 120});
-      const amounts = order.items.map(item => input('Recibidas de ' + item.name, {inputMode: 'decimal'}));
+      const amounts = order.items.map(item => ({
+        delivered: input('Entregadas de ' + item.name, {inputMode: 'decimal'}),
+        damaged: input('Dañadas de ' + item.name, {inputMode: 'decimal'}),
+      }));
       panel.append(form('Registrar entrega para revisión', operation('compras', async check => {
+        const qty = entry => entry.field.value.trim() ? amount(entry.field, 3) : 0;
         const receipt = order.items.map((item, index) => ({
-          productId: item.productId, quantityMilli: amounts[index].field.value.trim() ?
-            amount(amounts[index].field, 3) : 0,
-        })).filter(line => line.quantityMilli > 0);
-        await write(root + '/receipts', {shipmentRef: reference.field.value, lines: receipt});
+          productId: item.productId, quantityMilli: qty(amounts[index].delivered),
+          damagedMilli: qty(amounts[index].damaged),
+        }));
+        if (receipt.some(line => line.damagedMilli > line.quantityMilli)) {
+          throw new Error('Las unidades dañadas deben estar incluidas en las entregadas.');
+        }
+        await write(root + '/receipts', {shipmentRef: reference.field.value, lines: receipt.filter(line => line.quantityMilli > 0)});
         if (check()) await openOrder(id, check);
-      }), [reference.label, ...amounts.map(entry => entry.label)]));
+      }), [reference.label, element('p', 'Incluye las unidades dañadas en el total entregado. Solo las unidades en buen estado entran al inventario.'),
+        ...amounts.flatMap(entry => [entry.delivered.label, entry.damaged.label])]));
     }
     panel.append(element('h3', 'Recepciones'));
     for (const receipt of order.receipts) {
@@ -229,8 +347,13 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       if (receipt.approver) card.append(element('p', 'Aprobó: ' + receipt.approver));
       if (receipt.excessReason) card.append(element('p', 'Motivo del excedente: ' + receipt.excessReason));
       const product = new Map(order.items.map(item => [item.productId, item]));
-      card.append(element('ul', null, (receipt.lines || []).map(line =>
-        element('li', product.get(line.productId)?.name + ' · ' + showQty(line.quantityMilli)))));
+      card.append(element('ul', null, (receipt.lines || []).map(line => {
+        const item = product.get(line.productId);
+        const accepted = line.acceptedMilli ?? line.quantityMilli;
+        const label = item ? item.name + ' (' + item.unit + ')' : 'Artículo de la recepción';
+        return element('li', label + ' · ' + showQty(line.quantityMilli) +
+          ' entregadas · ' + showQty(line.damagedMilli || 0) + ' dañadas · ' + showQty(accepted) + ' en buen estado');
+      })));
       if (receipt.status === 'awaiting_approval') {
         const reason = input('Motivo si apruebas un excedente', {maxLength: 180});
         card.append(form('Aprobar recepción', operation('compras', async check => {
@@ -243,30 +366,83 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       }
       panel.append(card);
     }
+    if (order.status !== 'draft') {
+      panel.append(invoiceSection(order, root, check => openOrder(id, check, receiptId)));
+    }
     status('compras-status', '');
     panel.querySelector('[data-selected-receipt]')?.focus();
   }
 
-  async function loadTasks(valid) {
-    const [tasks, team] = await Promise.all([api(taskPath), api('/api/tenant/members')]);
+  const taskViews = {overdue: 'Vencidas', open: 'Pendientes', completed: 'Completadas', archived: 'Archivadas'};
+  const taskPageSize = 30;
+
+  function taskLink(view, offset = 0) {
+    return '#/tareas?estado=' + view + (offset ? '&desde=' + offset : '');
+  }
+
+  async function loadTasks(valid, view = 'open', offset = 0) {
+    const [tasks, team] = await Promise.all([
+      api(taskPath + '?view=' + view + '&limit=' + taskPageSize + '&offset=' + offset), api('/api/tenant/members'),
+    ]);
     if (!valid()) return;
     const employees = team.items.filter(item => item.role === 'employee' && item.active);
     const choices = [['', 'Sin asignar'], ...employees.map(item => [item.userId, item.name || item.email])];
     const panel = $('tareas-body');
-    panel.replaceChildren(element('h3', 'Nueva tarea'));
     function taskForm(task) {
       const title = input('Tarea', {required: true, maxLength: 120, value: task?.title || ''});
-      const assigned = select('Asignar a', choices, task?.employeeId || '');
-      const active = input('Activa', {type: 'checkbox', checked: task?.active ?? true});
+      const options = task?.employeeId && !choices.some(([id]) => id === task.employeeId)
+        ? [...choices, [task.employeeId, (task.employeeName || 'Empleado') + ' (acceso inactivo)']] : choices;
+      const assigned = select('Asignar a', options, task?.employeeId || '');
+      const due = input('Fecha límite (opcional)', {type: 'date', value: task?.dueDate || ''});
       return form(task ? 'Guardar tarea' : 'Crear tarea', operation('tareas', async check => {
-        await write(task ? taskPath + '/' + task.id : taskPath, {
-          title: title.field.value, employeeId: assigned.field.value || null, active: active.field.checked,
+        const saved = await write(task ? taskPath + '/' + task.id : taskPath, {
+          title: title.field.value, employeeId: assigned.field.value || null,
+          active: task?.active ?? true, dueDate: due.field.value || null,
         }, task ? 'PATCH' : 'POST');
-        if (check()) await loadTasks(check);
-      }), [title.label, assigned.label, active.label]);
+        if (!check() || !valid()) return;
+        if (!task && saved.status && saved.status !== view) {
+          location.hash = taskLink(saved.status);
+          return;
+        }
+        await loadTasks(check, view, offset);
+        if (check()) status('tareas-status', task ? 'Tarea actualizada.' : 'Tarea creada.');
+      }), [title.label, assigned.label, due.label]);
     }
-    panel.append(taskForm(null), element('h3', 'Tareas del negocio'));
-    for (const task of tasks.items) panel.append(element('fieldset', null, [element('legend', task.title), taskForm(task)]));
+    const filters = element('nav');
+    filters.className = 'row task-filters';
+    filters.setAttribute('aria-label', 'Estado de las tareas');
+    for (const [key,label] of Object.entries(taskViews)) {
+      const anchor = link(label + ' (' + (tasks.counts?.[key] || 0) + ')', taskLink(key));
+      if (view === key) anchor.setAttribute('aria-current', 'page');
+      filters.append(anchor);
+    }
+    const list = element('ul');
+    list.className = 'records';
+    for (const task of tasks.items) {
+      const row = element('li', null, [element('strong', task.title)]);
+      const deadline = task.dueDate ? task.dueDate.split('-').reverse().join('/') : null;
+      row.append(element('p', [
+        task.employeeName || 'Sin asignar', deadline ? 'Fecha límite ' + deadline : 'Sin fecha límite',
+        task.completedAt ? 'Completada por ' + (task.completedByName || 'el empleado asignado')
+          + ' · ' + formatTimestamp(task.completedAt) : null,
+      ].filter(Boolean).join(' · ')));
+      if (!task.completedAt) {
+        row.append(element('details', null, [element('summary', 'Editar tarea'), taskForm(task)]));
+      }
+      row.append(button(task.active ? 'Archivar tarea' : 'Restaurar tarea', operation('tareas', async check => {
+        await write(taskPath + '/' + task.id, {
+          title: task.title, employeeId: task.employeeId, dueDate: task.dueDate, active: !task.active,
+        }, 'PATCH');
+        if (check() && valid()) await loadTasks(check, view, offset);
+      })));
+      list.append(row);
+    }
+    panel.replaceChildren(filters, element('h3', taskViews[view]),
+      tasks.items.length ? list : element('p', 'No hay tareas en este estado.'));
+    if (offset) panel.append(link('Tareas anteriores', taskLink(view, Math.max(0, offset - taskPageSize))));
+    if (tasks.hasMore) panel.append(link('Más tareas', taskLink(view, offset + taskPageSize)));
+    panel.append(element('details', null, [element('summary', 'Nueva tarea'), taskForm(null)]),
+      button('Actualizar tareas', operation('tareas', check => loadTasks(check, view, offset))));
     status('tareas-status', '');
   }
 
@@ -390,7 +566,84 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('ajustes-status', '');
   }
 
-  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings, cierre: loadClosing};
+  function cashMovements(shift, late, people, valid) {
+    const label = late ? 'Ver ventas que llegaron después del conteo' : 'Ver movimientos incluidos en el conteo';
+    const rows = element('ul');
+    const panel = element('div');
+    async function page(check, offset) {
+      const path = '/api/owner/till/shifts/' + shift.id + '/movements?late=' + late + '&offset=' + offset;
+      const data = await api(path);
+      if (!check() || !valid()) return;
+      const kinds = {sale: 'Venta en efectivo', in: 'Entrada', out: 'Salida'};
+      const tenders = {cash: 'Efectivo', transfer: 'Transferencia', other: 'Otro medio'};
+      rows.replaceChildren(...data.items.map(move => {
+        const details = [formatTimestamp(move.occurredAt), people[move.actorId], move.fiadoEntryId ? '' : move.reason].filter(Boolean);
+        const kind = move.fiadoEntryId ? 'Abono a fiado' : kinds[move.kind];
+        if (late) details.push('Sincronizada ' + formatTimestamp(move.recordedAt));
+        const row = element('li', kind + ' · ' + tenders[move.tender] + ' · ' + money(move.amountCents));
+        row.append(element('p', details.join(' · ')));
+        if (move.saleId) row.append(element('p', 'Folio ' + move.saleId));
+        return row;
+      }));
+      panel.replaceChildren(rows);
+      if (!data.items.length) panel.append(element('p', 'Sin movimientos.'));
+      if (offset) panel.append(button('Anteriores', operation('caja', next => page(next, offset - 30))));
+      if (data.hasMore) panel.append(button('Siguientes', operation('caja', next => page(next, offset + 30))));
+      status('caja-status', '');
+    }
+    return element('div', null, [button(label, operation('caja', check => page(check, 0))), panel]);
+  }
+
+  async function loadDrawer(valid, offset = 0) {
+    const data = await api('/api/owner/till?offset=' + offset);
+    if (!valid()) return;
+    const panel = $('caja-body');
+    const labels = {delivered: 'Por revisar', accepted: 'Aceptada', observed: 'Observada'};
+    panel.replaceChildren(button('Actualizar entregas', operation('caja', check => loadDrawer(check, offset))));
+    if (!data.items.length) panel.append(element('p', 'Todavía no hay entregas de caja.'));
+    for (const shift of data.items) {
+      const card = element('article', null, [
+        element('h3', formatTimestamp(shift.deliveredAt || shift.countedAt || shift.openedAt) + ' · ' + labels[shift.status]),
+      ]);
+      const values = [
+        ['Fondo inicial', shift.openingFloatCents], ['Efectivo esperado al contar', shift.expectedCents],
+        ['Efectivo contado', shift.countedCents], ['Diferencia', shift.varianceCents],
+      ];
+      card.append(element('dl', null, values.flatMap(([label, amount]) => [
+        element('dt', label), element('dd', amount === null ? 'Sin registro' : money(amount)),
+      ])));
+      const recordedBy = [data.people[shift.openedBy] && 'Abrió ' + data.people[shift.openedBy],
+        data.people[shift.countedBy] && 'Contó ' + data.people[shift.countedBy],
+        data.people[shift.deliveredBy] && 'Entregó ' + data.people[shift.deliveredBy]].filter(Boolean);
+      if (recordedBy.length) card.append(element('p', recordedBy.join(' · ')));
+      card.append(cashMovements(shift, false, data.people, valid));
+      if (shift.lateCount) {
+        card.append(element('p', 'Ventas sincronizadas después del conteo: ' + shift.lateCount + ' · ' + money(shift.lateCents) +
+          '. La diferencia original se conserva.'), cashMovements(shift, true, data.people, valid));
+      }
+      if (shift.status === 'delivered') {
+        const decision = select('Decisión', [['', 'Elige una decisión'], ['accepted', 'Aceptar entrega'], ['observed', 'Registrar observación']]);
+        decision.field.required = true;
+        const reason = input('Motivo de la revisión', {required: true, maxLength: 300});
+        card.append(form('Guardar revisión', operation('caja', async check => {
+          await write('/api/owner/till/shifts/' + shift.id + '/review', {
+            decision: decision.field.value, reason: reason.field.value.trim(), lateCount: shift.lateCount,
+          });
+          if (check() && valid()) await loadDrawer(check, offset);
+        }), [decision.label, reason.label]));
+      } else if (shift.reviewReason) {
+        card.append(element('p', [data.people[shift.reviewedBy],
+          shift.reviewedAt && formatTimestamp(shift.reviewedAt), shift.reviewReason].filter(Boolean).join(' · ')));
+      }
+      panel.append(card);
+    }
+    if (offset) panel.append(button('Entregas anteriores', operation('caja', check => loadDrawer(check, offset - 20))));
+    if (data.hasMore) panel.append(button('Más entregas', operation('caja', check => loadDrawer(check, offset + 20))));
+    status('caja-status', '');
+  }
+
+  const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings,
+    cierre: loadClosing, caja: loadDrawer};
   return {
     load(section, search) {
       if (!loaders[section]) return false;
@@ -403,9 +656,16 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
           const receiptId = search.get('recepcion');
           if (!uuidPattern.test(id) || (receiptId !== null && !uuidPattern.test(receiptId))) throw unavailable();
           await openOrder(id, valid, receiptId);
+        } else if (section === 'compras' && search.get('proveedores') === '1') {
+          await loadSuppliers(valid);
         } else if (section === 'compras' && ['por_aprobar', 'pendientes', 'sin_avance'].includes(search.get('filtro'))) {
           const offset = Number(search.get('desde'));
           await loadPurchaseQueue(valid, search.get('filtro'), Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
+        } else if (section === 'tareas') {
+          const view = search.get('estado');
+          const offset = Number(search.get('desde'));
+          await loadTasks(valid, Object.hasOwn(taskViews, view) ? view : 'open',
+            Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
         } else if (section === 'soporte' && search.has('folio')) {
           const folio = search.get('folio');
           if (!uuidPattern.test(folio)) throw unavailable();
