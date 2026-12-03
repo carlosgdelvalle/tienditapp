@@ -102,7 +102,8 @@ def runtime(tmp_path_factory):
         _provision_service_role(cluster["superuser_dsn"])
         inbox: list[tuple[str, str]] = []
         app = create_production_app(
-            env={**_prod_env(cluster["service_dsn"]), "SECURE_COOKIES": "false"},
+            env={**_prod_env(cluster["service_dsn"]), "SECURE_COOKIES": "false",
+                 "ABARPAY_INVENTORY_V2": "1", "ABARPAY_INVENTORY_RECEIVING": "1"},
             phone_settings=PhoneSettings(
                 secrets.token_bytes(32),
                 lambda number, code: inbox.append((number, code)),
@@ -907,3 +908,157 @@ def test_fiado_credit_due_dates_owner_approval_and_gratis_export_in_two_business
         assert owner.client.patch(my_path + "/credit-terms", headers=headers, json=reset).json() == reset
         assert owner.client.get(my_path).json()["items"] == detail["items"]
         assert runtime.client.get("/api/owner/fiado/export", headers=employee.auth).status_code in {401, 403}
+
+
+def test_purchase_supplier_invoice_and_partial_deliveries_in_two_businesses(runtime: Runtime):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date
+
+    root = "/api/owner/purchases"
+    owners = [_signup_owner(runtime, store_name=f"Compras {label} SIMULADO") for label in ("Norte", "Sur")]
+    products = [_create_product(owner, "Cuaderno SIMULADO")["id"] for owner in owners]
+    employee = _enroll_phone(runtime)
+
+    def post(client, path, body, auth, key=None):
+        return client.post(path, json=body, headers={**auth, "Idempotency-Key": key or str(uuid.uuid4())})
+
+    supplier_body = {"name": "Distribuidor SIMULADO", "contact": "Contacto de prueba"}
+    shared_key = str(uuid.uuid4())
+    suppliers = []
+    orders = []
+    for owner, product in zip(owners, products, strict=True):
+        invitation = _create_invite(owner, employee.phone, can_inventory=True, can_sell=False, can_fiado=False)
+        assert _accept_invite(runtime.client, invitation["token"], employee, name="Receptor SIMULADO").status_code == 200
+        auth = _owner_headers(owner)
+        supplier = post(owner.client, root + "/suppliers", supplier_body, auth, shared_key)
+        assert supplier.status_code == 201, supplier.text
+        assert post(owner.client, root + "/suppliers", supplier_body, auth, shared_key).json() == supplier.json()
+        assert post(owner.client, root + "/suppliers", {**supplier_body, "name": " distribuidor simulado "},
+                    auth).status_code == 409
+        supplier_id = supplier.json()["id"]
+        suppliers.append(supplier_id)
+        purchase = {"supplierId": supplier_id, "lines": [
+            {"productId": product, "quantityMilli": 12000, "unitCostCents": 300},
+        ]}
+        order = post(owner.client, root + "/orders", purchase, auth)
+        assert order.status_code == 201, order.text
+        orders.append(order.json()["id"])
+        assert post(owner.client, root + "/orders", purchase, auth).status_code == 201
+        assert len(owner.client.get(root + "/suppliers").json()["items"]) == 1
+        renamed = {"name": "Distribuidor actualizado SIMULADO", "contact": "Otro contacto", "active": False}
+        edited = owner.client.patch(root + "/suppliers/" + supplier_id, json=renamed, headers=auth)
+        assert edited.status_code == 200, edited.text
+        assert post(owner.client, root + "/orders", purchase, auth).status_code == 409
+        assert owner.client.get(root + "/orders/" + orders[-1]).json()["supplier"] == supplier_body["name"]
+
+    receipts = []
+    for index, (owner, order, product) in enumerate(zip(owners, orders, products, strict=True)):
+        mobile = f"/api/mobile/{owner.tenant_id}/inventory/v2"
+        auth = _owner_headers(owner)
+        resource = root + "/orders/" + order
+        assert post(owner.client, root + "/orders", {"supplierId": suppliers[1-index], "lines": [
+            {"productId": product, "quantityMilli": 1000},
+        ]}, auth).status_code == 404
+        assert owner.client.patch(root + "/suppliers/" + suppliers[1-index], json=supplier_body, headers=auth).status_code == 404
+        assert post(owner.client, resource + "/issue", {}, auth).status_code == 200
+        batch = []
+        for number, qty, damage, state in ((1, 8000, 1000, "partial"), (2, 5000, 0, "received")):
+            delivery = {"shipmentRef": f"Entrega {number} SIMULADO", "lines": [
+                {"productId": product, "quantityMilli": qty, "damagedMilli": damage},
+            ]}
+            key = str(uuid.uuid4())
+            intake = post(runtime.client, mobile + f"/orders/{order}/receipts", delivery, employee.auth, key)
+            assert intake.status_code == 201, intake.text
+            assert post(runtime.client, mobile + f"/orders/{order}/receipts", delivery, employee.auth, key).json() == intake.json()
+            receipt = intake.json()["id"]
+            batch.append(receipt)
+            invoice = {"reference": "Factura SIMULADA", "invoiceDate": date.today().isoformat(),
+                       "receiptIds": [receipt], "subtotalCents": (qty - damage) * 300 // 1000,
+                       "lines": [{"productId": product, "quantityMilli": qty - damage, "unitCostCents": 300}]}
+            assert post(owner.client, resource + "/invoices", invoice, auth).status_code == 409
+            assert post(runtime.client, resource + "/invoices", invoice, employee.auth).status_code in {401, 403}
+            approved = post(owner.client, root + f"/receipts/{receipt}/approve", {}, auth)
+            assert approved.status_code == 200 and approved.json()["orderStatus"] == state
+
+            if index == 0:
+                invoice["reference"] += f" {number}"
+                if number == 1:
+                    billed_damage = {**invoice, "subtotalCents": 2400, "lines": [
+                        {**invoice["lines"][0], "quantityMilli": 8000},
+                    ]}
+                    assert post(owner.client, resource + "/invoices", billed_damage, auth).status_code == 409
+                    wrong_price = {**invoice, "subtotalCents": 2170, "lines": [
+                        {**invoice["lines"][0], "unitCostCents": 310},
+                    ]}
+                    assert post(owner.client, resource + "/invoices", wrong_price, auth).status_code == 409
+                    assert post(owner.client, resource + "/invoices", {**invoice, "subtotalCents": 2101}, auth).status_code == 422
+                    assert owner.client.get(resource).json()["items"][0]["pendingMilli"] == 5000
+                key = str(uuid.uuid4())
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    matches = list(executor.map(lambda _: post(owner.client, resource + "/invoices", invoice, auth, key), range(2)))
+                assert [match.status_code for match in matches] == [201, 201]
+                assert matches[0].json() == matches[1].json()
+                assert matches[0].json()["match"] == "matched"
+                assert post(owner.client, resource + "/invoices", invoice, auth).status_code == 409
+            else:
+                if number == 2:
+                    assert post(owner.client, resource + "/invoices", {**invoice, "receiptIds": [receipts[0][0]]},
+                                auth).status_code == 404
+                    grouped = {**invoice, "reference": "Factura SIMULADA 1", "receiptIds": batch, "subtotalCents": 3600,
+                               "lines": [{"productId": product, "quantityMilli": 12000, "unitCostCents": 300}]}
+                    result = post(owner.client, resource + "/invoices", grouped, auth)
+                    assert result.status_code == 201 and result.json()["match"] == "matched", result.text
+        receipts.append(batch)
+        detail = owner.client.get(resource).json()
+        assert detail["status"] == "received"
+        assert len(detail["invoices"]) == (2 if index == 0 else 1)
+        assert sum(invoice["subtotalCents"] for invoice in detail["invoices"]) == 3600
+        assert sum(line["quantityMilli"] for invoice in detail["invoices"] for line in invoice["lines"]) == 12000
+        employee_view = runtime.client.get(mobile + "/orders/" + order, headers=employee.auth).json()
+        assert "invoices" not in employee_view and "supplierId" not in employee_view
+        assert "unitCostCents" not in employee_view["items"][0]
+        assert owners[1-index].client.get(resource).status_code == 404
+        with psycopg.connect(runtime.admin_dsn) as conn:
+            assert conn.execute("SELECT stock_milli FROM products WHERE id=%s", (product,)).fetchone() == (17000,)
+            assert conn.execute("SELECT delta_milli FROM inventory_movements WHERE receipt_id=ANY(%s::uuid[]) ORDER BY delta_milli",
+                                (batch,)).fetchall() == [(5000,), (7000,)]
+
+
+def test_purchase_invoice_without_legacy_order_price_and_fractional_quantity(runtime: Runtime):
+    owner = _signup_owner(runtime, store_name="Compra histórica SIMULADA")
+    auth = _owner_headers(owner)
+    piece = _create_product(owner, "Empaque SIMULADO")["id"]
+    measured = owner.client.post("/api/catalog", headers=auth, json={
+        "name": "Grano SIMULADO", "unit": "kg", "priceCents": 1000, "stockMilli": 5000,
+    }).json()["id"]
+    root = "/api/owner/purchases"
+
+    def send(path, body):
+        return owner.client.post(path, headers={**auth, "Idempotency-Key": str(uuid.uuid4())}, json=body)
+
+    order = send(root + "/orders", {"supplier": "Proveedor histórico SIMULADO", "lines": [
+        {"productId": piece, "quantityMilli": 1000},
+        {"productId": measured, "quantityMilli": 1005, "unitCostCents": 199},
+    ]})
+    assert order.status_code == 201, order.text
+    resource = root + "/orders/" + order.json()["id"]
+    assert send(resource + "/issue", {}).status_code == 200
+    delivery = send(resource + "/receipts", {"shipmentRef": "Legada SIMULADA", "lines": [
+        {"productId": piece, "quantityMilli": 1000}, {"productId": measured, "quantityMilli": 1005},
+    ]})
+    assert delivery.status_code == 201, delivery.text
+    receipt = delivery.json()["id"]
+    assert send(root + "/receipts/" + receipt + "/approve", {}).status_code == 200
+
+    body = {"reference": "Factura histórica SIMULADA", "invoiceDate": "2026-12-02",
+            "receiptIds": [receipt], "subtotalCents": 250, "lines": [
+                {"productId": piece, "quantityMilli": 1000, "unitCostCents": 50},
+                {"productId": measured, "quantityMilli": 1005, "unitCostCents": 199},
+            ]}
+    billed = send(resource + "/invoices", body)
+    assert billed.status_code == 201 and billed.json()["match"] == "quantity_only", billed.text
+    detail = owner.client.get(resource).json()
+    assert detail["supplier"] == "Proveedor histórico SIMULADO" and detail["supplierId"] is None
+    invoice, = detail["invoices"]
+    assert invoice["subtotalCents"] == 250
+    assert {line["productId"]: line["orderedUnitCostCents"] for line in invoice["lines"]} == {piece: None, measured: 199}

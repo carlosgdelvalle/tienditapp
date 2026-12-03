@@ -133,8 +133,37 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('compras-status', data.items.length ? '' : 'No hay resultados para este filtro.');
   }
 
+  async function loadSuppliers(valid) {
+    const {items} = await api(purchases + '/suppliers');
+    if (!valid()) return;
+    const panel = $('compras-body');
+    function supplierForm(supplier) {
+      const name = input('Nombre del proveedor', {required: true, maxLength: 120, value: supplier?.name || ''});
+      const contact = input('Contacto (opcional)', {maxLength: 160, value: supplier?.contact || ''});
+      const active = input('Proveedor activo', {type: 'checkbox', checked: supplier?.active ?? true});
+      active.label.className = 'choice';
+      return form(supplier ? 'Guardar proveedor' : 'Agregar proveedor', operation('compras', async check => {
+        await write(purchases + '/suppliers' + (supplier ? '/' + supplier.id : ''), {
+          name: name.field.value, contact: contact.field.value, active: active.field.checked,
+        }, supplier ? 'PATCH' : 'POST');
+        if (check() && valid()) {
+          await loadSuppliers(check);
+          if (check()) status('compras-status', 'Proveedor guardado.');
+        }
+      }), [name.label, contact.label, ...(supplier ? [active.label] : [])]);
+    }
+    panel.replaceChildren(link('Volver a pedidos', '#/compras'), element('h3', 'Proveedores'),
+      supplierForm(), ...items.map(supplier => element('details', null, [
+        element('summary', supplier.name + (supplier.active ? '' : ' · Archivado')),
+        supplierForm(supplier),
+      ])));
+    status('compras-status', '');
+  }
+
   async function loadPurchases(valid) {
-    const [data, catalog] = await Promise.all([api(purchases + '/orders'), api('/api/catalog')]);
+    const [data, catalog, directory] = await Promise.all([
+      api(purchases + '/orders'), api('/api/catalog'), api(purchases + '/suppliers'),
+    ]);
     if (!valid()) return;
     const panel = $('compras-body');
     const list = element('ul');
@@ -142,13 +171,15 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
       list.append(element('li', null, [link(order.supplier + ' · ' + orderLabels[order.status], '#/compras?pedido=' + order.id)]));
     }
     if (!data.items.length) list.append(element('li', 'Todavía no hay pedidos.'));
-    const supplier = input('Proveedor', {required: true, maxLength: 120});
+    const suppliers = directory.items.filter(item => item.active);
+    const supplier = select('Proveedor', [['', 'Elige un proveedor'], ...suppliers.map(item => [item.id, item.name])]);
+    supplier.field.required = true;
     const rows = element('div');
     const products = (catalog.items || catalog.products || []).filter(p => p.kind === 'producto' && !p.unlimitedStock);
     const lines = [];
     function addLine() {
       if (lines.length >= 100) return;
-      const product = select('Producto', products.map(p => [p.id, p.name + ' (' + units(p) + ')']));
+      const product = select('Producto', [['', 'Elige un producto'], ...products.map(p => [p.id, p.name + ' (' + units(p) + ')'])]);
       product.field.required = true;
       const qty = input('Cantidad', {required: true, inputMode: 'decimal'});
       const cost = input('Costo unitario MXN', {inputMode: 'decimal'});
@@ -163,21 +194,99 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     }
     addLine();
     const queues = element('div', null, [
+      link('Proveedores', '#/compras?proveedores=1'),
       link('Recepciones por aprobar', '#/compras?filtro=por_aprobar'),
       link('Pedidos con cantidades pendientes', '#/compras?filtro=pendientes'),
       link('Entregas sin avance', '#/compras?filtro=sin_avance'),
     ]);
     queues.className = 'row';
-    panel.replaceChildren(queues, list, element('h3', 'Nuevo pedido'), products.length ?
+    panel.replaceChildren(queues, list, element('h3', 'Nuevo pedido'), products.length && suppliers.length ?
       form('Guardar borrador', operation('compras', async check => {
-        const result = await write(purchases + '/orders', {supplier: supplier.field.value, lines: lines.map(line => ({
+        const result = await write(purchases + '/orders', {supplierId: supplier.field.value, lines: lines.map(line => ({
           productId: line.product.field.value, quantityMilli: amount(line.qty.field, 3),
           unitCostCents: line.cost.field.value.trim() ? amount(line.cost.field, 2) : null,
         }))});
         if (check()) location.hash = '/compras?pedido=' + result.id;
       }), [supplier.label, rows, button('Agregar línea', addLine)]) :
-      element('p', 'Agrega un producto con inventario para crear un pedido.'));
+      element('p', suppliers.length ? 'Agrega un producto con inventario para crear un pedido.'
+        : 'Agrega un proveedor activo para crear un pedido.'));
     status('compras-status', '');
+  }
+
+  function invoiceSection(order, root, reloadOrder) {
+    const invoices = order.invoices || [];
+    const items = new Map(order.items.map(item => [item.productId, item]));
+    const receipts = new Map(order.receipts.map(receipt => [receipt.id, receipt]));
+    const billed = new Set(invoices.flatMap(invoice => invoice.receiptIds));
+    const section = element('section', null, [element('h3', 'Facturas')]);
+    for (const invoice of invoices) {
+      const quantityOnly = invoice.lines.some(line => line.orderedUnitCostCents === null);
+      section.append(element('section', null, [
+        element('h4', invoice.reference + ' · ' + (quantityOnly ? 'Cantidades conciliadas' : 'Conciliada')),
+        element('p', invoice.invoiceDate.split('-').reverse().join('/') + ' · Subtotal ' + money(invoice.subtotalCents)),
+        element('p', 'Entregas: ' + invoice.receiptIds.map(id => receipts.get(id).shipmentRef).join(', ')),
+        element('ul', null, invoice.lines.map(line => element('li',
+          items.get(line.productId).name + ' · ' + showQty(line.quantityMilli) + ' facturadas · ' +
+          money(line.unitCostCents) + ' por unidad' + (line.orderedUnitCostCents === null ? ' · Sin costo en el pedido' : '')))),
+      ]));
+    }
+    const eligible = order.receipts.filter(receipt => receipt.status === 'approved' && !billed.has(receipt.id) &&
+      (receipt.lines || []).some(line => line.acceptedMilli > 0));
+    if (!eligible.length) {
+      section.append(element('p', 'No hay entregas aprobadas por conciliar.'));
+      return section;
+    }
+    const reference = input('Folio de factura', {required: true, maxLength: 120});
+    const date = input('Fecha de factura', {type: 'date', required: true});
+    const subtotal = input('Subtotal de factura sin impuestos (MXN)', {required: true, inputMode: 'decimal'});
+    const rows = element('div');
+    const choices = eligible.map(receipt => {
+      const checkbox = input(receipt.shipmentRef, {type: 'checkbox', value: receipt.id});
+      checkbox.label.className = 'choice';
+      checkbox.field.addEventListener('change', drawLines);
+      return checkbox;
+    });
+    const checkedReceipts = () => choices.filter(choice => choice.field.checked).map(choice => choice.field.value);
+    const fields = new Map();
+    function drawLines() {
+      const accepted = new Map();
+      for (const receiptId of checkedReceipts()) {
+        for (const line of receipts.get(receiptId).lines) {
+          if (line.acceptedMilli > 0) accepted.set(line.productId, (accepted.get(line.productId) || 0) + line.acceptedMilli);
+        }
+      }
+      const previous = new Map(fields);
+      fields.clear();
+      rows.replaceChildren(...order.items.filter(item => accepted.has(item.productId)).map(item => {
+        const old = previous.get(item.productId);
+        const qty = input('Facturadas de ' + item.name, {required: true, inputMode: 'decimal', value: old?.qty.field.value || ''});
+        const cost = input('Costo facturado de ' + item.name + ' (MXN)', {
+          required: true, inputMode: 'decimal', value: old?.cost.field.value || '',
+        });
+        fields.set(item.productId, {qty, cost});
+        return element('fieldset', null, [
+          element('legend', item.name),
+          element('p', showQty(item.orderedMilli) + ' en pedido · ' + showQty(accepted.get(item.productId)) +
+            ' aceptadas en la selección (' + item.unit + ')' + (item.unitCostCents == null
+              ? ' · Sin costo de referencia en el pedido' : ' · Costo de pedido ' + money(item.unitCostCents))),
+          qty.label, cost.label,
+        ]);
+      }));
+    }
+    const selectors = element('fieldset', null, [element('legend', 'Entregas incluidas en la factura'),
+      ...choices.map(choice => choice.label)]);
+    section.append(form('Conciliar factura', operation('compras', async check => {
+      const receiptIds = checkedReceipts();
+      if (!receiptIds.length) throw new Error('Selecciona al menos una entrega aprobada.');
+      await write(root + '/invoices', {
+        reference: reference.field.value, invoiceDate: date.field.value, subtotalCents: amount(subtotal.field, 2),
+        receiptIds, lines: [...fields].map(([productId, line]) => ({
+          productId, quantityMilli: amount(line.qty.field, 3), unitCostCents: amount(line.cost.field, 2),
+        })),
+      });
+      if (check()) await reloadOrder(check);
+    }), [reference.label, date.label, selectors, rows, subtotal.label]));
+    return section;
   }
 
   async function openOrder(id, valid, receiptId = null) {
@@ -256,6 +365,9 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
         }), [reason.label]));
       }
       panel.append(card);
+    }
+    if (order.status !== 'draft') {
+      panel.append(invoiceSection(order, root, check => openOrder(id, check, receiptId)));
     }
     status('compras-status', '');
     panel.querySelector('[data-selected-receipt]')?.focus();
@@ -494,6 +606,8 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
           const receiptId = search.get('recepcion');
           if (!uuidPattern.test(id) || (receiptId !== null && !uuidPattern.test(receiptId))) throw unavailable();
           await openOrder(id, valid, receiptId);
+        } else if (section === 'compras' && search.get('proveedores') === '1') {
+          await loadSuppliers(valid);
         } else if (section === 'compras' && ['por_aprobar', 'pendientes', 'sin_avance'].includes(search.get('filtro'))) {
           const offset = Number(search.get('desde'));
           await loadPurchaseQueue(valid, search.get('filtro'), Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
