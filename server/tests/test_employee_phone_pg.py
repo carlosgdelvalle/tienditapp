@@ -1062,3 +1062,219 @@ def test_purchase_invoice_without_legacy_order_price_and_fractional_quantity(run
     invoice, = detail["invoices"]
     assert invoice["subtotalCents"] == 250
     assert {line["productId"]: line["orderedUnitCostCents"] for line in invoice["lines"]} == {piece: None, measured: 199}
+
+
+def test_gross_margin_reconciles_two_businesses_and_preserves_sale_line_costs(runtime: Runtime):
+    import csv
+    import io
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from server.payments import apply_payment_pg
+
+    north = _signup_owner(runtime, store_name="Margen Aurora SIMULADO")
+    south = _signup_owner(runtime, store_name="Margen Beta SIMULADO")
+    report = "/api/owner/margin-report"
+    purchases = "/api/owner/purchases"
+    day = datetime.now(ZoneInfo("America/Mexico_City")).date()
+
+    def post(owner, path, body, *, mobile=False, key=None, expected=200):
+        identity = owner.identity.auth if mobile else _owner_headers(owner)
+        response = owner.client.post(path, json=body,
+                                     headers={**identity, "Idempotency-Key": key or str(uuid.uuid4())})
+        assert response.status_code == expected, response.text
+        return response.json()
+
+    def product(owner, name, price, unit="pieza", stock=0, kind="producto"):
+        response = owner.client.post("/api/catalog", headers=_owner_headers(owner), json={
+            "name": name, "unit": unit, "priceCents": price, "stockMilli": stock, "kind": kind,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()["id"]
+
+    def order(owner, article, cost, qty):
+        line = {"productId": article, "quantityMilli": qty}
+        if cost is not None:
+            line["unitCostCents"] = cost
+        result = post(owner, purchases + "/orders", {"supplier": "Proveedor SIMULADO", "lines": [line]}, expected=201)
+        path = purchases + "/orders/" + result["id"]
+        post(owner, path + "/issue", {})
+        return path
+
+    def receive(owner, path, article, qty, damaged=0, concurrent=False):
+        delivery = post(owner, path + "/receipts", {"shipmentRef": "SIMULADO " + uuid.uuid4().hex, "lines": [
+            {"productId": article, "quantityMilli": qty, "damagedMilli": damaged},
+        ]}, expected=201)
+        approval = purchases + "/receipts/" + delivery["id"] + "/approve"
+        key = str(uuid.uuid4())
+        if concurrent:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first, second = workers.map(lambda _: post(owner, approval, {}, key=key), range(2))
+                assert first == second
+        else:
+            post(owner, approval, {}, key=key)
+        return delivery["id"]
+
+    def cash(owner, article, qty, total, *, offline=None, key=None):
+        return post(owner, f"/api/owner/pos/{owner.tenant_id}/" + ("offline-sales" if offline else "sales"), {
+            "items": [{"productId": article, "qtyMilli": qty}], "cashReceivedCents": total, "expectedTotalCents": total,
+            **(offline or {}),
+        }, mobile=True, key=key)["saleId"]
+
+    assert north.client.get(report).status_code == 403
+    assert runtime.client.get(report).status_code == 401
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        for owner in (north, south):
+            conn.execute("INSERT INTO margin_pilot_grants(tenant_id,starts_on,ends_on,approved_by) VALUES (%s,%s,%s,'QA')",
+                         (owner.tenant_id, day-timedelta(days=1), day))
+    assert north.client.get(report + "/access").json()["periods"]
+    assert north.client.get(report, params={"start": day-timedelta(days=2), "end": day}).status_code == 403
+
+    article = product(north, "Cuaderno SIMULADO", 1000)
+    another = product(south, "Cuaderno SIMULADO", 1500)
+    service = product(north, "Servicio SIMULADO", 2000, kind="servicio")
+    receive(north, order(north, article, 600, 10000), article, 10000)
+    first = cash(north, article, 4000, 4000)
+    partial = order(north, article, 1200, 10000)
+    receipt = receive(north, partial, article, 8000, damaged=2000, concurrent=True)
+    assert north.client.get(partial).json()["items"][0]["pendingMilli"] == 4000
+
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        # The second sale price changes without a stock revision.
+        conn.execute("UPDATE products SET price_cents=1500 WHERE id=%s", (article,))
+        assert conn.execute("SELECT accepted_milli,unit_cost_cents FROM product_cost_history WHERE receipt_id=%s",
+                            (receipt,)).fetchall() == [(6000, 900)]
+    second = cash(north, article, 2000, 3000)
+    receive(north, partial, article, 4000)
+    cash(north, service, 1000, 2000)
+    receive(south, order(south, another, 2000, 2000), another, 2000)
+    cash(south, another, 1000, 1500)
+
+    conflict_article = product(north, "Conflicto SIMULADO", 1000, stock=1000)
+    path = f"/api/owner/pos/{north.tenant_id}/offline-lease"
+    lease = post(north, path, {}, mobile=True)
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        conn.execute("UPDATE products SET stock_milli=0 WHERE id=%s", (conflict_article,))
+    retry = str(uuid.uuid4())
+    payload = {"leaseId": lease["leaseId"], "occurredAt": lease["issuedAt"]}
+    conflict = cash(north, conflict_article, 1000, 1000, offline=payload, key=retry)
+    assert cash(north, conflict_article, 1000, 1000, offline=payload, key=retry) == conflict
+
+    result = north.client.get(report)
+    assert result.status_code == 200, result.text
+    assert result.headers["Cache-Control"] == "no-store"
+    summary = result.json()
+    totals = summary["totals"]
+    assert totals == {"salesCents": 10000, "coveredSalesCents": 7000, "costCents": 4200, "marginCents": 2800,
+                      "marginPercent": 40, "unknownSalesCents": 2000, "conflictSalesCents": 1000,
+                      "coveredLines": 2, "totalLines": 4, "amountCoveragePercent": 70, "lineCoveragePercent": 50}
+    lines = {row["saleId"]: row for row in summary["items"]}
+    assert lines[first]["costCents"] == 2400 and lines[second]["costCents"] == 1800
+    assert lines[conflict]["status"] == "conflict" and lines[conflict]["costCents"] is None
+    assert north.client.get(report, params={"limit": 1}).json()["hasMore"]
+    result = north.client.get(report, params={"output": "csv"})
+    rows = list(csv.reader(io.StringIO(result.text.lstrip("\ufeff"))))
+    assert ["Margen bruto en centavos MXN", "2800"] in rows
+    assert next(line for line in rows if line and line[0] == conflict)[-2:] == ["", ""]
+    assert south.client.get(report).json()["totals"]["marginCents"] == -500
+    assert south.client.get(report, params={"product": article}).json()["items"] == []
+    assert north.client.get(report, params={"product": article, "method": "cash", "employee": north.user_id}).json()["totals"]["totalLines"] == 2
+    assert north.client.get(report, params={"method": "codi"}).json()["items"] == []
+    assert runtime.client.get(report, headers=north.identity.auth).status_code == 401
+
+    measured = product(north, "Grano SIMULADO", 1000, unit="kg", stock=1000)
+    receive(north, order(north, measured, 101, 1000), measured, 1000)
+    unknown = cash(north, measured, 2000, 2000)
+    receive(north, order(north, measured, 101, 1000), measured, 1000)
+    fractional = cash(north, measured, 500, 500)
+    # The late sale was captured between two approved cost bases.
+    late = product(north, "Diferido SIMULADO", 1000)
+    receive(north, order(north, late, 600, 4000), late, 4000)
+    earlier = post(north, path, {}, mobile=True)
+    receive(north, order(north, late, 1200, 4000), late, 4000)
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        # Reconstruct whole-second ordering independently of test runner speed.
+        conn.execute("""UPDATE product_cost_history SET effective_at=to_timestamp(%s + CASE stock_revision
+                      WHEN 0 THEN -30 WHEN 1 THEN -20 ELSE 5 END) WHERE product_id=%s""",
+                     (earlier["issuedAt"], late))
+    offline = cash(north, late, 1000, 1000, offline={"leaseId": earlier["leaseId"], "occurredAt": earlier["issuedAt"]})
+    rows = {row["saleId"]: row for row in north.client.get(report).json()["items"]}
+    assert rows[unknown]["status"] == "unknown" and rows[fractional]["costCents"] == 51
+    assert rows[offline]["costCents"] == 600
+    ambiguous = cash(north, late, 1000, 1000, offline={"leaseId": earlier["leaseId"], "occurredAt": earlier["issuedAt"]+5})
+    rows = {row["saleId"]: row for row in north.client.get(report).json()["items"]}
+    assert rows[ambiguous]["reason"] == "ambiguous_cost_time"
+
+    damaged = receive(north, order(north, conflict_article, 400, 3000), conflict_article, 1000, damaged=1000)
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM product_cost_history WHERE receipt_id=%s", (damaged,)).fetchone() == (0,)
+    paid_receipt = receive(north, order(north, conflict_article, 0, 3000), conflict_article, 2000)
+    zero_cost_sale = cash(north, conflict_article, 1000, 1000)
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        assert conn.execute("SELECT stock_milli,accepted_milli,unit_cost_cents FROM product_cost_history WHERE receipt_id=%s",
+                            (paid_receipt,)).fetchone() == (1000, 2000, 0)
+    assert next(row for row in north.client.get(report).json()["items"]
+                if row["saleId"] == zero_cost_sale)["costCents"] == 0
+
+    with psycopg.connect(runtime.admin_dsn, row_factory=psycopg.rows.dict_row) as conn:
+        fixture = conn.execute("""INSERT INTO sales(tenant_id,store_id,employee_id,status,payment_method,
+                                  total_cents,charged_cents,codi_provenance,created_at)
+                       SELECT tenant_id,id,%s,'pending','pey',1500,1500,'commercial',
+                              (date_trunc('day',now() AT TIME ZONE 'America/Mexico_City') - interval '5 minutes')
+                                  AT TIME ZONE 'America/Mexico_City'
+                       FROM stores WHERE tenant_id=%s RETURNING id""", (north.user_id, north.tenant_id)).fetchone()
+        sale = fixture["id"]
+        line = conn.execute("""INSERT INTO sale_items(tenant_id,sale_id,product_id,name,unit,qty_milli,
+                                                       unit_price_cents,line_total_cents)
+                       VALUES (%s,%s,%s,'Cuaderno SIMULADO','pieza',1000,1500,1500) RETURNING id""",
+                            (north.tenant_id, sale, article)).fetchone()["id"]
+        conn.execute("""INSERT INTO sale_item_costs(tenant_id,sale_item_id,product_id,basis_revision,
+                                                     status,reason,unit_cost_cents,line_cost_cents)
+                       SELECT tenant_id,%s,product_id,stock_revision,'known','weighted_average',unit_cost_cents,600
+                       FROM product_cost_history WHERE product_id=%s AND unit_cost_cents=600 LIMIT 1""", (line, article))
+        conn.commit()
+        assert north.client.get(report, params={"method": "codi"}).json()["items"] == []
+        with conn.cursor() as cur:
+            # The production payment function remains the only transition.
+            cur.execute("SELECT set_config('app.tenant_id',%s,true)", (north.tenant_id,))
+            assert apply_payment_pg(cur, sale_id=sale, transaction_id="margin-verified", amount_cents=1500, source="webhook") == "applied"
+            assert apply_payment_pg(cur, sale_id=sale, transaction_id="margin-verified", amount_cents=1500, source="webhook") == "duplicate_transaction"
+            for provenance in ("demo", None):
+                row = cur.execute("""INSERT INTO sales(tenant_id,store_id,employee_id,status,payment_method,
+                                                       total_cents,charged_cents,codi_provenance)
+                       SELECT tenant_id,id,%s,'pending','pey',1500,1,%s FROM stores WHERE tenant_id=%s RETURNING id""",
+                                  (north.user_id, provenance, north.tenant_id)).fetchone()
+                assert apply_payment_pg(cur, sale_id=row["id"], transaction_id=f"margin-{provenance}",
+                                        amount_cents=1, source="webhook") == "applied"
+    codi = north.client.get(report, params={"method": "codi"}).json()
+    assert codi["totals"]["totalLines"] == 1 and codi["totals"]["costCents"] == 600
+    assert codi["otherCodi"]["demo"]["chargedCents"] == codi["otherCodi"]["unclassified"]["chargedCents"] == 1
+    assert codi["otherCodi"]["demo"]["ticketCents"] == 1500
+    assert north.client.get(report, params={"method": "codi", "start": day-timedelta(days=1)}).json()["items"] == []
+
+    employee = _enroll_phone(runtime)
+    invitation = _create_invite(north, employee.phone, can_inventory=False, can_sell=True, can_fiado=False)
+    assert _accept_invite(runtime.client, invitation["token"], employee, name="Empleado SIMULADO").status_code == 200
+    assert runtime.client.get(report, headers=employee.auth).status_code in (401, 403)
+    catalog = _cash_catalog(runtime.client, employee, north.tenant_id).json()
+    assert all("unitCostCents" not in item for item in catalog["items"])
+
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        latest = conn.execute("SELECT max(stock_revision) FROM product_cost_history WHERE product_id=%s",
+                              (article,)).fetchone()[0]
+        conn.execute("DELETE FROM product_cost_history WHERE product_id=%s AND stock_revision=%s", (article, latest))
+    after_gap = cash(north, article, 1000, 1500)
+    rows = {row["saleId"]: row for row in north.client.get(report).json()["items"]}
+    assert rows[after_gap]["reason"] == "revision_gap" and rows[first]["costCents"] == 2400
+
+    with psycopg.connect(runtime.admin_dsn) as conn:
+        conn.execute("UPDATE products SET unit='kg' WHERE id=%s", (article,))
+        assert conn.execute("""SELECT unit_cost_cents FROM product_cost_history
+                               WHERE product_id=%s ORDER BY stock_revision DESC LIMIT 1""",
+                            (article,)).fetchone() == (None,)
+        result = conn.execute("SELECT owner_auth.change_tenant_status(%s,'QA',%s,'active','closed','QA')",
+                              (north.tenant_id, uuid.uuid4())).fetchone()[0]
+        assert result["status"] == "closed"
+    assert north.client.get(report, params={"output": "csv"}).status_code == 200
+    assert north.client.get(report, params={"start": day+timedelta(days=1)}).status_code == 403

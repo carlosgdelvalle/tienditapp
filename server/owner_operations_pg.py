@@ -805,6 +805,21 @@ def _spreadsheet_cell(value):
     return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")) else text
 
 
+def report_calendar(cur, tenant):
+    cur.execute("SELECT timezone FROM tenants WHERE id=%s", (tenant,))
+    try:
+        zone = ZoneInfo(cur.fetchone()["timezone"])
+    except (ValueError, ZoneInfoNotFoundError):
+        zone = ZoneInfo("America/Mexico_City")
+    return zone, datetime.now(zone).date()
+
+
+def report_period(start, end, zone):
+    if start > end or (end - start).days > 30 or end == date.max:
+        raise HTTPException(422, "Selecciona un periodo de hasta 31 días.")
+    return datetime.combine(start, time.min, zone), datetime.combine(end + timedelta(days=1), time.min, zone)
+
+
 @router.get("/closing-report")
 def closing_report(
     request: Request, owner: SessionContext = Depends(require_export_owner),
@@ -814,18 +829,11 @@ def closing_report(
     limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0),
 ):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("SELECT timezone FROM tenants WHERE id=%s", (owner.tenant_id,))
-        try:
-            zone = ZoneInfo(cur.fetchone()["timezone"])
-        except (ValueError, ZoneInfoNotFoundError):
-            zone = ZoneInfo("America/Mexico_City")
-        today = datetime.now(zone).date()
+        zone, today = report_calendar(cur, owner.tenant_id)
         start, end = start or today, end or today
-        if start > end or (end - start).days > 30 or end == date.max:
-            raise HTTPException(422, "Selecciona un periodo de hasta 31 días.")
+        first, stop = report_period(start, end, zone)
         kinds = ["charge", "payment"] if method == "fiado" else [method] if method else None
-        query = {"start": datetime.combine(start, time.min, zone),
-                 "stop": datetime.combine(end + timedelta(days=1), time.min, zone),
+        query = {"start": first, "stop": stop,
                  "kinds": kinds, "employee": employee}
         cur.execute(_REPORT_ROWS + "SELECT kind, count(*) AS count, sum(cents) AS total FROM filtered GROUP BY kind", query)
         summary = {row["kind"]: row for row in cur.fetchall()}

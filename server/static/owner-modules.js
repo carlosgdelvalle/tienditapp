@@ -2,7 +2,7 @@
 
 window.ownerModules = ({api, status, requestError, money, quantity, scaledInput, session, uuidPattern, formatTimestamp}) => {
   const $ = id => document.getElementById(id);
-  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre', 'caja'];
+  const sections = ['compras', 'tareas', 'soporte', 'ajustes', 'cierre', 'caja', 'margen'];
   const orderLabels = {draft: 'Borrador', issued: 'Emitido', partial: 'Recepción parcial', received: 'Recibido', canceled: 'Cancelado'};
   const purchases = '/api/owner/purchases';
   const taskPath = '/api/owner/tasks';
@@ -547,6 +547,97 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     paint(today, {start: today.start, end: today.end}, 0);
   }
 
+  async function loadMargin(valid) {
+    const path = '/api/owner/margin-report';
+    const panel = $('margen-body');
+    const access = await api(path + '/access');
+    if (!valid()) return;
+    if (!access.periods.length) {
+      status('margen-status', 'El reporte de margen no está disponible para este negocio.');
+      return;
+    }
+    const todayAllowed = access.periods.some(period => period.starts_on <= access.today && access.today <= period.ends_on);
+    const previousEnd = access.periods.map(period => period.ends_on).filter(end => end < access.today).sort().at(-1);
+    const day = todayAllowed ? access.today : previousEnd || access.periods[0].starts_on;
+    const from = input('Desde', {type: 'date', value: day, required: true});
+    const to = input('Hasta', {type: 'date', value: day, required: true});
+    const product = select('Producto o servicio', [['', 'Todos'], ...access.products.map(item => [item.id, item.name])]);
+    const method = select('Método', [['', 'Todos'], ['cash', 'Efectivo'], ['codi', 'CoDi']]);
+    const employee = select('Empleado', [['', 'Todos'], ...access.employees.map(item => [item.id, item.name])]);
+    const result = element('div');
+    result.className = 'stack';
+    const amount = cents => cents === null ? '—' : money(cents);
+    const percent = value => value === null ? '—' : new Intl.NumberFormat('es-MX', {maximumFractionDigits: 2}).format(value) + ' %';
+    const stateNames = {known: 'Con costo', unknown: 'Sin costo', conflict: 'Conflicto de inventario',
+      demo: 'CoDi de prueba', unclassified: 'CoDi sin clasificar'};
+    const limit = 30;
+    let readRevision = 0;
+
+    function saleLink(row) {
+      return link('Consultar folio ' + row.saleId, '#/soporte?folio=' + row.saleId);
+    }
+
+    function paint(report, params, offset) {
+      const t = report.totals;
+      const totals = element('dl');
+      totals.className = 'metrics';
+      for (const [label, value] of [
+        ['Ventas con costo', amount(t.coveredSalesCents)], ['Costo de lo vendido', amount(t.costCents)],
+        ['Margen bruto sobre ventas con costo', t.marginCents === null ? 'Sin datos de costo' : amount(t.marginCents) + ' · ' + percent(t.marginPercent)],
+        ['Ventas sin costo', amount(t.unknownSalesCents)], ['Conflictos de inventario', amount(t.conflictSalesCents)],
+        ['Cobertura por importe', percent(t.amountCoveragePercent)],
+        ['Cobertura por partidas', percent(t.lineCoveragePercent) + ' · ' + t.coveredLines + ' de ' + t.totalLines],
+      ]) totals.append(element('div', null, [element('dt', label), element('dd', value)]));
+      result.replaceChildren(totals);
+      const csvCount = t.totalLines + Object.values(report.otherCodi).reduce((sum, group) => sum + group.count, 0);
+      if (csvCount <= 10000) result.append(link('Descargar CSV', path + '?' + new URLSearchParams({...params, output: 'csv'})));
+      else result.append(element('p', 'Elige un periodo más corto para exportar.'));
+      const rows = element('ul', null, report.items.map(row => element('li', null, [
+        element('strong', row.name + ' · ' + showQty(row.quantityMilli) + ' ' + row.unit),
+        element('p', [formatTimestamp(row.occurredAt), row.employee, row.method === 'cash' ? 'Efectivo' : 'CoDi',
+          stateNames[row.status]].filter(Boolean).join(' · ')),
+        element('p', 'Venta ' + amount(row.netCents) + ' · Costo ' + amount(row.costCents) + ' · Margen ' + amount(row.marginCents)),
+        ...(row.status !== 'known' ? [element('small', row.costReason)] : []),
+        ...($('owner-archive').hidden ? [saleLink(row)] : [element('span', row.saleId)]),
+      ])));
+      rows.className = 'records';
+      if (rows.childElementCount) result.append(rows);
+      if (Object.keys(report.otherCodi).length) {
+        const details = element('details', null, [element('summary', 'CoDi fuera del margen comercial')]);
+        for (const [kind, group] of Object.entries(report.otherCodi)) details.append(element('p',
+          stateNames[kind] + ' · ' + group.count + ' · Cobro verificado ' + amount(group.chargedCents) +
+          ' · Mercancía ' + amount(group.ticketCents)));
+        for (const row of report.otherCodiItems) {
+          details.append(element('p', stateNames[row.status] + ' · Cobro verificado ' + amount(row.chargedCents) +
+            ' · Mercancía ' + amount(row.ticketCents), [$('owner-archive').hidden ? saleLink(row) : element('span', row.saleId)]));
+        }
+        result.append(details);
+      }
+      if (offset) result.append(button('Anteriores', operation('margen', check => fetchPage(check, params, offset - limit))));
+      if (report.hasMore) result.append(button('Siguientes', operation('margen', check => fetchPage(check, params, offset + limit))));
+      status('margen-status', csvCount ? '' : 'No hay ventas en el periodo seleccionado.');
+    }
+    async function fetchPage(check, params, offset = 0) {
+      const reading = ++readRevision;
+      result.replaceChildren();
+      try {
+        const report = await api(path + '?' + new URLSearchParams({...params, offset, limit}));
+        if (valid() && check() && reading === readRevision) paint(report, params, offset);
+      } catch (error) {
+        if (valid() && check() && reading === readRevision) throw error;
+      }
+    }
+    const controls = form('Consultar margen', operation('margen', check => {
+      const params = {start: from.field.value, end: to.field.value};
+      for (const [name, control] of Object.entries({product, method, employee})) {
+        if (control.field.value) params[name] = control.field.value;
+      }
+      return fetchPage(check, params);
+    }), [from.label, to.label, product.label, method.label, employee.label]);
+    panel.replaceChildren(controls, result);
+    await fetchPage(valid, {start: day, end: day});
+  }
+
   async function loadSettings(valid) {
     const path = '/api/owner/settings';
     const profile = await api(path);
@@ -643,7 +734,7 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
   }
 
   const loaders = {compras: loadPurchases, tareas: loadTasks, soporte: loadSupport, ajustes: loadSettings,
-    cierre: loadClosing, caja: loadDrawer};
+    cierre: loadClosing, caja: loadDrawer, margen: loadMargin};
   return {
     load(section, search) {
       if (!loaders[section]) return false;

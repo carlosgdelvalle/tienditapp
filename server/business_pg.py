@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from .auth_routes import IdentityContext, SessionContext, require_identity, require_owner, require_session
 from .db_pg import set_tenant_context
 from .identity import IdentityService
+from .margin_cost_pg import snapshot_line_cost
 from .owner_phone import MobileIdentity
 from .parser import line_total_cents
 
@@ -573,7 +574,7 @@ class PostgresBusinessStore:
                 for product_id in product_ids:
                     cur.execute(
                         """SELECT id, name, unit, price_cents, stock_milli,
-                                  unlimited_stock, kind
+                                  unlimited_stock, kind, stock_revision
                            FROM products WHERE id = %s::uuid FOR UPDATE""",
                         (product_id,),
                     )
@@ -616,6 +617,10 @@ class PostgresBusinessStore:
                 if received < total_cents:
                     raise HTTPException(status_code=400, detail="El efectivo recibido no cubre el total")
                 change = received - total_cents
+                paid_at = occurred_at
+                if paid_at is None:
+                    cur.execute("SELECT clock_timestamp() AS captured_at")
+                    paid_at = cur.fetchone()["captured_at"]
 
                 cur.execute(
                     """INSERT INTO sales
@@ -627,8 +632,8 @@ class PostgresBusinessStore:
                        ON CONFLICT (id) DO NOTHING RETURNING id""",
                     (
                         sale_id, tenant_id, store_id, user_id,
-                        total_cents, total_cents, received, change, occurred_at or now, note,
-                        occurred_at, occurred_at or now, late,
+                        total_cents, total_cents, received, change, paid_at, note,
+                        occurred_at, paid_at, late,
                     ),
                 )
                 if cur.fetchone() is None:
@@ -645,13 +650,16 @@ class PostgresBusinessStore:
                         """INSERT INTO sale_items
                            (tenant_id, sale_id, product_id, name, unit, qty_milli,
                             unit_price_cents, line_total_cents)
-                           VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s)""",
+                           VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s) RETURNING id""",
                         (
                             tenant_id, sale_id, product_id,
                             product["name"], product["unit"],
                             line["qty_milli"], int(product["price_cents"]), line["line_total"],
                         ),
                     )
+                    snapshot_line_cost(cur, tenant_id, cur.fetchone()["id"], product,
+                                       line["qty_milli"], product["unit"], occurred_at=occurred_at,
+                                       oversold=line["reason"] == "sale_oversell")
                     if tracks_stock(product):
                         cur.execute(
                             "UPDATE products SET stock_milli = stock_milli - %s "

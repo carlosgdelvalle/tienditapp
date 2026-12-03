@@ -294,6 +294,7 @@ def approve_receipt(request: Request, tenant_id: UUID, receipt_id: UUID, body: A
             if excess and not reason:
                 # This validation has no effect. The owner may add an explicit decision.
                 raise HTTPException(409, detail={"code": "EXCESS_REASON_REQUIRED", "message": "Escribe el motivo para aprobar el excedente."})
+            cur.execute("SELECT set_config('app.cost_receipt_id',%s,true)", (str(receipt_id),))
             for line in lines:
                 product_id, quantity = line["product_id"], line["accepted"]
                 if not quantity:
@@ -310,6 +311,7 @@ def approve_receipt(request: Request, tenant_id: UUID, receipt_id: UUID, body: A
                        VALUES (%s, %s, %s, 'receipt', %s, %s)""",
                     (tenant_id, product_id, quantity, ctx.user.id, receipt_id),
                 )
+            cur.execute("SELECT set_config('app.cost_receipt_id','',true)")
             cur.execute(
                 """UPDATE receipts SET status = 'approved', approved_at = now(), approved_by = %s,
                    excess_reason = %s WHERE id = %s""",
