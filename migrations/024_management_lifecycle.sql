@@ -85,7 +85,13 @@ REVOKE ALL ON FUNCTION public.offline_sale_lifecycle(uuid,timestamptz) FROM PUBL
 GRANT EXECUTE ON FUNCTION public.offline_sale_lifecycle(uuid,timestamptz) TO abarpay_app;
 
 -- The individual leases remain private to their user. Operations only reads
--- the latest issuance time for the selected business.
+-- the latest issuance time for the selected business. The function owner on
+-- managed PostgreSQL may also be subject to forced row-level security.
+DROP POLICY IF EXISTS cash_offline_leases_management ON public.cash_offline_leases;
+CREATE POLICY cash_offline_leases_management ON public.cash_offline_leases
+    FOR SELECT TO CURRENT_USER
+    USING (tenant_id=NULLIF(current_setting('app.tenant_id',true),'')::uuid);
+
 CREATE OR REPLACE FUNCTION owner_auth.latest_offline_lease()
 RETURNS timestamptz LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
     SELECT max(issued_at) FROM public.cash_offline_leases
