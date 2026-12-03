@@ -2,8 +2,9 @@
 
 import json
 from contextlib import contextmanager
+from datetime import timedelta
 from dataclasses import dataclass, field
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from psycopg.rows import dict_row
@@ -180,60 +181,128 @@ def create_charge(
     with transaction(request, tenant_id, user) as cur:
         cur.execute(
             """UPDATE sales SET status = %s, pey_qr_id = %s, pey_qr_image = %s,
+                               pey_qr_available_at = CASE WHEN %s THEN clock_timestamp() ELSE NULL END,
                                pey_last_failure_at = CASE WHEN %s THEN NULL ELSE clock_timestamp() END,
                                pey_last_success_at = CASE WHEN %s THEN clock_timestamp() ELSE NULL END,
                                expires_at = CASE WHEN %s::text IS NULL THEN expires_at ELSE now() + %s * interval '1 second' END
                WHERE id = %s AND status = 'creating_qr'""",
-            (status, qr_id, image, bool(image), bool(image), qr_id, EXPIRATION_SECONDS, sale_id),
+            (status, qr_id, image, qr_id is not None, bool(image), bool(image), qr_id, EXPIRATION_SECONDS, sale_id),
         )
         return serialize(cur, read_sale(cur, sale_id, user))
+
+
+REVIEWABLE = {"pending", "expired", "por_conciliar"}
+MANUAL_SECONDS = 30
+RESERVATION_SECONDS = 45
+
+
+def review_summary(sale, actor_type):
+    eligible = bool(sale["pey_qr_id"] and sale["status"] in REVIEWABLE)
+    now = sale["db_now"]
+    dates = []
+    if sale["pey_check_until"]:
+        dates.append(sale["pey_check_until"])
+    if actor_type == "owner":
+        issued = sale["pey_qr_available_at"] or sale["created_at"]
+        dates.append(issued + timedelta(seconds=60))
+    if actor_type != "mobile" and sale["pey_manual_at"]:
+        dates.append(sale["pey_manual_at"] + timedelta(seconds=MANUAL_SECONDS))
+    if actor_type == "mobile" and sale.get("pey_last_checked_at"):
+        dates.append(sale["pey_last_checked_at"] + timedelta(seconds=4))
+    retry_at = max(dates, default=now)
+    return {"status": sale["status"], "eligible": eligible,
+            "retryAt": retry_at if eligible and retry_at > now else None,
+            "lastSuccessfulCheckAt": sale["pey_lookup_success_at"]}
+
+
+def _review_event(cur, tenant, sale, token, actor_type, actor, reason, outcome):
+    cur.execute("""INSERT INTO pey_review_events(tenant_id,sale_id,attempt_id,actor_type,actor_id,reason,outcome)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                (tenant,sale,token,actor_type,actor,reason,outcome))
+
+
+def _review_sale(cur, sale_id, mobile_user=None):
+    cur.execute("""SELECT *,clock_timestamp() AS db_now FROM sales
+                   WHERE id=%s AND payment_method='pey' AND (%s::uuid IS NULL OR employee_id=%s)
+                   FOR UPDATE""", (sale_id,mobile_user,mobile_user))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Cobro CoDi no encontrado.")
+    return row
+
+
+def review_payment(request, tenant, sale_id, actor_type, actor, reason=None):
+    mobile = actor_type == "mobile"
+    actor_scope = actor if actor_type in {"mobile","owner"} else ""
+    token = uuid4()
+    with transaction(request,tenant,actor_scope) as cur:
+        sale = _review_sale(cur,sale_id,actor if mobile else None)
+        if (mobile and sale["status"] == "creating_qr" and sale["expires_at"] is not None
+                and sale["expires_at"] < sale["db_now"]):
+            cur.execute("UPDATE sales SET status='por_conciliar' WHERE id=%s",(sale_id,))
+            sale["status"] = "por_conciliar"
+        summary = review_summary(sale,actor_type)
+        if not summary["eligible"] or summary["retryAt"] is not None:
+            outcome = ("confirmed" if sale["status"] == "paid_pey" else
+                       "recently_checked" if summary["retryAt"] else "unavailable")
+            if not mobile:
+                _review_event(cur,tenant,sale_id,token,actor_type,actor,reason,"attempted")
+                _review_event(cur,tenant,sale_id,token,actor_type,actor,reason,outcome)
+            return {**summary,"outcome":outcome}
+        cur.execute("""UPDATE sales SET pey_check_token=%s,pey_check_until=clock_timestamp()+%s*interval '1 second',
+                       pey_last_checked_at=clock_timestamp(),
+                       pey_manual_at=CASE WHEN %s THEN pey_manual_at ELSE clock_timestamp() END WHERE id=%s""",
+                    (token,RESERVATION_SECONDS,mobile,sale_id))
+        _review_event(cur,tenant,sale_id,token,actor_type,actor,reason,"attempted")
+
+    config = request.app.state.codi_configurations.get(sale["pey_configuration_id"])
+    candidates = []
+    verified = False
+    if config is not None and config.tenant == tenant:
+        try:
+            items = config.provider.qr_transactions(sale["pey_qr_id"])
+            verified = True
+            bank = sale["pey_bank_account_id"]
+            for item in items:
+                identifier = item.get("transactionId") or item.get("id")
+                amount = payload_cents(item.get("amount"))
+                if (isinstance(identifier,str) and 0 < len(identifier) <= 120 and amount is not None
+                        and 0 < amount <= PG_INT_MAX and str(item.get("status") or "").lower() == "paid"
+                        and (bank is None or item.get("bankAccountId",bank) == bank)):
+                    candidates.append((identifier,amount))
+        except (PeyError,PeyTimeout,ValueError):
+            verified = False
+    with transaction(request,tenant,actor_scope) as cur:
+        current = _review_sale(cur,sale_id)
+        if current["pey_check_token"] != token:
+            outcome = "confirmed" if current["status"] == "paid_pey" else "recently_checked"
+        else:
+            if verified and current["status"] in REVIEWABLE:
+                for identifier, amount in sorted(candidates,key=lambda row: row[1] != sale["charged_cents"]):
+                    apply_payment_pg(cur,sale_id=sale_id,transaction_id=identifier,amount_cents=amount,
+                                     source="reconcile")
+                cur.execute("""UPDATE sales SET status='expired' WHERE id=%s AND status='pending'
+                               AND expires_at<clock_timestamp()""",(sale_id,))
+            cur.execute("""UPDATE sales SET pey_check_token=NULL,pey_check_until=NULL,
+                           pey_last_success_at=CASE WHEN %s THEN clock_timestamp() ELSE pey_last_success_at END,
+                           pey_lookup_success_at=CASE WHEN %s THEN clock_timestamp() ELSE pey_lookup_success_at END,
+                           pey_last_failure_at=CASE WHEN %s THEN pey_last_failure_at ELSE clock_timestamp() END
+                           WHERE id=%s""",(verified,verified,verified,sale_id))
+            current = _review_sale(cur,sale_id)
+            outcome = ("confirmed" if current["status"] == "paid_pey" else
+                       "provider_unavailable" if not verified else
+                       "discrepancy" if current["status"] == "por_conciliar" or candidates else "no_payment")
+        _review_event(cur,tenant,sale_id,token,actor_type,actor,reason,outcome)
+        return {**review_summary(current,actor_type),"outcome":outcome}
 
 
 @router.get(BASE + "/{sale_id}")
 def check_charge(request: Request, tenant_id: UUID, sale_id: UUID,
                  actor: IdentityContext = Depends(_require_mobile_sale_actor)):
     user = actor.user.id
-    with transaction(request, tenant_id, user) as cur:
-        sale = read_sale(cur, sale_id, user)
-        cur.execute(
-            """UPDATE sales SET pey_last_checked_at = now() WHERE id = %s
-               AND status IN ('pending','expired','por_conciliar') AND pey_qr_id IS NOT NULL
-               AND (pey_last_checked_at IS NULL OR pey_last_checked_at < now() - interval '4 seconds')
-               RETURNING id""", (sale_id,),
-        )
-        poll = cur.fetchone() is not None
-    config = request.app.state.codi_configurations.get(sale["pey_configuration_id"])
-    reconciled = False
-    if poll and config is not None and config.tenant == tenant_id:
-        try:
-            items = config.provider.qr_transactions(sale["pey_qr_id"])
-            reconciled = True
-        except (PeyError, PeyTimeout):
-            items = []
-        with transaction(request, tenant_id, user) as cur:
-            cur.execute("""UPDATE sales SET
-                pey_last_failure_at = CASE WHEN %s THEN pey_last_failure_at ELSE clock_timestamp() END,
-                pey_last_success_at = CASE WHEN %s THEN clock_timestamp() ELSE pey_last_success_at END
-                WHERE id=%s""", (reconciled, reconciled, sale_id))
-            candidates = []
-            bank = sale["pey_bank_account_id"]
-            for item in items:
-                identifier = item.get("transactionId") or item.get("id")
-                amount = payload_cents(item.get("amount"))
-                status = str(item.get("status") or "").lower()
-                if (isinstance(identifier, str) and 0 < len(identifier) <= 120 and amount is not None
-                        and 0 < amount <= PG_INT_MAX and status == "paid"
-                        and (bank is None or item.get("bankAccountId", bank) == bank)):
-                    candidates.append((identifier, amount))
-            for identifier, amount in sorted(candidates, key=lambda row: row[1] != sale["charged_cents"]):
-                apply_payment_pg(cur, sale_id=sale_id, transaction_id=identifier, amount_cents=amount, source="reconcile")
-    with transaction(request, tenant_id, user) as cur:
-        cur.execute(
-            """UPDATE sales SET status = CASE WHEN status = 'pending' THEN 'expired' ELSE 'por_conciliar' END
-               WHERE id = %s AND (status = 'creating_qr' OR (status = 'pending' AND %s))
-                 AND expires_at < now()""", (sale_id, reconciled),
-        )
-        return serialize(cur, read_sale(cur, sale_id, user))
+    review_payment(request,tenant_id,sale_id,"mobile",user)
+    with transaction(request,tenant_id,user) as cur:
+        return serialize(cur,read_sale(cur,sale_id,user))
 
 
 def process_webhook(request, config, webhook_id, qr, tx, amount, bank):

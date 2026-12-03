@@ -43,10 +43,17 @@ from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from .codi_pg import review_payment
+from .owner_operations_pg import _transaction as support_transaction
+from .support_pg import (
+    AccessReason, AssigneeRoles, QueueStatus, Severity, TicketAction, change_ticket,
+    detail as support_detail, event as support_event, load_ticket, reason_text, sale_trace,
+)
 from .db_pg import set_tenant_context
 from .management_pg import operational_alerts
 from .identity import sha256_hex
@@ -610,6 +617,82 @@ def register(app: Any) -> None:
         if pool is None:
             raise HTTPException(404, "Management requiere PostgreSQL.")
         return staff, pool
+
+    def support_staff(request: Request, *, write=False):
+        staff, pool = management_reader(request)
+        if write:
+            base = os.environ.get("PUBLIC_BASE_URL") or str(request.base_url)
+            if request.headers.get("origin") != base.rstrip("/"):
+                raise HTTPException(403, "Abre Salud desde la consola Abarpay.")
+        return staff, pool
+
+    def support_response(data):
+        return JSONResponse(jsonable_encoder(data), headers={"Cache-Control": "no-store"})
+
+    @api.get("/support/queue")
+    def staff_support_queue(
+        request: Request, tenant: UUID | None = None, status: QueueStatus | None = None,
+        category: Literal["access","payment","inventory","purchases","uncategorized"] | None = None,
+        severity: Severity | None = None, assignee: str | None = Query(None,max_length=100),
+        q: str | None = Query(None,max_length=120),
+        offset: int = Query(0,ge=0,le=10000), limit: int = Query(30,ge=1,le=100),
+    ):
+        _, pool = support_staff(request)
+        members = [{"id":row["id"],"name":row["name"]} for row in store.list_staff()
+                   if row["active"] and row["role"] in AssigneeRoles]
+        names = {row["id"]:row["name"] for row in members}
+        with pool.connection() as conn:
+            rows = conn.execute("SELECT * FROM public.operations_support_queue(%s,%s,%s,%s,%s,%s,%s,%s)",
+                                (tenant,category,status,severity,assignee,q.strip() if q else None,limit+1,offset)).fetchall()
+        return support_response({"assignees":members,"hasMore":len(rows)>limit,"items":[
+            {"tenantId":tenant_id,"id":ticket,"business":business,"category":group,"severity":priority,
+             "queueStatus":"resolved" if state=="resolved" else "assigned" if assigned else "pending",
+             "assignee":names.get(assigned,"Cuenta inactiva") if assigned else None,"createdAt":created}
+            for tenant_id,ticket,business,group,priority,state,assigned,created in rows[:limit]
+        ]})
+
+    @api.post("/support/tenants/{tenant_id}/tickets/{ticket_id}/access")
+    def staff_support_detail(tenant_id: UUID,ticket_id: UUID,body: AccessReason,request: Request,
+                             after: int = Query(0,ge=0,le=2**63-1)):
+        staff, _ = support_staff(request,write=True)
+        reason = reason_text(body.reason)
+        with support_transaction(request,str(tenant_id),"") as cur:
+            data = support_detail(cur,ticket_id,staff=True,after=after)
+            support_event(cur,tenant_id,ticket_id,"access","staff",staff.id,reason)
+            data["trace"] = sale_trace(cur,data["saleId"],"staff") if data["saleId"] else None
+        return support_response(data)
+
+    @api.post("/support/tenants/{tenant_id}/tickets/{ticket_id}/actions")
+    def staff_support_change(tenant_id: UUID,ticket_id: UUID,body: TicketAction,request: Request,
+                             key: UUID = Header(alias="Idempotency-Key")):
+        staff, _ = support_staff(request,write=True)
+        return support_response(change_ticket(request,tenant_id,staff.id,"staff",ticket_id,body,key))
+
+    @api.post("/support/tenants/{tenant_id}/tickets/{ticket_id}/review")
+    def staff_ticket_review(tenant_id: UUID,ticket_id: UUID,body: AccessReason,request: Request):
+        staff, _ = support_staff(request,write=True)
+        reason = reason_text(body.reason)
+        with support_transaction(request,str(tenant_id),"") as cur:
+            sale = load_ticket(cur,ticket_id)["saleId"]
+            if not sale:
+                raise HTTPException(404,"El ticket no tiene folio.")
+        return support_response(review_payment(request,tenant_id,sale,"staff",staff.id,reason))
+
+    @api.post("/support/tenants/{tenant_id}/sales/{sale_id}/access")
+    def staff_support_sale(tenant_id: UUID,sale_id: UUID,body: AccessReason,request: Request):
+        staff, _ = support_staff(request,write=True)
+        reason = reason_text(body.reason)
+        with support_transaction(request,str(tenant_id),"") as cur:
+            data = sale_trace(cur,sale_id,"staff")
+            cur.execute("""INSERT INTO owner_auth.management_audit(staff_id,tenant_id,action,reason)
+                           VALUES (%s,%s,'support_sale_access',%s)""",
+                        (staff.id,tenant_id,f"{sale_id} · {reason}"))
+        return support_response(data)
+
+    @api.post("/support/tenants/{tenant_id}/sales/{sale_id}/review")
+    def staff_support_review(tenant_id: UUID,sale_id: UUID,body: AccessReason,request: Request):
+        staff, _ = support_staff(request,write=True)
+        return support_response(review_payment(request,tenant_id,sale_id,"staff",staff.id,reason_text(body.reason)))
 
     @api.get("/management/tenants")
     def management_tenants(request: Request, q: str = "", offset: int = 0) -> JSONResponse:
