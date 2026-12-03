@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from .auth_routes import IdentityContext
 from .business_pg import PG_INT_MAX, _require_mobile_cash_actor, _require_mobile_sale_actor, _sale_dict, lock_commercial_tenant
 from .db_pg import set_tenant_context
+from .margin_cost_pg import snapshot_line_cost
 from .parser import line_total_cents
 from .payments import apply_payment_pg
 from .pey import PeyClient, PeyError, PeyTimeout, payload_cents, verify_webhook
@@ -136,7 +137,7 @@ def create_charge(
             raise HTTPException(404, "Tienda no encontrada.")
         lines = []
         for product_id, quantity in sorted(quantities.items()):
-            cur.execute("SELECT * FROM products WHERE id = %s", (product_id,))
+            cur.execute("SELECT * FROM products WHERE id = %s FOR SHARE", (product_id,))
             product = cur.fetchone()
             if product is None:
                 raise HTTPException(404, "Producto no encontrado.")
@@ -150,17 +151,19 @@ def create_charge(
             raise HTTPException(409, "El precio cambió. Actualiza el catálogo antes de cobrar.")
         cur.execute(
             """INSERT INTO sales (id, tenant_id, store_id, employee_id, status, payment_method,
-                                  total_cents, charged_cents, pey_configuration_id, pey_intent, expires_at)
-               VALUES (%s, %s, %s, %s, 'creating_qr', 'pey', %s, 1, %s, %s, now() + %s * interval '1 second')""",
+                                  total_cents, charged_cents, pey_configuration_id, pey_intent, expires_at, codi_provenance)
+               VALUES (%s, %s, %s, %s, 'creating_qr', 'pey', %s, 1, %s, %s, now() + %s * interval '1 second', 'demo')""",
             (sale_id, tenant_id, store["id"], user, total, config.id, Jsonb(intent), EXPIRATION_SECONDS),
         )
-        cur.executemany(
-            """INSERT INTO sale_items (tenant_id, sale_id, product_id, name, unit, qty_milli,
-                                       unit_price_cents, line_total_cents)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-            [(tenant_id, sale_id, p["id"], p["name"], p["unit"], qty, p["price_cents"], value)
-             for p, qty, value in lines],
-        )
+        for product, quantity, value in lines:
+            cur.execute(
+                """INSERT INTO sale_items (tenant_id, sale_id, product_id, name, unit, qty_milli,
+                                           unit_price_cents, line_total_cents)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                (tenant_id, sale_id, product["id"], product["name"], product["unit"], quantity,
+                 product["price_cents"], value),
+            )
+            snapshot_line_cost(cur, tenant_id, cur.fetchone()["id"], product, quantity, product["unit"])
 
     qr_id, image = None, ""
     try:

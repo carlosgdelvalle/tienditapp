@@ -185,6 +185,7 @@ def _apply_migrations(dsn: str) -> None:
                 "023_purchase_suppliers_invoices.sql",
                 "024_management_lifecycle.sql",
                 "025_task_completion.sql",
+                "026_margin_reporting.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -1210,6 +1211,11 @@ def test_pg_codi_verified_payment_retry_and_stock_shortage(migrated_dsn, pg_clus
         assert sent["amount"] == 0.01 and "bankAccountId" not in sent
         assert sent["expiration"] >= 360
         assert len(requests) == 1
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute("""SELECT s.codi_provenance,c.status,c.reason FROM sales s
+                                   JOIN sale_items i ON (i.tenant_id,i.sale_id)=(s.tenant_id,s.id)
+                                   JOIN sale_item_costs c ON (c.tenant_id,c.sale_item_id)=(i.tenant_id,i.id)
+                                   WHERE s.id=%s""", (sale["saleId"],)).fetchone() == ("demo", "unknown", "unpriced_stock")
 
         cash = client.post(base + "/sales", headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
                            json={**intent, "cashReceivedCents": 1800})

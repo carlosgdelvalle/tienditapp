@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 025_task_completion.sql,
+runtime concern: apply migrations/001_schema.sql through 026_margin_reporting.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -52,6 +52,7 @@ from .private_employee_pg import enrollment_page, router as private_employee_rou
 from .db_pg import SERVICE_ROLE, create_pool
 from .employee_operations_pg import mobile_fiado_router, router as employee_operations_router
 from .identity_pg import PostgresIdentityStore
+from .margin_report_pg import router as margin_report_router
 from .mobile_inventory_pg import router as mobile_inventory_router
 from .mobile_receiving_pg import console_router as browser_receiving_router, router as mobile_receiving_router
 from .owner_phone import PhoneAuth, PhoneSettings, register_phone
@@ -411,7 +412,9 @@ def create_production_app(
         "purchase_invoice_receipts", "purchase_invoice_lines",
     ) if receiving_enabled else ()
     try:
-        _verify_invariants(verify_conn, inventory_tables + receiving_tables + ("fiado_reminders",))
+        _verify_invariants(verify_conn, inventory_tables + receiving_tables + (
+            "fiado_reminders", "product_cost_history", "sale_item_costs", "margin_pilot_grants",
+        ))
         if receiving_enabled:
             verify_conn.execute("SELECT damaged_milli FROM receipt_lines LIMIT 0")
         if codi_tenant or parsed_codi:
@@ -522,7 +525,9 @@ def create_production_app(
             register_phone(app, PhoneAuth(pool, phone_settings))
         register_business_routes(app, pool)
         app.include_router(till_router)
+        app.state.margin_reporting = _env_bool(inventory_env, "ABARPAY_MARGIN_REPORTING", True)
         app.include_router(owner_operations_router)
+        app.include_router(margin_report_router)
         app.include_router(codi_router)
         app.include_router(employee_operations_router)
         app.include_router(mobile_fiado_router)
