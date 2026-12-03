@@ -123,6 +123,7 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/024_management_lifecycle.sql
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/025_task_completion.sql
           psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/026_margin_reporting.sql
+          psql -h 127.0.0.1 -U postgres -d abarpay_dev -v ON_ERROR_STOP=1 -f migrations/027_support_and_pey.sql
       - name: Instalar dependencias del servidor
         run: |
           python -m venv .venv

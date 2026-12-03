@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 026_margin_reporting.sql,
+runtime concern: apply migrations/001_schema.sql through 027_support_and_pey.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -59,6 +59,7 @@ from .owner_phone import PhoneAuth, PhoneSettings, register_phone
 from .owner_operations_pg import router as owner_operations_router
 from .routes_landing import landing_page_response, register as register_landing_routes
 from .routes_platform import register as register_platform_routes
+from .support_pg import router as owner_support_router
 from .onboarding import (
     DEFAULT_TIMEZONE,
     OnboardingError,
@@ -414,6 +415,7 @@ def create_production_app(
     try:
         _verify_invariants(verify_conn, inventory_tables + receiving_tables + (
             "fiado_reminders", "product_cost_history", "sale_item_costs", "margin_pilot_grants",
+            "support_ticket_events", "support_intents", "pey_review_events",
         ))
         if receiving_enabled:
             verify_conn.execute("SELECT damaged_milli FROM receipt_lines LIMIT 0")
@@ -527,6 +529,7 @@ def create_production_app(
         app.include_router(till_router)
         app.state.margin_reporting = _env_bool(inventory_env, "ABARPAY_MARGIN_REPORTING", True)
         app.include_router(owner_operations_router)
+        app.include_router(owner_support_router)
         app.include_router(margin_report_router)
         app.include_router(codi_router)
         app.include_router(employee_operations_router)

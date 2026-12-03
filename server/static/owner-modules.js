@@ -446,57 +446,124 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     status('tareas-status', '');
   }
 
-  async function loadSupport(valid, folio = null, expected = null) {
-    const data = await api(ticketPath);
-    if (!valid()) return;
+  const ticketCategories = {access: 'Acceso', payment: 'Pagos', inventory: 'Inventario', purchases: 'Compras'};
+  const ticketStates = {pending: 'Pendiente', assigned: 'En atención', resolved: 'Resuelto'};
+  const saleStates = {paid_pey: 'CoDi confirmado', paid_cash: 'Pagada en efectivo', pending: 'Pendiente',
+    por_conciliar: 'Por conciliar', expired: 'Vencida', failed: 'Fallida', creating_qr: 'Preparando QR'};
+  const reviewOutcomes = {confirmed: 'CoDi confirmado.', no_payment: 'PEY no reporta un pago verificado.',
+    discrepancy: 'El folio requiere conciliación.', provider_unavailable: 'No se pudo verificar con PEY.',
+    recently_checked: 'Consulta reciente. Revisa cuándo puedes volver a consultar.', unavailable: 'El folio no admite otra consulta.'};
+
+  async function loadSupport(valid, folio = null, expected = null, ticket = null, offset = 0) {
     const panel = $('soporte-body');
-    const sale = input('Folio de venta', {required: true, maxLength: 36, value: folio || ''});
-    const note = input('Describe el problema', {maxLength: 1000});
-    const timeline = element('div');
-    async function showTrace(check, id, expectedStatus = null) {
+    const summary = element('div');
+    const sale = input('Folio de venta (opcional)', {maxLength: 36, value: folio || ''});
+    const note = input('Descripción', {required: true, maxLength: 1000});
+    const subject = input('Asunto', {required: true, maxLength: 120});
+    const category = select('Categoría', Object.entries(ticketCategories), folio ? 'payment' : 'access');
+    let traceRevision = 0;
+
+    async function showTrace(check, id, expectedStatus = null, outcome = null) {
+      const revision = ++traceRevision;
       if (!uuidPattern.test(id)) throw Object.assign(new Error('Revisa el folio de venta.'), {status: 422});
       const path = '/api/owner/support/sales/' + id;
       const trace = await (expectedStatus ? pendingRecord(path) : api(path));
-      const isOpen = ['pending', 'creating_qr'].includes(trace.sale.status)
-        && Date.parse(trace.sale.expiresAt) > Date.now();
+      const open = ['pending', 'creating_qr'].includes(trace.sale.status) && Date.parse(trace.sale.expiresAt) > Date.now();
       if (expectedStatus === 'por_conciliar' && trace.sale.status !== expectedStatus ||
-          expectedStatus === 'en_espera' && !isOpen) throw unavailable();
-      if (!check()) return;
-      const statusLabels = {paid_pey: 'CoDi confirmado', paid_cash: 'Pagada en efectivo', pending: 'Pendiente',
-        por_conciliar: 'Por conciliar', expired: 'Vencida', failed: 'Fallida', creating_qr: 'Preparando QR'};
-      timeline.replaceChildren(element('h3', 'Seguimiento del folio'),
-        element('p', (statusLabels[trace.sale.status] || trace.sale.status) + ' · ' + money(trace.sale.chargedCents)),
-        ...trace.payments.map(item => element('p', (item.source === 'webhook' ? 'Webhook PEY' :
-          item.source === 'reconcile' ? 'Conciliación' : 'Caja') + ' · ' +
-          money(item.amountCents) + ' · ' + (item.applied ? 'Aplicado' : 'Sin aplicar'))),
-        ...trace.webhooks.map(item => element('p', 'Evento PEY · ' + ({
-          applied: 'Aplicado', amount_mismatch: 'Importe distinto', duplicate_transaction: 'Transacción repetida',
-          extra_payment: 'Pago adicional', late_payment: 'Pago tardío',
-        }[item.outcome] || item.outcome))));
-      status('soporte-status', '');
-      if (expectedStatus) { timeline.tabIndex = -1; timeline.focus(); }
-    }
-    panel.replaceChildren(form('Consultar venta', operation('soporte', check =>
-      showTrace(check, sale.field.value.trim())), [sale.label]), timeline,
-    form('Abrir ticket', operation('soporte', async check => {
-      await write(ticketPath, {saleId: sale.field.value.trim(), note: note.field.value});
-      if (check()) await loadSupport(check);
-    }), [note.label]), element('h3', 'Tickets del negocio'));
-    for (const ticket of data.items) {
-      const card = element('section', null, [element('h4', ticket.status === 'open' ? 'Abierto' : 'Resuelto'),
-        element('p', ticket.note), element('p', 'Folio ' + (ticket.saleId || 'sin folio'))]);
-      if (ticket.resolution) card.append(element('p', ticket.resolution));
-      if (ticket.status === 'open') {
-        const resolution = input('Resolución', {required: true, maxLength: 1000});
-        card.append(form('Resolver ticket', operation('soporte', async check => {
-          await write(ticketPath + '/' + ticket.id + '/resolve', {resolution: resolution.field.value});
-          if (check()) await loadSupport(check);
-        }), [resolution.label]));
+          expectedStatus === 'en_espera' && !open) throw unavailable();
+      if (!valid() || !check() || revision !== traceRevision) return;
+      const review = trace.review;
+      summary.replaceChildren(element('h3','Seguimiento del folio'),
+        element('p', (saleStates[trace.sale.status] || trace.sale.status) + ' · ' + money(trace.sale.chargedCents)));
+      if (trace.sale.paymentMethod === 'pey') {
+        summary.append(element('p', review.lastSuccessfulCheckAt ? 'Última consulta exitosa · ' +
+          formatTimestamp(review.lastSuccessfulCheckAt) : 'Sin consulta exitosa registrada.'));
+        if (review.eligible) {
+          const control = button('Revisar con PEY', operation('soporte', async stillHere => {
+            const result = await api(path + '/review', {method: 'POST'});
+            if (stillHere() && valid()) await showTrace(stillHere, id, null, result.outcome);
+          }));
+          if (review.retryAt) {
+            control.disabled = true;
+            summary.append(element('p','Próxima consulta · ' + formatTimestamp(review.retryAt)));
+            setTimeout(() => { if (control.isConnected && valid()) control.disabled = false; },
+              Math.max(0, Date.parse(review.retryAt) - Date.now()));
+          }
+          summary.append(control);
+        }
       }
-      panel.append(card);
+      for (const item of trace.payments) summary.append(element('p',
+        (item.source === 'webhook' ? 'Webhook PEY' : item.source === 'reconcile' ? 'Conciliación' : 'Caja') +
+        ' · ' + money(item.amountCents) + ' · ' + (item.applied ? 'Aplicado' : 'Sin aplicar')));
+      const eventLabels = {applied:'Aplicado',amount_mismatch:'Importe distinto',duplicate_transaction:'Transacción repetida',
+        extra_payment:'Pago adicional',late_payment:'Pago tardío'};
+      for (const item of trace.webhooks) summary.append(element('p','Evento PEY · ' + (eventLabels[item.outcome] || item.outcome)));
+      status('soporte-status',outcome ? reviewOutcomes[outcome] : '');
+      if (expectedStatus) { summary.tabIndex = -1; summary.focus(); }
     }
-    status('soporte-status', '');
-    if (folio) await showTrace(valid, folio, expected);
+
+    if (ticket) {
+      const path = ticketPath + '/' + ticket;
+      const data = await api(path);
+      if (!valid()) return;
+      const events = element('ul');
+      events.className = 'records';
+      const timeline = {reply:'Respuesta',resolve:'Resolución',reopen:'Reapertura'};
+      function appendPage(page) {
+        for (const item of page.events) events.append(element('li',null,[
+          element('strong',timeline[item.kind] + ' · ' + (item.actorType === 'staff' ? 'Abarpay' : 'Dueño')),
+          element('p',item.message), element('small',item.createdAt && formatTimestamp(item.createdAt)),
+        ]));
+        if (page.hasMore) {
+          const more = button('Más actividad',operation('soporte',async check => {
+            const next = await api(path + '?after=' + page.events.at(-1).id);
+            if (valid() && check()) { more.remove(); appendPage(next); status('soporte-status',''); }
+          }));
+          events.after(more);
+        }
+      }
+      const message = input('Mensaje o motivo', {required:true,maxLength:1000});
+      const entry = element('form',null,[message.label]);
+      function action(actionName,label) {
+        return button(label,operation('soporte',async check => {
+          if (!entry.reportValidity()) { status('soporte-status','Escribe el mensaje o motivo.'); return; }
+          await write(path + '/actions',{action:actionName,version:data.version,message:message.field.value});
+          if (valid() && check()) await loadSupport(check,null,null,ticket);
+        }));
+      }
+      entry.addEventListener('submit',event => event.preventDefault());
+      if (data.status === 'open') entry.append(action('reply','Enviar respuesta'),action('resolve','Resolver ticket'));
+      else entry.append(action('reopen','Reabrir ticket'));
+      panel.replaceChildren(link('Volver a tickets','#/soporte'),element('h3',data.subject || 'Ticket sin categoría'),
+        element('p',(ticketCategories[data.category] || 'Sin categoría') + ' · ' + ticketStates[data.queueStatus]),
+        element('p',data.note), events, entry, summary);
+      appendPage(data);
+      status('soporte-status','');
+      if (data.saleId) await showTrace(valid,data.saleId);
+      return;
+    }
+
+    const data = await api(ticketPath + '?offset=' + offset);
+    if (!valid()) return;
+    const saleLookup = input('Folio a consultar', {required:true,maxLength:36,value:folio || ''});
+    const list = element('ul');
+    list.className = 'records';
+    for (const row of data.items) list.append(element('li',null,[
+      link(row.subject || 'Ticket sin categoría','#/soporte?ticket=' + row.id),
+      element('p',(ticketCategories[row.category] || 'Sin categoría') + ' · ' + ticketStates[row.queueStatus]),
+    ]));
+    panel.replaceChildren(form('Consultar venta',operation('soporte',check => showTrace(check,saleLookup.field.value.trim())),
+      [saleLookup.label]),summary,
+    form('Abrir ticket',operation('soporte',async check => {
+      const result = await write(ticketPath,{saleId:sale.field.value.trim() || null,subject:subject.field.value,
+        category:category.field.value,note:note.field.value});
+      if (valid() && check()) location.hash = '#/soporte?ticket=' + result.id;
+    }),[subject.label,category.label,sale.label,note.label]),
+    element('h3','Tickets del negocio'), list.childElementCount ? list : element('p','No hay tickets.'));
+    if (offset) panel.append(link('Tickets anteriores','#/soporte?desde=' + (offset - 30)));
+    if (data.hasMore) panel.append(link('Más tickets','#/soporte?desde=' + (offset + 30)));
+    status('soporte-status','');
+    if (folio) await showTrace(valid,folio,expected);
   }
 
   async function loadClosing(valid) {
@@ -757,6 +824,13 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
           const offset = Number(search.get('desde'));
           await loadTasks(valid, Object.hasOwn(taskViews, view) ? view : 'open',
             Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
+        } else if (section === 'soporte' && search.has('ticket')) {
+          const ticket = search.get('ticket');
+          if (!uuidPattern.test(ticket)) throw unavailable();
+          await loadSupport(valid,null,null,ticket);
+        } else if (section === 'soporte' && search.has('desde')) {
+          const offset = Number(search.get('desde'));
+          await loadSupport(valid,null,null,null,Number.isSafeInteger(offset) && offset > 0 && offset <= 10000 ? offset : 0);
         } else if (section === 'soporte' && search.has('folio')) {
           const folio = search.get('folio');
           if (!uuidPattern.test(folio)) throw unavailable();

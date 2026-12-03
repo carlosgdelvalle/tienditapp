@@ -155,8 +155,9 @@ def _create_owner_tenant(admin, slug: str, name: str, email: str) -> dict:
 
 def _drop_tenant(admin, tenant_id: uuid.UUID, user_ids: list[uuid.UUID]) -> None:
     with admin.cursor() as cur:
-        # This suite also runs on the base schema without the margin migration.
-        for table in ("sale_item_costs", "product_cost_history", "margin_pilot_grants"):
+        # This suite also runs on the base schema without later migrations.
+        for table in ("support_ticket_events", "support_intents", "pey_review_events",
+                      "sale_item_costs", "product_cost_history", "margin_pilot_grants"):
             cur.execute("SELECT to_regclass(%s)", ("public." + table,))
             if cur.fetchone()[0]:
                 cur.execute(f"DELETE FROM {table} WHERE tenant_id = %s", (tenant_id,))

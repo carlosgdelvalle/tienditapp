@@ -737,15 +737,6 @@ def edit_task(request: Request, task_id: UUID, body: TaskInput,
     return save_task(request, owner, task_id, body)
 
 
-class SupportInput(BaseModel):
-    saleId: UUID
-    note: str = Field(min_length=1, max_length=1000)
-
-
-class ResolutionInput(BaseModel):
-    resolution: str = Field(min_length=1, max_length=1000)
-
-
 def _pending_receipts(cur, limit: int, offset: int):
     cur.execute("""SELECT r.id, r.purchase_order_id AS "orderId", r.shipment_ref AS "shipmentRef",
                           r.status, r.created_at AS "createdAt", o.supplier_name AS supplier,
@@ -880,69 +871,6 @@ def owner_pending_receipts(
         rows = _pending_receipts(cur, limit + 1, offset)
         return {"items": [{key: value for key, value in row.items() if key != "count"} for row in rows[:limit]],
                 "hasMore": len(rows) > limit}
-
-
-@router.get("/support/tickets")
-def support_list(request: Request, owner: SessionContext = Depends(require_owner)):
-    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("""SELECT id,sale_id AS "saleId",note,status,resolution,
-                              created_at AS "createdAt",resolved_at AS "resolvedAt"
-                       FROM support_tickets ORDER BY created_at DESC,id DESC LIMIT 100""")
-        return {"items": cur.fetchall()}
-
-
-@router.post("/support/tickets")
-def support_open(request: Request, body: SupportInput, key: UUID = Header(alias="Idempotency-Key"),
-                 owner: SessionContext = Depends(require_owner)):
-    note = body.note.strip()
-    if not note:
-        raise HTTPException(422, "Describe lo que necesitas revisar.")
-    with _transaction(request, owner.tenant_id, owner.user_id) as cur:
-        ticket = _lock_intent(cur, owner.tenant_id, "support", key)
-        cur.execute("SELECT sale_id,note FROM support_tickets WHERE id=%s", (ticket,))
-        prior = cur.fetchone()
-        if prior:
-            if prior["sale_id"] != body.saleId or prior["note"] != note:
-                raise HTTPException(409, "La clave corresponde a otro ticket.")
-            return {"id": ticket}
-        cur.execute("SELECT 1 FROM sales WHERE id=%s", (body.saleId,))
-        if cur.fetchone() is None:
-            raise HTTPException(404, "Venta no encontrada.")
-        cur.execute("""INSERT INTO support_tickets (id,tenant_id,sale_id,note,opened_by)
-                       VALUES (%s,%s,%s,%s,%s)""", (ticket, owner.tenant_id, body.saleId, note, owner.user_id))
-        return {"id": ticket}
-
-
-@router.post("/support/tickets/{ticket_id}/resolve")
-def support_resolve(request: Request, ticket_id: UUID, body: ResolutionInput,
-                    owner: SessionContext = Depends(require_owner)):
-    resolution = body.resolution.strip()
-    if not resolution:
-        raise HTTPException(422, "Escribe cómo se resolvió el ticket.")
-    with _transaction(request, owner.tenant_id, owner.user_id) as cur:
-        cur.execute("""UPDATE support_tickets SET status='resolved',resolution=%s,resolved_by=%s,resolved_at=now()
-                       WHERE id=%s AND status='open'""", (resolution, owner.user_id, ticket_id))
-        cur.execute("SELECT status FROM support_tickets WHERE id=%s", (ticket_id,))
-        if cur.fetchone() is None:
-            raise HTTPException(404, "Ticket no encontrado.")
-        return {"status": "resolved"}
-
-
-@router.get("/support/sales/{sale_id}")
-def support_sale(request: Request, sale_id: UUID, owner: SessionContext = Depends(require_owner)):
-    with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("""SELECT id,status,payment_method AS "paymentMethod",charged_cents AS "chargedCents",
-                              expires_at AS "expiresAt"
-                       FROM sales WHERE id=%s""", (sale_id,))
-        sale = cur.fetchone()
-        if sale is None:
-            raise HTTPException(404, "Venta no encontrada.")
-        cur.execute("""SELECT source, amount_cents AS "amountCents", applied, received_at AS "receivedAt"
-                       FROM payments WHERE sale_id=%s ORDER BY received_at DESC LIMIT 100""", (sale_id,))
-        payments = cur.fetchall()
-        cur.execute("""SELECT outcome,received_at AS "receivedAt" FROM webhook_events
-                       WHERE sale_id=%s ORDER BY received_at DESC LIMIT 100""", (sale_id,))
-        return {"sale": sale, "payments": payments, "webhooks": cur.fetchall()}
 
 
 class SettingsInput(BaseModel):

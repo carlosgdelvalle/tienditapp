@@ -888,49 +888,8 @@
             } finally { button.disabled = false; }
           });
         }
-        async function loadOpenTickets(tenantId, ticketOffset, currentDetail) {
-          const support = await api("/api/platform/management/tenants/" + tenantId + "/support?offset=" + ticketOffset);
-          if (!currentDetail()) return;
-          const result = $("management-result");
-          const title = document.createElement("h3");
-          title.textContent = "Tickets abiertos · " + support.name;
-          title.tabIndex = -1;
-          const saleLabels = {paid_cash: "Pagada en efectivo", paid_pey: "CoDi confirmado",
-            por_conciliar: "Por conciliar", pending: "Pendiente", creating_qr: "Preparando QR",
-            expired: "Vencida", failed: "Fallida", paid: "Pagada"};
-          const list = document.createElement("ul");
-          for (const ticket of support.items) {
-            const row = document.createElement("li");
-            row.textContent = "Ticket " + ticket.id + " · " + new Date(ticket.createdAt).toLocaleString("es-MX") +
-              (ticket.saleId ? " · Folio " + ticket.saleId + " · " + (saleLabels[ticket.saleStatus] || "Sin estado") : "");
-            list.append(row);
-          }
-          result.replaceChildren(title, support.items.length ? list : document.createTextNode("No hay tickets abiertos."));
-          function page(label, next) {
-            const control = document.createElement("button");
-            control.type = "button";
-            control.textContent = label;
-            control.addEventListener("click", () => showSupport(tenantId, next, control));
-            result.append(control);
-          }
-          if (ticketOffset) page("Tickets anteriores", ticketOffset - 50);
-          if (support.hasMore) page("Tickets siguientes", ticketOffset + 50);
-          title.focus();
-          setStatus("management-status", "", "");
-        }
-        async function showSupport(tenantId, ticketOffset, control) {
-          const currentDetail = startDetail();
-          control.disabled = true;
-          try {
-            await loadOpenTickets(tenantId, ticketOffset, currentDetail);
-          } catch (error) {
-            if (currentDetail()) setStatus("management-status", error.message, "error");
-          } finally {
-            control.disabled = false;
-          }
-        }
         for (const button of panel.querySelectorAll("[data-merchant-support]")) {
-          button.addEventListener("click", () => showSupport(button.dataset.merchantSupport, 0, button));
+          button.addEventListener("click", () => openSupport({tenant:button.dataset.merchantSupport}));
         }
         for (const button of panel.querySelectorAll("[data-merchant-alerts]")) {
           button.addEventListener("click", async () => {
@@ -956,6 +915,10 @@
                 for (const item of alert.items) {
                   const reference = document.createElement("li");
                   reference.textContent = item.id + (item.occurredAt ? " · " + stamp(item.occurredAt) : "");
+                  if (alert.kind === "codi_review" || alert.kind === "pey_failure") {
+                    reference.append(" ", supportButton("Revisar folio", () => openSupport(
+                      {tenant:button.dataset.merchantAlerts,sale:item.id})));
+                  }
                   references.append(reference);
                 }
                 row.append(references);
@@ -963,7 +926,7 @@
                   const support = document.createElement("button");
                   support.type = "button";
                   support.textContent = "Abrir cola de soporte";
-                  support.addEventListener("click", () => showSupport(button.dataset.merchantAlerts, 0, support));
+                  support.addEventListener("click", () => openSupport({tenant:button.dataset.merchantAlerts}));
                   row.append(support);
                 }
                 list.append(row);
@@ -1026,11 +989,230 @@
       }
     }
 
+    const supportRoot = "/api/platform/support";
+    const supportLabels = {access:"Acceso",payment:"Pagos",inventory:"Inventario",purchases:"Compras",
+      uncategorized:"Sin categoría",normal:"Normal",high:"Alta",urgent:"Urgente",
+      pending:"Pendiente",assigned:"En atención",resolved:"Resuelto",
+      reply:"Respuesta visible",note:"Nota interna",assignment:"Asignación",severity:"Gravedad",
+      resolve:"Resolución",reopen:"Reapertura",access_event:"Acceso auditado"};
+    const reviewLabels = {confirmed:"CoDi confirmado.",no_payment:"PEY no reporta un pago verificado.",
+      discrepancy:"El folio requiere conciliación.",provider_unavailable:"No se pudo verificar con PEY.",
+      recently_checked:"Consulta reciente. Revisa cuándo puedes volver a consultar.",unavailable:"El folio no admite otra consulta."};
+    let supportRevision = 0;
+
+    function supportNode(tag, value, ...children) {
+      const node = document.createElement(tag);
+      if (value) node.textContent = value;
+      node.append(...children);
+      return node;
+    }
+
+    function supportButton(label, run) {
+      const button = supportNode("button",label);
+      button.type = "button";
+      button.addEventListener("click",run);
+      return button;
+    }
+
+    function supportField(label, values, value = "") {
+      const field = document.createElement(values ? "select" : "input");
+      field.setAttribute("aria-label",label);
+      if (values) for (const [id,name] of values) {
+        const option = supportNode("option",name);
+        option.value = id;
+        field.append(option);
+      }
+      field.value = value;
+      return {field,label:supportNode("label",label+" ",field)};
+    }
+
+    function supportForm(title, run, ...fields) {
+      const submit = supportNode("button",title);
+      const form = supportNode("form",null,...fields,submit);
+      form.addEventListener("submit",async event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        submit.disabled = true;
+        try { await run(); } finally { submit.disabled = false; }
+      });
+      return form;
+    }
+
+    function openSupport(scope) {
+      state.activeId = "salud";
+      buildTabs();
+      renderSupport(scope);
+    }
+
+    async function renderSupport(scope = {}, offset = 0) {
+      const revision = ++supportRevision;
+      const staff = state.staff;
+      const current = () => state.staff === staff && state.activeId === "salud" && supportRevision === revision;
+      const panel = $("panel");
+      const notice = supportNode("p");
+      notice.setAttribute("role","status");
+      const content = supportNode("div");
+      const heading = supportNode("h2","Soporte de negocios");
+      heading.tabIndex = -1;
+      panel.replaceChildren(heading,notice,content);
+      heading.focus();
+      function say(message) { if (current()) notice.textContent = message; }
+      async function attempt(run) {
+        if (!current()) return;
+        say("Cargando…");
+        try { await run(); } catch (error) { say(error.message); }
+      }
+      function openRecord(row, queue) {
+        if (!current()) return;
+        const base = supportRoot + "/tenants/" + row.tenantId;
+        const path = base + (row.sale ? "/sales/" + row.sale : "/tickets/" + row.id);
+        const reason = supportField("Motivo para consultar el registro");
+        reason.field.required = true;
+        reason.field.maxLength = 300;
+        let caseRevision = 0;
+        let intent = null;
+        content.replaceChildren(supportButton("Volver a la cola",queue),
+          supportForm("Abrir registro",() => attempt(() => showCase()),reason.label));
+        reason.field.focus();
+
+        async function showCase(outcome) {
+          const opened = ++caseRevision;
+          const options = {method:"POST",body:{reason:reason.field.value}};
+          const data = await api(path + "/access",options);
+          const stillOpen = () => current() && opened === caseRevision;
+          if (!stillOpen()) return;
+          const tools = supportNode("div");
+          const history = supportNode("ul");
+          const title = supportNode("h3",data.subject || (row.sale ? "Seguimiento del folio" : "Ticket sin categoría"));
+          title.tabIndex = -1;
+          function displayHistory(page) {
+            for (const record of page.events || []) history.append(supportNode("li",
+              (supportLabels[record.kind === "access" ? "access_event" : record.kind] || record.kind) +
+              " · " + record.actorType + (record.actorId ? " · " + record.actorId : "") +
+              " · " + new Date(record.createdAt).toLocaleString("es-MX") +
+              (record.message ? " · " + record.message : "")));
+            if (page.hasMore) {
+              const more = supportButton("Más actividad",() => attempt(async () => {
+                const next = await api(path+"/access?after="+page.events.at(-1).id,options);
+                if (stillOpen()) {more.remove(); displayHistory(next); say("");}
+              }));
+              history.after(more);
+            }
+          }
+          content.replaceChildren(supportButton("Volver a la cola",queue),title,history,tools);
+          title.focus();
+          if (!row.sale) {
+            content.insertBefore(supportNode("p",[
+              supportLabels[data.category || "uncategorized"],supportLabels[data.severity],supportLabels[data.queueStatus],
+              row.business,
+            ].filter(Boolean).join(" · ")),history);
+            content.insertBefore(supportNode("p",data.note),history);
+            displayHistory(data);
+            const action = supportField("Acción",data.status === "resolved" ? [["reopen","Reabrir"]] : [
+              ["reply","Responder al negocio"],["note","Añadir nota interna"],["assignment","Cambiar asignación"],
+              ["severity","Cambiar gravedad"],["resolve","Resolver"],
+            ],data.status === "resolved" ? "reopen" : "reply");
+            const message = supportField("Mensaje o motivo");
+            message.field.maxLength = 1000;
+            const assignee = supportField("Asignar a",[["","Sin asignar"],...row.assignees.map(item=>[item.id,item.name])],data.assigneeId || "");
+            const severity = supportField("Gravedad",["normal","high","urgent"].map(id=>[id,supportLabels[id]]),data.severity);
+            function updateFields() {
+              assignee.label.hidden = action.field.value !== "assignment";
+              severity.label.hidden = action.field.value !== "severity";
+              message.label.hidden = action.field.value === "assignment";
+              message.field.required = !message.label.hidden;
+            }
+            action.field.addEventListener("change",updateFields);
+            updateFields();
+            tools.append(supportForm("Guardar acción",() => attempt(async () => {
+              const body = {action:action.field.value,version:data.version,
+                message:message.label.hidden ? null : message.field.value,
+                assigneeId:assignee.label.hidden ? null : assignee.field.value || null,
+                severity:severity.label.hidden ? null : severity.field.value};
+              const fingerprint = JSON.stringify(body);
+              if (intent?.fingerprint !== fingerprint) intent = {fingerprint,key:crypto.randomUUID()};
+              await api(path+"/actions",{method:"POST",key:intent.key,body});
+              if (stillOpen()) { intent = null; await showCase(); say("Cambio guardado."); }
+            }), action.label,message.label,assignee.label,severity.label));
+          }
+          const trace = row.sale ? data : data.trace;
+          if (trace) {
+            const labels = {paid_pey:"CoDi confirmado",paid_cash:"Pagada en efectivo",pending:"Pendiente",
+              por_conciliar:"Por conciliar",expired:"Vencida",failed:"Fallida"};
+            tools.append(supportNode("h4","Seguimiento del folio"),
+              supportNode("p",(labels[trace.sale.status] || trace.sale.status) + " · " + trace.sale.id));
+            if (trace.sale.paymentMethod === "pey") {
+              const review = trace.review;
+              tools.append(supportNode("p",review.lastSuccessfulCheckAt ? "Última consulta exitosa · " +
+                new Date(review.lastSuccessfulCheckAt).toLocaleString("es-MX") : "Sin consulta exitosa registrada."));
+              if (review.eligible) {
+                const reviewReason = supportField("Motivo de la consulta a PEY");
+                reviewReason.field.required = true;
+                reviewReason.field.maxLength = 300;
+                const form = supportForm("Revisar con PEY",() => attempt(async () => {
+                  const result = await api(path + "/review",{method:"POST",body:{reason:reviewReason.field.value}});
+                  if (stillOpen()) await showCase(result.outcome);
+                }),reviewReason.label);
+                if (review.retryAt) {
+                  const button = form.querySelector("button");
+                  button.disabled = true;
+                  tools.append(supportNode("p","Próxima consulta · " + new Date(review.retryAt).toLocaleString("es-MX")));
+                  setTimeout(() => { if (stillOpen() && button.isConnected) button.disabled = false; },
+                    Math.max(0,Date.parse(review.retryAt)-Date.now()));
+                }
+                tools.append(form);
+              }
+            }
+          }
+          say(outcome ? reviewLabels[outcome] : "");
+        }
+      }
+
+      if (scope.sale) {
+        openRecord({tenantId:scope.tenant,sale:scope.sale},() => renderSupport({tenant:scope.tenant}));
+        return;
+      }
+      await attempt(async () => {
+        const params = new URLSearchParams({...scope,offset});
+        const data = await api(supportRoot+"/queue?"+params);
+        if (!current()) return;
+        const filters = [
+          ["status","Estado",["pending","assigned","resolved"]],
+          ["category","Categoría",["access","payment","inventory","purchases","uncategorized"]],
+          ["severity","Gravedad",["urgent","high","normal"]],
+        ].map(([name,label,options]) => [name,supportField(label,[["","Todos"],
+          ...options.map(id=>[id,supportLabels[id]])],scope[name] || "")]);
+        filters.push(["assignee",supportField("Asignación",[["","Todas"],
+          ...data.assignees.map(item=>[item.id,item.name])],scope.assignee || "")]);
+        const business = supportField("Nombre del negocio",null,scope.q || "");
+        business.field.maxLength = 120;
+        filters.unshift(["q",business]);
+        const form = supportForm("Filtrar tickets",() => renderSupport(Object.fromEntries(
+          [...(scope.tenant ? [["tenant",scope.tenant]] : []),...filters.map(([name,item])=>[name,item.field.value])
+            .filter(([,value])=>value)])),...filters.map(([,item])=>item.label));
+        const queue = () => renderSupport(scope,offset);
+        const list = supportNode("ul");
+        for (const row of data.items) {
+          const hours = Math.max(0,Math.floor((Date.now()-Date.parse(row.createdAt))/3600000));
+          const age = hours < 24 ? hours + " h" : Math.floor(hours/24) + " días";
+          list.append(supportNode("li",[row.business,supportLabels[row.category || "uncategorized"],
+            supportLabels[row.severity],supportLabels[row.queueStatus],row.assignee || "Sin asignar",age].join(" · "),
+            supportButton("Abrir ticket",() => openRecord({...row,assignees:data.assignees},queue))));
+        }
+        content.replaceChildren(form,data.items.length ? list : supportNode("p","No hay tickets en esta vista."));
+        if (scope.tenant) content.append(supportButton("Ver todos los negocios",() => renderSupport()));
+        if (offset) content.append(supportButton("Anteriores",() => renderSupport(scope,offset-30)));
+        if (data.hasMore) content.append(supportButton("Siguientes",() => renderSupport(scope,offset+30)));
+        say("");
+      });
+    }
+
     function render() {
       $("simulation-badge").hidden = ["salud", "management", "equipo"].includes(state.activeId);
       $("panel").classList.toggle("management-panel", ["management", "salud"].includes(state.activeId));
       if (state.activeId === "equipo") renderTeam();
-      else if (["management", "salud"].includes(state.activeId)) renderManagement();
+      else if (state.activeId === "salud") renderSupport();
+      else if (state.activeId === "management") renderManagement();
       else renderSection();
     }
 

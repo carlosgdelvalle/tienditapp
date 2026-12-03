@@ -186,6 +186,7 @@ def _apply_migrations(dsn: str) -> None:
                 "024_management_lifecycle.sql",
                 "025_task_completion.sql",
                 "026_margin_reporting.sql",
+                "027_support_and_pey.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -2487,3 +2488,212 @@ def test_employee_task_completion_and_team_status_stay_within_two_businesses(mig
         assert disabled.status_code == 200, disabled.text
         assert phone.post(staff_tasks + "/" + today_task["id"] + "/complete", headers=new_auth).status_code in (401, 403)
         assert {d["userId"]: d["canReplace"] for d in a.get(devices_path).json()["devices"]}[nuser] is False
+
+
+def test_support_workflow_and_shared_pey_review_two_tenants(migrated_dsn, pg_cluster, monkeypatch, tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    import psycopg
+
+    from server.identity import sha256_hex
+    from server.pey import PeyClient
+    from server.platform_auth import COOKIE_NAME
+    from server.tests.conftest import TEST_SECRET, sign_webhook
+
+    tenants = []
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        for name in ("Soporte Norte SIMULADO", "Soporte Sur SIMULADO"):
+            tenant, _, user = conn.execute(
+                "SELECT * FROM signup_tenant('phone',%s,'',%s,%s,%s,%s,'America/Mexico_City')",
+                (str(uuid.uuid4()), name, uuid.uuid4().hex, name, name),
+            ).fetchone()
+            code = secrets.token_urlsafe(32)
+            conn.execute("""INSERT INTO owner_auth.private_enrollments(code_hash,user_id,expires_at)
+                            VALUES (%s,%s,now()+interval '10 minutes')""", (sha256_hex(code),user))
+            product = conn.execute("""INSERT INTO products(tenant_id,name,unit,price_cents,stock_milli)
+                VALUES (%s,'QA','pieza',800,5000) RETURNING id""",(tenant,)).fetchone()[0]
+            tenants.append((str(tenant),code,str(product)))
+    north, south = (row[0] for row in tenants)
+    config, rotated = uuid.uuid4(), uuid.uuid4()
+    entered, release = threading.Event(), threading.Event()
+    mode = ["empty"]
+    calls = []
+
+    def provider(key):
+        def handler(request):
+            calls.append((key,request.method))
+            if request.method == "POST":
+                return httpx.Response(200,json={"id":"QR-MANUAL-SIMULADO","qrImage":"YWJj"})
+            if mode[0] == "timeout":
+                raise httpx.ReadTimeout("SIMULADO", request=request)
+            if mode[0] == "race":
+                entered.set()
+                assert release.wait(timeout=8)
+            if mode[0] == "mismatch":
+                items = [{"transactionId":"qa-mismatch","amount":0.02,"status":"paid"}]
+            elif mode[0] == "race":
+                items = [{"transactionId":"qa-review-verified","amount":0.01,"status":"paid"}]
+            else:
+                items = []
+            return httpx.Response(200,json={"items":items})
+        return PeyClient(key,transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr("server.runtime.PeyClient",provider)
+    pwd = secrets.token_urlsafe(28)
+    monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_EMAIL","support@example.test")
+    monkeypatch.setenv("ABARPAY_PLATFORM_ADMIN_PASSWORD",pwd)
+    app = create_production_app(env={**_prod_env(migrated_dsn),"ABARPAY_OWNER_SMS_PROVIDER":"private",
+        "ABARPAY_PLATFORM_DB":str(tmp_path/"staff.db"),
+        "ABARPAY_PG_CODI_CONFIGURATIONS":json.dumps([
+            {"tenantId":north,"id":str(config),"apiKey":"SIMULADO-original","webhookSecret":TEST_SECRET},
+        ])})
+
+    def enroll(phone, code, role="owner"):
+        key, public = _make_device_key()
+        device = str(uuid.uuid4())
+        route = "/api/auth/owner/private/redeem" if role=="owner" else "/api/employee-enrollment/redeem"
+        response = phone.post(route,json={"deviceId":device,"publicKey":public,"enrollmentCode":code,
+            "signature":sign_device(key,f"abarpay-{role}-private:{device}:{sha256_hex(code)}")})
+        assert response.status_code == 200,response.text
+        return key,device,{"Authorization":"Bearer "+response.json()["accessToken"]}
+
+    def browser(client, phone, tenant, code):
+        key,device,auth = enroll(phone,code)
+        qr = parse_qr(client.post("/api/auth/challenge",json={"intent":"browser_login"}).json()["qr"])
+        route = "/api/auth/challenge/"+qr["id"]
+        signature = sign_device(key,NL.join([qr["id"],qr["nonce"],str(qr["exp"]),qr["intent"],tenant]))
+        assert client.post(route+"/approve",headers=auth,json={"deviceId":device,"deviceSignature":signature,
+                           "code":qr["code"],"tenantId":tenant}).status_code==200
+        return auth,{"X-CSRF-Token":client.post(route+"/exchange").json()["csrfToken"]}
+
+    def post(client, path, data, auth=None, *, key=None, expected=200):
+        response = client.post(path,json=data,headers={**(auth or {}),"Idempotency-Key":key or str(uuid.uuid4())})
+        assert response.status_code == expected,response.text
+        return response.json()
+
+    with ExitStack() as stack:
+        def client():
+            return stack.enter_context(TestClient(app,base_url="https://testserver"))
+
+        a,b,phone,admin,ops,marketing = [client() for _ in range(6)]
+        assert admin.post("/api/platform/auth/login",json={"email":"support@example.test","password":pwd}).status_code==200
+        queue = "/api/platform/support/queue"
+        assert admin.get(queue).status_code==403
+        assert admin.post("/api/platform/auth/password",json={"currentPassword":pwd,
+                          "newPassword":secrets.token_urlsafe(26)}).status_code==200
+        store=app.state.platform_auth
+        staff=store.session_staff(admin.cookies.get(COOKIE_NAME))
+        for session,role in ((ops,"operations"),(marketing,"marketing")):
+            token,_=store.invite(email=role+"@example.test",name=role,role=role,actor=staff)
+            person=store.accept_invite(token,name=role,password=secrets.token_urlsafe(26))
+            session.cookies.set(COOKIE_NAME,store.create_session(person.id))
+            if role=="operations":
+                operations_id=person.id
+        assert marketing.get(queue).status_code==403
+        assert a.get(queue).status_code==401
+        owner_auth, ac = browser(a,phone,north,tenants[0][1])
+        _, bc = browser(b,phone,south,tenants[1][1])
+        employee_invite=post(a,"/api/employee-enrollment/invitations",{"name":"QA"},ac,expected=201)
+        _,_,employee_auth=enroll(phone,employee_invite["token"],"employee")
+        root="/api/owner/support/tickets"
+        assert phone.get(root,headers=employee_auth).status_code in (401,403)
+        assert a.post(root,json={"subject":"Acceso","category":"access","note":"QA"},
+                      headers={"Idempotency-Key":str(uuid.uuid4())}).status_code==403
+        mobile=f"/api/owner/pos/{north}/codi"
+        sale=post(phone,mobile,{"expectedTotalCents":800,"items":[{"productId":tenants[0][2],"qtyMilli":1000}]},owner_auth)
+        folio=sale["saleId"]
+        trace=f"/api/owner/support/sales/{folio}"
+        credentials=app.state.codi_configurations[config]
+        app.state.codi_active[uuid.UUID(north)] = type(credentials)(
+            uuid.UUID(north),rotated,provider("SIMULADO-actual"),TEST_SECRET)
+        note={"subject":"Pago pendiente","category":"payment","note":"Detalle comprador SIMULADO","saleId":folio}
+        ticket=post(a,root,note,ac)["id"]
+        post(b,root,note,bc,expected=404)
+        second=post(b,root,{"subject":"Acceso","category":"access","note":"Sin folio"},bc)["id"]
+        assert a.get(root+"/"+second).status_code==404
+        operations=f"/api/platform/support/tenants/{north}/tickets/{ticket}"
+        origin={"Origin":"https://testserver"}
+        assert not ops.get(queue).json()["items"][0].keys() & {"note","saleId","subject"}
+        assert ops.post(operations+"/access",json={"reason":"QA"}).status_code==403
+        post(ops,operations.replace(north,south)+"/access",{"reason":"QA"},origin,expected=404)
+        assert post(ops,operations+"/access",{"reason":"Investigar pago"},origin)["saleId"]==folio
+
+        def change(session, path, action, version, **extra):
+            return post(session,path+"/actions",{"action":action,"version":version,
+                         **{k:v for k,v in extra.items() if k not in {"headers","key","expected"}}},
+                         extra.get("headers"),key=extra.get("key"),expected=extra.get("expected",200))
+
+        key=str(uuid.uuid4())
+        assigned=change(ops,operations,"assignment",0,assigneeId=operations_id,headers=origin,key=key)
+        assert change(ops,operations,"assignment",0,assigneeId=operations_id,headers=origin,key=key)==assigned
+        change(ops,operations,"assignment",0,assigneeId=None,headers=origin,key=key,expected=409)
+        change(ops,operations,"severity",1,severity="urgent",message="QA prioridad",headers=origin)
+        change(ops,operations,"note",2,message="Nota interna QA",headers=origin)
+        change(ops,operations,"reply",3,message="Respuesta visible QA",headers=origin)
+        owner_detail=a.get(root+"/"+ticket).json()
+        assert owner_detail["queueStatus"]=="assigned" and "assigneeId" not in owner_detail
+        assert [(x["kind"],x["message"]) for x in owner_detail["events"]]==[("reply","Respuesta visible QA")]
+        assert ops.get(queue,params={"status":"assigned","severity":"urgent","tenant":north}).json()["items"][0]["id"]==ticket
+        change(a,root+"/"+ticket,"resolve",4,message="Cierre del dueño",headers=ac)
+        change(ops,operations,"reopen",5,message="Seguimiento",headers=origin)
+        change(ops,operations,"resolve",6,message="Cierre de Operaciones",headers=origin)
+        change(a,root+"/"+ticket,"reopen",7,message="Sigue pendiente",headers=ac)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            writes=list(workers.map(lambda label: a.post(root+"/"+ticket+"/actions",
+                json={"action":"reply","message":label,"version":8},
+                headers={**ac,"Idempotency-Key":str(uuid.uuid4())}), ("uno","dos")))
+        assert sorted(x.status_code for x in writes)==[200,409]
+        history=post(ops,operations+"/access",{"reason":"Auditar historial"},origin)
+        assert history["assigneeId"]==operations_id and history["status"]=="open"
+        assert {x["message"] for x in history["events"] if x["kind"]=="resolve"}=={"Cierre del dueño","Cierre de Operaciones"}
+        assert any(x["kind"]=="access" and x["message"]=="Investigar pago" for x in history["events"])
+
+        assert post(a,trace+"/review",{},ac)["outcome"]=="recently_checked"
+        assert calls==[("SIMULADO-original","POST")]
+        assert post(ops,operations+"/review",{"reason":"Verificar referencia"},origin)["outcome"]=="no_payment"
+        assert post(ops,operations+"/review",{"reason":"Reintento prematuro"},origin)["outcome"]=="recently_checked"
+        assert a.get(trace).json()["review"]["lastSuccessfulCheckAt"]
+        success=a.get(trace).json()["review"]["lastSuccessfulCheckAt"]
+
+        def age():
+            with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+                conn.execute("""UPDATE sales SET pey_qr_available_at=now()-interval '2 minutes',
+                    pey_manual_at=now()-interval '31 seconds',pey_last_checked_at=now()-interval '5 seconds'
+                    WHERE id=%s""",(folio,))
+
+        age()
+        mode[0]="timeout"
+        assert post(a,trace+"/review",{},ac)["outcome"]=="provider_unavailable"
+        assert a.get(trace).json()["review"]["lastSuccessfulCheckAt"]==success
+        assert phone.get(mobile+"/"+folio,headers=owner_auth).json()["status"]=="pending"
+        age()
+        app.state.codi_configurations.pop(config)
+        assert post(a,trace+"/review",{},ac)["outcome"]=="provider_unavailable"
+        app.state.codi_configurations[config]=credentials
+        age()
+        mode[0]="mismatch"
+        assert post(ops,operations+"/review",{"reason":"Diferencia"},origin)["outcome"]=="discrepancy"
+        age()
+        mode[0]="race"
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            review=worker.submit(post,a,trace+"/review",{},ac)
+            try:
+                assert entered.wait(timeout=6)
+                assert post(ops,operations+"/review",{"reason":"Concurrencia"},origin)["outcome"]=="recently_checked"
+                payload,signed=sign_webhook({"type":"codi.qr.payment_received","codiQrId":sale["qrId"],
+                    "transactionId":"qa-review-verified","amount":0.01},"qa-support-webhook")
+                response=ops.post("/webhooks/pey/"+str(config),content=payload,headers=signed)
+                assert response.json()["outcome"]=="applied",response.text
+            finally:
+                release.set()
+            assert review.result(timeout=6)["outcome"]=="confirmed"
+        assert phone.get(mobile+"/"+folio,headers=owner_auth).json()["status"]=="paid_pey"
+        assert a.get(root+"/"+ticket).json()["status"]=="open"
+        assert b.get(trace).status_code==404
+        assert all(key=="SIMULADO-original" for key,_ in calls)
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            assert conn.execute("SELECT count(*) FROM payments WHERE sale_id=%s AND applied",(folio,)).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM inventory_movements WHERE sale_id=%s",(folio,)).fetchone()==(1,)
+            assert conn.execute("SELECT count(*) FROM pey_review_events WHERE sale_id=%s AND outcome='confirmed'",(folio,)).fetchone()==(1,)
