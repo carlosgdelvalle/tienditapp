@@ -8,8 +8,8 @@
   <style>
     :root {
       --purple: #2a0065;
-      --violet: #8400ff;
-      --violet-deep: #6a00cc;
+      --violet: #6525a0;
+      --violet-deep: #501582;
       --lavender: #f5f0fb;
       --soft-violet: #eadfff;
       --soft-amber: #fff0d9;
@@ -20,7 +20,9 @@
       --line-soft: #f0eaf9;
       --red: #b3261e;
       --red-soft: #fbe4e2;
-      --ink: var(--purple);
+      --ink: #241739;
+      --rail: #23143c;
+      --canvas: #f0f2f8;
       --card: #ffffff;
       --line: #ddd0ef;
       --radius-card: 18px;
@@ -32,24 +34,25 @@
     body {
       min-height: 100vh;
       color: var(--ink);
-      background:
-        radial-gradient(circle at 0% 0%, rgba(132, 0, 255, 0.10), transparent 34rem),
-        radial-gradient(circle at 100% 10%, rgba(42, 0, 101, 0.08), transparent 30rem),
-        var(--lavender);
+      background: var(--canvas);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       -webkit-font-smoothing: antialiased;
     }
-    button, select, input { font: inherit; }
+    button, select, input, textarea { font: inherit; }
     [hidden] { display: none !important; }
 
-    .shell { max-width: 1080px; margin: 0 auto; padding: 28px 20px 64px; }
+    .shell { min-height: 100vh; }
 
     .topbar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
-      margin-bottom: 22px;
+      padding: 14px clamp(1rem, 3vw, 2rem);
+      background: var(--card); border-bottom: 1px solid var(--line);
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .brand h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .brand h1 { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem .65rem;
+      font-size: 1.08rem; margin: 0; font-weight: 500; }
+    .brand h1 strong { font-size: 1.42em; letter-spacing: -.04em; }
+    .brand h1 span { padding-left: .65rem; border-left: 1px solid var(--line); }
     .badge {
       display: inline-flex; align-items: center; gap: 6px;
       background: var(--soft-amber); color: var(--amber-app);
@@ -69,7 +72,7 @@
     .link:focus-visible { outline: 3px solid var(--violet); outline-offset: 2px; }
 
     .auth-card {
-      max-width: 470px; margin: 6vh auto 0; background: var(--card);
+      max-width: 470px; margin: clamp(1.25rem, 7vh, 4rem) auto; width: calc(100% - 2rem); background: var(--card);
       border-radius: var(--radius-card); box-shadow: var(--shadow-card);
       padding: 28px;
     }
@@ -102,28 +105,133 @@
       padding: 10px 12px; border-radius: 10px; line-height: 1.45;
     }
 
-    .tabs {
-      display: flex; gap: 8px; flex-wrap: wrap;
-      border-bottom: 1px solid var(--line); margin-bottom: 22px;
+    #app-view { display: grid; grid-template-columns: 13.5rem minmax(0, 1fr); min-height: calc(100vh - 66px); }
+    .sidebar { min-width: 0; background: var(--rail); color: #fff; padding: 1.25rem .75rem; }
+    .nav-group + .nav-group { margin-top: 1.2rem; border-top: 1px solid #685779; padding-top: 1rem; }
+    .nav-label { margin: .4rem .65rem .45rem; color: #e2d6f2; font-weight: 700; font-size: .875rem; }
+    .nav-toggle { display: none; }
+    .tab, .nav-toggle {
+      width: 100%; border: 0; background: transparent; color: inherit; min-height: 44px;
+      padding: .6rem .7rem; border-radius: 8px; cursor: pointer; text-align: left; overflow-wrap: anywhere;
     }
-    .tab {
-      border: none; background: transparent; color: var(--muted-app);
-      padding: 12px 16px; border-radius: 12px 12px 0 0; cursor: pointer;
-      font-weight: 600; font-size: 15px;
-      border-bottom: 3px solid transparent; margin-bottom: -1px;
+    .tab:hover { background: #402d56; }
+    .tab.active { color: #fff; background: #553875; box-shadow: inset 3px 0 #d6b6ff; font-weight: 750; }
+    :where(button, a, input, select, textarea, summary):focus-visible {
+      outline: 3px solid var(--violet); outline-offset: 2px;
     }
-    .tab:hover { color: var(--ink); }
-    .tab.active { color: var(--violet); border-bottom-color: var(--violet); }
-    .tab:focus-visible { outline: 3px solid var(--violet); outline-offset: 2px; }
-
-    .controls { display: flex; align-items: center; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
-    .controls label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted-app); cursor: pointer; }
-
-    .panel { background: var(--card); border-radius: var(--radius-card); box-shadow: var(--shadow-card); padding: 26px; min-height: 320px; }
+    .sidebar :focus-visible { outline-color: #d6b6ff; }
+    .workspace { min-width: 0; width: 100%; max-width: 100rem; padding: clamp(.9rem, 3vw, 2.4rem); }
+    .controls { margin-bottom: 1rem; }
+    .controls label { display: inline-flex; align-items: center; gap: .5rem; color: var(--muted-app); cursor: pointer; }
+    .panel { background: var(--card); border: 1px solid #dce0ea; border-radius: 12px; padding: clamp(.8rem, 2vw, 1.5rem); min-width: 0; }
     .management-panel { overflow-wrap: anywhere; }
-    .management-panel ul { padding-inline-start: 1.2rem; }
-    .management-panel select, .management-panel input, .management-panel button { max-width: 100%; }
-    .management-panel button { white-space: normal; overflow-wrap: anywhere; }
+    .management-panel h2 { margin: 0; font-size: clamp(1.45rem, 3vw, 2.15rem); letter-spacing: -.035em; }
+    .management-panel .intro { color: var(--muted-app); margin: .4rem 0 1.35rem; }
+    #panel.support-panel, #panel.merchant-panel { border: 0; border-radius: 0; padding: 0; background: transparent; }
+    .management-panel :where(button, input, select, textarea, summary) { max-width: 100%; }
+    .management-panel :where(input, select, textarea) {
+      width: 100%; min-width: 0; min-height: 44px; border: 1px solid #b7b4c5;
+      border-radius: 8px; background: #fff; color: var(--ink); padding: .55rem .65rem;
+    }
+    .management-panel textarea { resize: vertical; }
+    .management-panel label { min-width: 0; display: grid; align-content: start; gap: .3rem; font-weight: 650; font-size: .9rem; }
+    .management-panel button, .management-panel summary {
+      min-height: 44px; min-width: 0; border: 1px solid var(--line); border-radius: 8px;
+      background: #fff; color: var(--violet-deep); padding: .45rem .75rem; font-weight: 700;
+      cursor: pointer; overflow-wrap: anywhere;
+    }
+    .management-panel button:hover, .management-panel summary:hover { background: var(--lavender); }
+    .management-panel button:disabled { opacity: .55; cursor: default; }
+    .management-panel form > button[type="submit"], #merchant-search > button, #merchant-provision > button {
+      background: var(--violet-deep); border-color: var(--violet-deep); color: #fff;
+    }
+    .feature-surface { background: #fff; border: 1px solid #dce0ea; border-radius: 12px; min-width: 0; }
+    .filter-grid, .merchant-toolbar {
+      padding: 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(8.5rem, 100%), 1fr));
+      align-items: end; gap: .65rem;
+    }
+    .filter-grid button { align-self: end; }
+    .management-panel .filters-toggle { display: none; }
+    .support-layout { display: grid; gap: 1rem; align-items: start; }
+    .ticket-list, .ticket-history, .merchant-list { list-style: none; padding: 0; margin: 0; }
+    .ticket-row {
+      display: grid; grid-template-columns: minmax(9rem, 1.8fr) minmax(4.5rem, .85fr) minmax(5.5rem, 1fr)
+        minmax(5rem, 1fr) minmax(3.7rem, .7fr) minmax(5rem, .9fr);
+      align-items: center; gap: .65rem; padding: .6rem .85rem; border-top: 1px solid #e6e5ee;
+      font-size: .9rem;
+    }
+    .queue-head { font-weight: 750; background: #fbfafc; }
+    .ticket-row.is-selected { background: var(--lavender); }
+    .ticket-row .ticket-open { border-color: transparent; background: transparent; }
+    .ticket-row .ticket-open:hover { background: var(--soft-violet); }
+    .ticket-row small { display: block; color: var(--muted-app); margin-top: .18rem; }
+    .queue-label {
+      position: absolute; inline-size: 1px; block-size: 1px;
+      overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+    }
+    .case-chip { border-radius: 99px; padding: .2em .58em; display: inline-block; font-weight: 700; background: var(--lavender); }
+    .case-chip.urgent { background: var(--red-soft); color: var(--red); }
+    .case-chip.high, .case-chip.pending { background: var(--soft-amber); color: var(--amber-app); }
+    .case-chip.assigned { background: var(--soft-violet); color: var(--violet-deep); }
+    .case-chip.resolved { background: var(--soft-green); color: var(--green-app); }
+    .support-footer { display: flex; flex-wrap: wrap; gap: .5rem; padding: .85rem; border-top: 1px solid #e6e5ee; }
+    .support-footer:empty { display: none; }
+    .support-notice:not(:empty), .queue-empty { color: var(--muted-app); padding: .8rem; margin: 0; }
+    .support-notice:empty { margin: 0; }
+    .case-pane { padding: 1rem; }
+    .support-layout.has-case.direct-case { grid-template-columns: minmax(0, 42rem); }
+    .case-pane h3 { font-size: 1.3rem; margin: .95rem 0 .5rem; }
+    .case-pane h4 { font-size: 1rem; margin: 0 0 .5rem; }
+    .case-pane form, .merchant-panel details form { display: grid; gap: .65rem; margin: .75rem 0; }
+    .case-meta { display: flex; gap: .4rem; flex-wrap: wrap; font-size: .88rem; }
+    .case-tools, .case-folio { margin-top: 1rem; border-top: 1px solid #e6e5ee; padding-top: 1rem; }
+    .case-tools p, .case-pane .case-help { color: var(--muted-app); font-size: .9rem; margin: .15rem 0; }
+    .ticket-history li { border-top: 1px solid #e6e5ee; padding: .65rem 0; font-size: .9rem; }
+    .ticket-history time { display: block; color: var(--muted-app); font-size: .8rem; margin-top: .15rem; }
+    .ticket-history p { margin: .4rem 0 0; white-space: pre-wrap; }
+    .ticket-history li.internal-event { border-left: 3px solid var(--line); padding-left: .6rem; }
+    .merchant-toolbar { grid-template-columns: minmax(0, 1fr) auto; margin-bottom: 1rem; }
+    #merchant-search { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem; }
+    #merchant-search label { flex: 1 1 10rem; }
+    .merchant-list > li { border-top: 1px solid #e6e5ee; padding: 1rem; }
+    .merchant-list > li:first-child { border-top: 0; }
+    .merchant-list h3 { margin: 0 0 .5rem; font-size: 1.15rem; }
+    .merchant-list .muted { font-size: .85rem; margin: .55rem 0; color: var(--muted-app); }
+    .merchant-controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .65rem; }
+    .merchant-list details, #merchant-provision-box[open] { margin-top: .75rem; }
+    #merchant-provision-box[open] { grid-column: 1/-1; grid-row: 2; }
+    #management-result:not(:empty) { margin-top: 1rem; padding: 1rem; background: #fff; border: 1px solid #dce0ea; border-radius: 12px; }
+    @media (min-width: 1220px) {
+      .support-layout.has-case { grid-template-columns: minmax(0,1fr) minmax(19rem, 35%); }
+    }
+    @media (max-width: 1219px) {
+      .support-layout.has-case .support-queue { display: none; }
+    }
+    @media (max-width: 1050px) {
+      .support-queue .queue-head { display: none; }
+      .support-queue .ticket-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .support-queue .queue-label { display: block; position: static; inline-size: auto; block-size: auto;
+        clip-path: none; white-space: normal; font-size: .75rem; color: var(--muted-app); margin-bottom: .15rem; }
+    }
+    @media (min-width: 1220px) {
+      .has-case .queue-head { display: none; }
+      .has-case .ticket-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .has-case .queue-label { display: block; position: static; inline-size: auto; block-size: auto;
+        clip-path: none; white-space: normal; font-size: .75rem; color: var(--muted-app); margin-bottom: .15rem; }
+    }
+    @media (max-width: 760px) {
+      #app-view { grid-template-columns: minmax(0, 1fr); }
+      .sidebar { padding: .35rem .8rem; }
+      .nav-toggle { display: block; }
+      .sidebar:not(.expanded) .tabs { display: none; }
+      .tabs { padding-bottom: .6rem; }
+      .management-panel .filters-toggle { display: block; margin: .65rem; }
+      .support-queue:not(.filters-open) .filter-grid { display: none; }
+      .support-queue .ticket-row, .merchant-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .support-queue .ticket-row > :first-child { grid-column: 1/-1; }
+      .merchant-toolbar { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 
     .panel-head { margin-bottom: 18px; }
     .panel-head h2 { margin: 0 0 2px; font-size: 20px; }
@@ -212,14 +320,17 @@
 
     @media (max-width: 760px) {
       .team-form { grid-template-columns: 1fr; }
-      .topbar { flex-direction: column; align-items: flex-start; }
+      .topbar { gap: .55rem 1rem; align-items: flex-start; }
       .spacer { display: none; }
     }
     @media (max-width: 420px) {
-      .shell { padding-inline: 12px; }
-      .management-panel { padding-inline: 12px; }
+      .auth-card { padding: 1rem; }
+      .modal-card { padding: 1rem; }
+      .modal-card .actions { flex-wrap: wrap; }
+      .grid { grid-template-columns: minmax(0, 1fr); }
       .account { min-width: 0; overflow-wrap: anywhere; }
       .brand { flex-wrap: wrap; }
+      .brand h1 span { padding-left: 0; border-left: 0; }
     }
   </style>
 </head>
@@ -227,8 +338,8 @@
   <main class="shell">
     <div class="topbar">
       <div class="brand">
-        <h1>Abarpay · Plataforma</h1>
-        <span class="badge" id="simulation-badge">SIMULADO</span>
+        <h1><strong>Abarpay</strong><span>Plataforma</span></h1>
+        <span class="badge" id="simulation-badge" hidden>SIMULADO</span>
       </div>
       <div class="spacer"></div>
       <div class="account" id="account" hidden>
@@ -303,14 +414,16 @@
     </section>
 
     <div id="app-view" hidden>
-      <nav class="tabs" id="tabs" aria-label="Secciones de la plataforma"></nav>
-      <div class="controls">
-        <label>
-          <input type="checkbox" id="emptyToggle">
-          Mostrar estado vacío (SIMULADO)
-        </label>
+      <div class="sidebar" id="sidebar">
+        <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="tabs" aria-expanded="false">Secciones</button>
+        <nav class="tabs" id="tabs" aria-label="Secciones de la plataforma"></nav>
       </div>
-      <div class="panel" id="panel"></div>
+      <div class="workspace">
+        <div class="controls">
+          <label><input type="checkbox" id="emptyToggle"> Mostrar estado vacío (SIMULADO)</label>
+        </div>
+        <div class="panel" id="panel"></div>
+      </div>
     </div>
   </main>
 
@@ -392,7 +505,7 @@
     }
 
     function showLogin(info) {
-      $("simulation-badge").hidden = false;
+      $("simulation-badge").hidden = true;
       var options = info || {};
       $("app-view").hidden = true;
       $("invite-view").hidden = true;
@@ -424,7 +537,7 @@
       $("invite-view").hidden = true;
       $("app-view").hidden = false;
       $("account").hidden = false;
-      $("who").innerHTML = "Sesión de <strong>" + esc(staff.name) + "</strong> · " + esc(staff.roleLabel);
+      $("who").innerHTML = "<strong>" + esc(staff.name) + "</strong> · " + esc(staff.roleLabel);
       if (!visibleSections().some(function (s) { return s.id === state.activeId; })) {
         state.activeId = visibleSections()[0].id;
       }
@@ -440,29 +553,61 @@
       });
       if (SUPER_ROLES.indexOf(state.staff.role) >= 0) sections = sections.concat([TEAM]);
       if (SUPER_ROLES.indexOf(state.staff.role) >= 0 || state.staff.role === "operations") {
-        sections = sections.concat([{id: "management", title: "Management", subtitle: "Comercios y configuración de CoDi"}]);
+        sections = sections.concat([{id: "management", title: "Comercios", subtitle: "Altas y configuración de CoDi"}]);
       }
       return sections;
     }
 
+    function toggleNavigation(open) {
+      $("sidebar").classList.toggle("expanded", open);
+      $("nav-toggle").setAttribute("aria-expanded", String(open));
+    }
+
+    $("nav-toggle").addEventListener("click", () => {
+      toggleNavigation(!$("sidebar").classList.contains("expanded"));
+    });
+
     function buildTabs() {
-      var tabsEl = $("tabs");
-      tabsEl.innerHTML = "";
-      visibleSections().forEach(function (section) {
-        var button = document.createElement("button");
-        button.type = "button";
-        button.className = "tab" + (section.id === state.activeId ? " active" : "");
-        button.textContent = section.title;
-        button.title = section.subtitle;
-        button.addEventListener("click", function () {
-          state.activeId = section.id;
-          buildTabs();
-          render();
-        });
-        tabsEl.appendChild(button);
-      });
-      var showEmpty = !["equipo", "management", "salud"].includes(state.activeId);
-      $("emptyToggle").closest(".controls").hidden = !showEmpty;
+      const available = visibleSections();
+      const tabs = $("tabs");
+      tabs.replaceChildren();
+      const live = ["salud", "management", "equipo"];
+      const selected = available.find(section => section.id === state.activeId);
+      $("nav-toggle").textContent = selected ? "Secciones · " + selected.title : "Secciones";
+      for (const [label, ids] of [["Operación", live], ["Simulación", ["crecimiento", "ingresos", "datos"]]]) {
+        const group = document.createElement("div");
+        group.className = "nav-group";
+        const title = document.createElement("p");
+        title.className = "nav-label";
+        title.textContent = label;
+        group.append(title);
+        for (const id of ids) {
+          const section = available.find(item => item.id === id);
+          if (!section) continue;
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "tab";
+          button.textContent = section.title;
+          if (section.id === state.activeId) {
+            button.classList.add("active");
+            button.setAttribute("aria-current", "page");
+          }
+          button.addEventListener("click", () => {
+            state.activeId = section.id;
+            toggleNavigation(false);
+            buildTabs();
+            render();
+            if (section.id !== "salud") {
+              const panel = $("panel");
+              panel.tabIndex = -1;
+              panel.focus();
+            }
+          });
+          group.append(button);
+        }
+        if (group.childElementCount > 1) tabs.append(group);
+      }
+      $("emptyToggle").closest(".controls").hidden = live.includes(state.activeId);
     }
 
     function showLoading() {
@@ -726,18 +871,28 @@
         if (!currentView()) return;
         const canProvision = view === "management" && data.canProvision;
         $("panel").innerHTML =
-          '<h2>' + (view === 'salud' ? 'Soporte de comercios' : 'Comercios') + '</h2><form id="merchant-search" class="row"><label>Nombre o ID <input id="merchant-query"></label>' +
-          '<button>Buscar</button></form><ul>' +
-          data.items.map(item => '<li><strong>' + esc(item.name) + '</strong> · ' + esc(labelsStatus(item.status)) +
+          '<h2>Comercios</h2><p class="intro">Consulta el estado de cada negocio, su acceso y su configuración de CoDi.</p>' +
+          '<div class="merchant-toolbar feature-surface"><form id="merchant-search"><label>Nombre o ID <input id="merchant-query" type="search"></label>' +
+          '<button>Buscar</button></form>' +
+          (canProvision ? '<details id="merchant-provision-box"><summary>Nuevo comercio</summary><form id="merchant-provision">' +
+            '<label>Nombre del comercio <input id="merchant-name" maxlength="120" required></label>' +
+            '<label>Nombre del dueño <input id="merchant-owner" maxlength="120" required></label>' +
+            '<label>Motivo <input id="merchant-reason" maxlength="300" required></label>' +
+            '<button>Crear comercio</button></form></details>' : '') +
+          '</div><ul class="merchant-list feature-surface">' +
+          data.items.map(item => '<li><h3>' + esc(item.name) + '</h3><p><strong>' + esc(labelsStatus(item.status)) + '</strong>' +
             ' · CoDi ' + (item.codiConfigured ? 'configurado' : 'sin configurar') +
             ' · ' + (item.ownerEnrolled ? 'Dueño vinculado' : 'Dueño por vincular') +
-            '<p>' + (item.employeeLinked ? 'Empleado vinculado' : 'Sin empleado vinculado') + ' · ' +
+            '</p><p>' + (item.employeeLinked ? 'Empleado vinculado' : 'Sin empleado vinculado') + ' · ' +
             (item.lastVerifiedPaymentAt ? 'Último CoDi verificado ' +
               esc(new Date(item.lastVerifiedPaymentAt).toLocaleString('es-MX', {timeZone: item.timezone})) : 'Sin pagos CoDi verificados') +
             ' · ' + esc(item.openTicketCount) + ' tickets abiertos</p>' +
-            '<button type="button" data-merchant-support="' + esc(item.id) + '">Ver soporte</button> ' +
-            '<button type="button" data-merchant-alerts="' + esc(item.id) + '">Ver alertas operativas</button> ' +
+            '<div class="merchant-controls"><button type="button" data-merchant-support="' + esc(item.id) + '">Ver soporte</button> ' +
+            '<button type="button" data-merchant-alerts="' + esc(item.id) + '">Ver alertas operativas</button></div>' +
             '<div class="muted">' + esc(item.id) + ' · ' + esc(item.timezone) + '</div>' +
+            ((canProvision && item.status === "active" && !item.ownerEnrolled) ||
+              (data.canRecoverOwner && item.ownerEnrolled && item.status === "active") || data.canManageLifecycle
+                ? '<details><summary>Administrar comercio</summary>' : '<details hidden>') +
             (canProvision && item.status === "active" && !item.ownerEnrolled ?
                '<button type="button" data-enroll-owner="' + esc(item.id) + '">Emitir código privado</button> ' +
               '<button type="button" data-revoke-owner="' + esc(item.id) + '">Revocar código pendiente</button> ' : '') +
@@ -751,15 +906,10 @@
               '<button name="action" value="approve">Autorizar cambio</button></form></details>' : '') +
             (view === "management" && data.canManageLifecycle ?
               '<button type="button" data-merchant-audit="' + esc(item.id) + '">Ver auditoría</button>' + lifecycleForm(item) : '') +
-            '</li>').join('') +
+            '</details></li>').join('') +
           '</ul>' + (!data.items.length ? '<p>No se encontraron comercios.</p>' : '') +
           (offset ? '<button id="merchants-prev">Anterior</button> ' : '') +
           (data.hasMore ? '<button id="merchants-next">Siguiente</button>' : '') +
-          (canProvision ? '<h3>Nuevo comercio</h3><form id="merchant-provision">' +
-            '<label>Nombre del comercio <input id="merchant-name" maxlength="120" required></label>' +
-            '<label>Nombre del dueño <input id="merchant-owner" maxlength="120" required></label>' +
-            '<label>Motivo <input id="merchant-reason" maxlength="300" required></label>' +
-            '<button>Crear comercio</button></form>' : '') +
           '<div id="management-result"></div><p id="management-status" role="status" class="status"></p>';
         $("merchant-query").value = query;
         $("merchant-search").addEventListener("submit", event => {
@@ -1014,8 +1164,9 @@
       return button;
     }
 
-    function supportField(label, values, value = "") {
-      const field = document.createElement(values ? "select" : "input");
+    function supportField(label, values, value = "", multiline = false) {
+      const field = document.createElement(values ? "select" : multiline ? "textarea" : "input");
+      if (multiline) field.rows = 3;
       field.setAttribute("aria-label",label);
       if (values) for (const [id,name] of values) {
         const option = supportNode("option",name);
@@ -1028,6 +1179,7 @@
 
     function supportForm(title, run, ...fields) {
       const submit = supportNode("button",title);
+      submit.type = "submit";
       const form = supportNode("form",null,...fields,submit);
       form.addEventListener("submit",async event => {
         event.preventDefault();
@@ -1040,30 +1192,73 @@
 
     function openSupport(scope) {
       state.activeId = "salud";
+      toggleNavigation(false);
       buildTabs();
-      renderSupport(scope);
+      render(scope);
     }
 
-    async function renderSupport(scope = {}, offset = 0) {
+    async function renderSupport(scope = {}, offset = 0, restoreId = null, restoreScroll = 0) {
       const revision = ++supportRevision;
       const staff = state.staff;
       const current = () => state.staff === staff && state.activeId === "salud" && supportRevision === revision;
       const panel = $("panel");
       const notice = supportNode("p");
+      notice.className = "support-notice";
       notice.setAttribute("role","status");
-      const content = supportNode("div");
+      const queuePane = supportNode("section");
+      queuePane.className = "feature-surface support-queue";
+      queuePane.setAttribute("aria-label","Cola de soporte");
+      const content = supportNode("section");
+      content.className = "feature-surface case-pane";
+      content.setAttribute("aria-label","Detalle del caso");
+      content.hidden = true;
+      const layout = supportNode("div",null,queuePane,content);
+      layout.className = "support-layout";
       const heading = supportNode("h2","Soporte de negocios");
       heading.tabIndex = -1;
-      panel.replaceChildren(heading,notice,content);
-      heading.focus();
+      const intro = supportNode("p","Da seguimiento a los tickets de los negocios que operan con Abarpay.");
+      intro.className = "intro";
+      panel.replaceChildren(heading,intro,notice,layout);
+      let selection = 0;
+      let lastControl;
+      let queueDirty = false;
+      heading.focus({preventScroll:true});
       function say(message) { if (current()) notice.textContent = message; }
       async function attempt(run) {
         if (!current()) return;
+        const version = selection;
         say("Cargando…");
-        try { await run(); } catch (error) { say(error.message); }
+        try { await run(); } catch (error) { if (version === selection) say(error.message); }
       }
-      function openRecord(row, queue) {
+      function openRecord(row, returnToQueue, control) {
         if (!current()) return;
+        const version = ++selection;
+        const queueScroll = window.scrollY;
+        lastControl?.closest("li")?.classList.remove("is-selected");
+        lastControl?.removeAttribute("aria-expanded");
+        lastControl = control;
+        control?.closest("li")?.classList.add("is-selected");
+        control?.setAttribute("aria-expanded","true");
+        layout.classList.add("has-case");
+        content.hidden = false;
+        const queue = () => {
+          if (!current() || selection !== version) return;
+          selection++;
+          layout.classList.remove("has-case");
+          content.replaceChildren();
+          content.hidden = true;
+          control?.closest("li")?.classList.remove("is-selected");
+          control?.setAttribute("aria-expanded","false");
+          say("");
+          if (returnToQueue) {
+            returnToQueue();
+          } else if (queueDirty) {
+            renderSupport(scope,offset,row.id,queueScroll);
+          } else if (control?.isConnected) {
+            control.focus({preventScroll:true});
+            window.scrollTo(0,queueScroll);
+          }
+        };
         const base = supportRoot + "/tenants/" + row.tenantId;
         const path = base + (row.sale ? "/sales/" + row.sale : "/tickets/" + row.id);
         const reason = supportField("Motivo para consultar el registro");
@@ -1071,26 +1266,39 @@
         reason.field.maxLength = 300;
         let caseRevision = 0;
         let intent = null;
-        content.replaceChildren(supportButton("Volver a la cola",queue),
+        const access = supportNode("h3","Consultar registro");
+        const auditHelp = supportNode("p","El motivo y tu consulta se guardan en la auditoría.");
+        auditHelp.className = "case-help";
+        content.replaceChildren(supportButton("Volver a la cola",queue),access,auditHelp,
           supportForm("Abrir registro",() => attempt(() => showCase()),reason.label));
+        say("");
         reason.field.focus();
 
         async function showCase(outcome) {
           const opened = ++caseRevision;
           const options = {method:"POST",body:{reason:reason.field.value}};
           const data = await api(path + "/access",options);
-          const stillOpen = () => current() && opened === caseRevision;
+          const stillOpen = () => current() && version === selection && opened === caseRevision;
           if (!stillOpen()) return;
           const tools = supportNode("div");
+          tools.className = "case-tools";
           const history = supportNode("ul");
+          history.className = "ticket-history";
+          const activity = supportNode("section",null,supportNode("h4","Actividad"),history);
           const title = supportNode("h3",data.subject || (row.sale ? "Seguimiento del folio" : "Ticket sin categoría"));
           title.tabIndex = -1;
           function displayHistory(page) {
-            for (const record of page.events || []) history.append(supportNode("li",
-              (supportLabels[record.kind === "access" ? "access_event" : record.kind] || record.kind) +
-              " · " + record.actorType + (record.actorId ? " · " + record.actorId : "") +
-              " · " + new Date(record.createdAt).toLocaleString("es-MX") +
-              (record.message ? " · " + record.message : "")));
+            for (const record of page.events || []) {
+              const time = supportNode("time",new Date(record.createdAt).toLocaleString("es-MX"));
+              time.dateTime = record.createdAt;
+              const caption = supportLabels[record.kind === "access" ? "access_event" : record.kind] || record.kind;
+              const actor = record.actorType === "owner" ? "Negocio" : "Equipo Abarpay";
+              const item = supportNode("li",null,supportNode("strong",caption + " · " + actor),time);
+              if (record.actorId) item.append(supportNode("small",record.actorId));
+              if (record.message) item.append(supportNode("p",record.message));
+              if (["note","access"].includes(record.kind)) item.classList.add("internal-event");
+              history.append(item);
+            }
             if (page.hasMore) {
               const more = supportButton("Más actividad",() => attempt(async () => {
                 const next = await api(path+"/access?after="+page.events.at(-1).id,options);
@@ -1099,21 +1307,23 @@
               history.after(more);
             }
           }
-          content.replaceChildren(supportButton("Volver a la cola",queue),title,history,tools);
-          title.focus();
+          content.replaceChildren(supportButton("Volver a la cola",queue),title);
           if (!row.sale) {
-            content.insertBefore(supportNode("p",[
-              supportLabels[data.category || "uncategorized"],supportLabels[data.severity],supportLabels[data.queueStatus],
-              row.business,
-            ].filter(Boolean).join(" · ")),history);
-            content.insertBefore(supportNode("p",data.note),history);
+            const meta = supportNode("div",null,chip(data.severity),chip(data.queueStatus));
+            meta.className = "case-meta";
+            const context = [row.business,supportLabels[data.category || "uncategorized"]].filter(Boolean).join(" · ");
+            content.append(supportNode("p",context),meta,supportNode("p",data.note),tools,activity);
             displayHistory(data);
+            if (!data.events.length) activity.hidden = true;
             const action = supportField("Acción",data.status === "resolved" ? [["reopen","Reabrir"]] : [
               ["reply","Responder al negocio"],["note","Añadir nota interna"],["assignment","Cambiar asignación"],
               ["severity","Cambiar gravedad"],["resolve","Resolver"],
             ],data.status === "resolved" ? "reopen" : "reply");
-            const message = supportField("Mensaje o motivo");
+            const message = supportField("Mensaje o motivo", null, "", true);
             message.field.maxLength = 1000;
+            const delivery = supportNode("p");
+            delivery.className = "case-help";
+            delivery.setAttribute("aria-live","polite");
             const assignee = supportField("Asignar a",[["","Sin asignar"],...row.assignees.map(item=>[item.id,item.name])],data.assigneeId || "");
             const severity = supportField("Gravedad",["normal","high","urgent"].map(id=>[id,supportLabels[id]]),data.severity);
             function updateFields() {
@@ -1121,10 +1331,13 @@
               severity.label.hidden = action.field.value !== "severity";
               message.label.hidden = action.field.value === "assignment";
               message.field.required = !message.label.hidden;
+              delivery.textContent = action.field.value === "note" ? "Visible solo para el equipo Abarpay."
+                : action.field.value === "reply" ? "El negocio verá este mensaje." : "";
             }
             action.field.addEventListener("change",updateFields);
             updateFields();
-            tools.append(supportForm("Guardar acción",() => attempt(async () => {
+            tools.append(supportNode("h4","Atender ticket"),delivery,
+              supportForm("Guardar acción",() => attempt(async () => {
               const body = {action:action.field.value,version:data.version,
                 message:message.label.hidden ? null : message.field.value,
                 assigneeId:assignee.label.hidden ? null : assignee.field.value || null,
@@ -1132,18 +1345,27 @@
               const fingerprint = JSON.stringify(body);
               if (intent?.fingerprint !== fingerprint) intent = {fingerprint,key:crypto.randomUUID()};
               await api(path+"/actions",{method:"POST",key:intent.key,body});
-              if (stillOpen()) { intent = null; await showCase(); say("Cambio guardado."); }
+              queueDirty = true;
+              if (stillOpen()) {
+                intent = null;
+                await showCase();
+                if (current() && version === selection) say("Cambio guardado.");
+              }
             }), action.label,message.label,assignee.label,severity.label));
           }
           const trace = row.sale ? data : data.trace;
           if (trace) {
             const labels = {paid_pey:"CoDi confirmado",paid_cash:"Pagada en efectivo",pending:"Pendiente",
               por_conciliar:"Por conciliar",expired:"Vencida",failed:"Fallida"};
-            tools.append(supportNode("h4","Seguimiento del folio"),
-              supportNode("p",(labels[trace.sale.status] || trace.sale.status) + " · " + trace.sale.id));
+            const folio = supportNode("section");
+            folio.className = "case-folio";
+            if (!row.sale) folio.append(supportNode("h4","Seguimiento del folio"));
+            folio.append(supportNode("strong",labels[trace.sale.status] || trace.sale.status),
+              supportNode("p",trace.sale.id));
+            content.append(folio);
             if (trace.sale.paymentMethod === "pey") {
               const review = trace.review;
-              tools.append(supportNode("p",review.lastSuccessfulCheckAt ? "Última consulta exitosa · " +
+              folio.append(supportNode("p",review.lastSuccessfulCheckAt ? "Última consulta exitosa · " +
                 new Date(review.lastSuccessfulCheckAt).toLocaleString("es-MX") : "Sin consulta exitosa registrada."));
               if (review.eligible) {
                 const reviewReason = supportField("Motivo de la consulta a PEY");
@@ -1156,19 +1378,22 @@
                 if (review.retryAt) {
                   const button = form.querySelector("button");
                   button.disabled = true;
-                  tools.append(supportNode("p","Próxima consulta · " + new Date(review.retryAt).toLocaleString("es-MX")));
+                  folio.append(supportNode("p","Próxima consulta · " + new Date(review.retryAt).toLocaleString("es-MX")));
                   setTimeout(() => { if (stillOpen() && button.isConnected) button.disabled = false; },
                     Math.max(0,Date.parse(review.retryAt)-Date.now()));
                 }
-                tools.append(form);
+                folio.append(form);
               }
             }
           }
+          title.focus();
           say(outcome ? reviewLabels[outcome] : "");
         }
       }
 
       if (scope.sale) {
+        queuePane.hidden = true;
+        layout.classList.add("direct-case");
         openRecord({tenantId:scope.tenant,sale:scope.sale},() => renderSupport({tenant:scope.tenant}));
         return;
       }
@@ -1190,28 +1415,78 @@
         const form = supportForm("Filtrar tickets",() => renderSupport(Object.fromEntries(
           [...(scope.tenant ? [["tenant",scope.tenant]] : []),...filters.map(([name,item])=>[name,item.field.value])
             .filter(([,value])=>value)])),...filters.map(([,item])=>item.label));
-        const queue = () => renderSupport(scope,offset);
+        form.className = "filter-grid";
+        form.id = "support-filters";
+        business.field.type = "search";
+        business.field.placeholder = "Buscar negocio";
+        const activeFilters = filters.filter(([name]) => scope[name]).length;
+        const filterLabel = activeFilters ? "Filtros · " + activeFilters + " en uso" : "Filtros";
+        const filterToggle = supportButton(filterLabel,() => {
+          const expanded = queuePane.classList.toggle("filters-open");
+          filterToggle.setAttribute("aria-expanded",String(expanded));
+        });
+        filterToggle.className = "filters-toggle";
+        filterToggle.setAttribute("aria-controls",form.id);
+        filterToggle.setAttribute("aria-expanded","false");
         const list = supportNode("ul");
+        list.className = "ticket-list";
+        const columns = ["Negocio","Gravedad","Estado","Asignación","Antigüedad",""];
+        const header = supportNode("div",null,...columns.map(label => supportNode("span",label)));
+        header.className = "ticket-row queue-head";
+        header.setAttribute("aria-hidden","true");
+        const controls = supportNode("div");
+        controls.className = "support-footer";
+        let restoreControl;
         for (const row of data.items) {
           const hours = Math.max(0,Math.floor((Date.now()-Date.parse(row.createdAt))/3600000));
           const age = hours < 24 ? hours + " h" : Math.floor(hours/24) + " días";
-          list.append(supportNode("li",[row.business,supportLabels[row.category || "uncategorized"],
-            supportLabels[row.severity],supportLabels[row.queueStatus],row.assignee || "Sin asignar",age].join(" · "),
-            supportButton("Abrir ticket",() => openRecord({...row,assignees:data.assignees},queue))));
+          const open = supportButton("Abrir ticket",() => openRecord({...row,assignees:data.assignees},null,open));
+          open.className = "ticket-open";
+          open.setAttribute("aria-expanded","false");
+          const fields = [
+            supportNode("div",null,supportNode("strong",row.business),supportNode("small",supportLabels[row.category || "uncategorized"])),
+            chip(row.severity),chip(row.queueStatus),supportNode("span",row.assignee || "Sin asignar"),
+            supportNode("span",age),
+          ];
+          const item = supportNode("li",null,...fields.map((value,index) => {
+            const label = supportNode("span",columns[index]);
+            label.className = "queue-label";
+            return supportNode("div",null,label,value);
+          }),open);
+          item.className = "ticket-row";
+          list.append(item);
+          if (row.id === restoreId) restoreControl = open;
         }
-        content.replaceChildren(form,data.items.length ? list : supportNode("p","No hay tickets en esta vista."));
-        if (scope.tenant) content.append(supportButton("Ver todos los negocios",() => renderSupport()));
-        if (offset) content.append(supportButton("Anteriores",() => renderSupport(scope,offset-30)));
-        if (data.hasMore) content.append(supportButton("Siguientes",() => renderSupport(scope,offset+30)));
+        const empty = supportNode("p","No hay tickets en esta vista.");
+        empty.className = "queue-empty";
+        queuePane.replaceChildren(filterToggle,form,...(data.items.length ? [header,list] : [empty]),controls);
+        if (scope.tenant) controls.append(supportButton("Ver todos los negocios",() => renderSupport()));
+        if (offset) controls.append(supportButton("Anteriores",() => renderSupport(scope,offset-30)));
+        if (data.hasMore) controls.append(supportButton("Siguientes",() => renderSupport(scope,offset+30)));
+        if (restoreId) {
+          (restoreControl || (filterToggle.offsetWidth ? filterToggle : business.field)).focus({preventScroll:true});
+          window.scrollTo(0,restoreScroll);
+        }
         say("");
       });
+      if (current() && !queuePane.childElementCount) {
+        queuePane.append(supportButton("Reintentar",() => renderSupport(scope,offset)));
+      }
     }
 
-    function render() {
+    function chip(key) {
+      const label = supportNode("span",supportLabels[key] || key);
+      label.className = "case-chip " + key;
+      return label;
+    }
+
+    function render(scope) {
       $("simulation-badge").hidden = ["salud", "management", "equipo"].includes(state.activeId);
       $("panel").classList.toggle("management-panel", ["management", "salud"].includes(state.activeId));
+      $("panel").classList.toggle("support-panel",state.activeId === "salud");
+      $("panel").classList.toggle("merchant-panel",state.activeId === "management");
       if (state.activeId === "equipo") renderTeam();
-      else if (state.activeId === "salud") renderSupport();
+      else if (state.activeId === "salud") renderSupport(scope);
       else if (state.activeId === "management") renderManagement();
       else renderSection();
     }
