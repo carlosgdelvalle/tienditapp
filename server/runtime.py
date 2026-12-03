@@ -10,7 +10,7 @@ points at the demo):
     uvicorn server.runtime:create_production_app --factory --host 0.0.0.0 --port PORT
 
 Migrations are a separate setup/release step (the migrator principal), not a
-runtime concern: apply migrations/001_schema.sql through 024_management_lifecycle.sql,
+runtime concern: apply migrations/001_schema.sql through 025_task_completion.sql,
 in numeric order, before starting the app (CI does this with psql). The app
 itself verifies the migrated schema and service role and then fails closed.
 
@@ -428,6 +428,10 @@ def create_production_app(
             "SELECT to_regprocedure('owner_auth.change_tenant_status(uuid,text,uuid,text,text,text)')"
         ).fetchone()[0]:
             raise RuntimeError("apply 024_management_lifecycle.sql before enabling Management")
+        if not verify_conn.execute(
+            "SELECT to_regprocedure('public.lock_task_employee(uuid,uuid)')"
+        ).fetchone()[0]:
+            raise RuntimeError("apply 025_task_completion.sql before enabling employee task completion")
         if private_enrollment and not all(verify_conn.execute(
             """SELECT to_regclass('owner_auth.private_enrollments'),
                       to_regclass('owner_auth.employee_enrollments')"""

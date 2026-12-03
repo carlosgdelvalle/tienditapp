@@ -19,6 +19,15 @@ internal data class EmployeeAccess(
     val syncOnly: Boolean = false,
 )
 
+internal data class EmployeeTask(val id: String, val title: String, val dueDate: String?, val status: String) {
+    constructor(row: JSONObject) : this(
+        row.getString("id"),
+        row.getString("title"),
+        row.optString("dueDate").takeUnless { row.isNull("dueDate") },
+        row.optString("status", "open"),
+    )
+}
+
 internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
     private val base = baseUrl.trimEnd('/')
     private val client = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS)
@@ -31,6 +40,12 @@ internal class EmployeeApi(baseUrl: String, private val auth: OwnerAuth) {
 
     suspend fun accept(token: String, name: String): JSONObject =
         request(invitePath(token) + "/accept", JSONObject().put("name", name))
+
+    suspend fun tasks(tenantId: String): List<EmployeeTask> =
+        request("/api/employee/$tenantId/tasks?include_completed=true").getJSONArray("items").objects().map(::EmployeeTask)
+
+    suspend fun completeTask(tenantId: String, taskId: String): EmployeeTask =
+        EmployeeTask(request("/api/employee/$tenantId/tasks/$taskId/complete", JSONObject()))
 
     suspend fun memberships(): List<EmployeeAccess> = request("/api/me/memberships?include_inactive=true").also { response ->
         response.optString("actorId").takeIf { it.isNotBlank() }?.let { auth.rememberInventoryActor(base, it) }

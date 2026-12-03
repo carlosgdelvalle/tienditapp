@@ -638,14 +638,44 @@ class TaskInput(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     employeeId: UUID | None = None
     active: bool = True
+    dueDate: date | None = None
+
+
+TASK_FIELDS = """d.id,d.title,d.active,d.assigned_employee_id AS "employeeId",
+    d.due_date AS "dueDate",d.completed_at AS "completedAt",d.completed_by AS "completedBy",
+    CASE WHEN NOT d.active THEN 'archived'
+         WHEN d.completed_at IS NOT NULL THEN 'completed'
+         WHEN d.due_date < (now() AT TIME ZONE t.timezone)::date THEN 'overdue'
+         ELSE 'open' END AS status"""
 
 
 @router.get("/tasks")
-def owner_tasks(request: Request, owner: SessionContext = Depends(require_owner)):
+def owner_tasks(request: Request, owner: SessionContext = Depends(require_owner),
+                view: Literal["all", "open", "overdue", "completed", "archived"] = "all",
+                limit: int = Query(default=200, ge=1, le=200),
+                offset: int = Query(default=0, ge=0, le=PG_INT_MAX)):
     with _transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
-        cur.execute("""SELECT id,title,active,assigned_employee_id AS "employeeId"
-                       FROM day_tasks ORDER BY active DESC, created_at DESC LIMIT 200""")
-        return {"items": cur.fetchall()}
+        cur.execute(f"""WITH tasks AS (
+            SELECT {TASK_FIELDS} FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id
+        )
+        SELECT status,count(*) AS total FROM tasks GROUP BY status""")
+        counts = dict.fromkeys(("open", "overdue", "completed", "archived"), 0)
+        counts.update({row["status"]: row["total"] for row in cur.fetchall()})
+        cur.execute(f"""WITH tasks AS (
+            SELECT {TASK_FIELDS},d.created_at FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id
+        ), members AS (
+            SELECT user_id,name FROM public.list_tenant_members(%s)
+        )
+        SELECT tasks.*,assigned.name AS "employeeName",completed.name AS "completedByName"
+        FROM tasks LEFT JOIN members assigned ON assigned.user_id=tasks."employeeId"
+                   LEFT JOIN members completed ON completed.user_id=tasks."completedBy"
+        WHERE %s='all' OR tasks.status=%s
+        ORDER BY CASE tasks.status WHEN 'overdue' THEN 0 WHEN 'open' THEN 1 WHEN 'completed' THEN 2 ELSE 3 END,
+                 CASE WHEN tasks.status IN ('open','overdue') THEN "dueDate" END NULLS LAST,
+                 "completedAt" DESC NULLS LAST, created_at DESC, id
+        LIMIT %s OFFSET %s""", (owner.tenant_id, view, view, limit+1, offset))
+        rows = cur.fetchall()
+        return {"items": rows[:limit], "counts": counts, "hasMore": len(rows) > limit}
 
 
 def save_task(request, owner, task_id, body, *, create=False):
@@ -653,7 +683,23 @@ def save_task(request, owner, task_id, body, *, create=False):
     if not title:
         raise HTTPException(422, "Escribe el título de la tarea.")
     with _transaction(request, owner.tenant_id, owner.user_id) as cur:
-        if body.employeeId is not None:
+        cur.execute("SELECT public.lock_till_actor(%s,%s,true) AS allowed", (owner.tenant_id, owner.user_id))
+        if not cur.fetchone()["allowed"]:
+            raise HTTPException(403, "No puedes administrar las tareas de este negocio.")
+        due = body.dueDate
+        current = None
+        if not create:
+            cur.execute("SELECT * FROM day_tasks WHERE id=%s FOR UPDATE", (task_id,))
+            current = cur.fetchone()
+            if current is None:
+                raise HTTPException(404, "Tarea no encontrada.")
+            if "dueDate" not in body.model_fields_set:
+                due = current["due_date"]
+            if current["completed_at"] is not None and (
+                title, body.employeeId, due
+            ) != (current["title"], current["assigned_employee_id"], current["due_date"]):
+                raise HTTPException(409, "Una tarea completada conserva el título, la asignación y su fecha límite.")
+        if body.employeeId is not None and (current is None or current["assigned_employee_id"] != body.employeeId):
             cur.execute(
                 """SELECT 1 FROM public.list_tenant_members(%s)
                    WHERE user_id=%s AND role='employee' AND active""", (owner.tenant_id, body.employeeId),
@@ -662,16 +708,17 @@ def save_task(request, owner, task_id, body, *, create=False):
                 raise HTTPException(422, "Elige un empleado activo de la tienda.")
         if create:
             cur.execute(
-                """INSERT INTO day_tasks (id,tenant_id,key,title,assigned_employee_id,active)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
-                (task_id, owner.tenant_id, str(task_id), title, body.employeeId, body.active),
+                """INSERT INTO day_tasks (id,tenant_id,key,title,assigned_employee_id,active,due_date)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING""",
+                (task_id, owner.tenant_id, str(task_id), title, body.employeeId, body.active, due),
             )
         else:
             cur.execute(
-                "UPDATE day_tasks SET title=%s, assigned_employee_id=%s, active=%s WHERE id=%s",
-                (title, body.employeeId, body.active, task_id),
+                "UPDATE day_tasks SET title=%s, assigned_employee_id=%s, active=%s, due_date=%s WHERE id=%s",
+                (title, body.employeeId, body.active, due, task_id),
             )
-        cur.execute('SELECT id,title,assigned_employee_id AS "employeeId",active FROM day_tasks WHERE id=%s', (task_id,))
+        cur.execute(f"SELECT {TASK_FIELDS} FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id WHERE d.id=%s",
+                    (task_id,))
         row = cur.fetchone()
         if row is None:
             raise HTTPException(404, "Tarea no encontrada.")

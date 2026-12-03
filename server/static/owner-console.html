@@ -138,6 +138,7 @@
   .empty-space:not(:empty) { margin-block: .65rem; }
   .stack { display: grid; gap: 1rem; }
   .row { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; }
+  .task-filters [aria-current="page"] { font-weight: 750; text-decoration-thickness: .15em; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .7rem; margin-bottom: .85rem; }
   .metrics div { padding: .75rem; background: #f8fafb; border: 1px solid var(--line); border-radius: .5rem; }
   .metrics dt { color: var(--soft); font-size: .75rem; font-weight: 650; }
@@ -556,7 +557,7 @@
         <p id="team-status" class="status" role="status"></p>
         <ul id="team-items" class="records" aria-label="Personas vinculadas"></ul>
         <h3>Invitar al equipo</h3>
-        <p class="muted">Marca las tareas que podrá hacer esta persona. Podrás cambiar sus permisos después.</p>
+        <p class="muted">Elige los permisos de la persona. Podrás cambiarlos después.</p>
         <form id="team-invite-form">
           <label id="team-invite-phone-label">Número de celular (+52)
             <input id="team-invite-phone" type="tel" inputmode="tel" required maxlength="18" autocomplete="off">
@@ -568,7 +569,8 @@
           <button id="create-team-invite">Crear invitación</button>
         </form>
         <p id="team-invite-status" class="status" role="status"></p>
-        <ul id="team-invite-list" class="records" aria-label="Invitaciones privadas"></ul>
+        <ul id="team-invite-list" class="records" aria-label="Invitaciones y reemplazos"></ul>
+        <p id="team-invite-empty" class="muted" hidden>No hay invitaciones ni reemplazos.</p>
         <div id="team-invite-result" class="stack" hidden>
           <label>Enlace de invitación <input id="team-invite-url" readonly></label>
           <div class="row"><button id="copy-team-invite" type="button" class="secondary">Copiar enlace</button></div>
@@ -577,6 +579,7 @@
       </section>
       <section id="team-editor" aria-labelledby="team-member" hidden>
         <h2 id="team-member"></h2>
+        <p id="team-device-status" class="muted"></p>
         <form id="team-form">
           <label class="choice"><input id="team-sell" type="checkbox"> Puede cobrar</label>
           <label class="choice"><input id="team-fiado" type="checkbox"> Puede fiar</label>
@@ -597,8 +600,8 @@
       <p id="compras-status" role="status" class="status"></p>
       <div id="compras-body" class="stack"></div>
     </section>
-    <section id="view-tareas" class="stack" hidden>
-      <h2>Tareas</h2>
+    <section id="view-tareas" class="stack" hidden aria-labelledby="tasks-title">
+      <h2 id="tasks-title">Tareas</h2>
       <p id="tareas-status" role="status" class="status"></p>
       <div id="tareas-body" class="stack"></div>
     </section>
@@ -614,8 +617,8 @@
     </section>
   </div>
 </main>
-<script src="/console/operations.js?v=6"></script>
-<script src="/console/modules.js?v=6"></script>
+<script src="/console/operations.js?v=7"></script>
+<script src="/console/modules.js?v=7"></script>
 <script>
 (() => {
   'use strict';

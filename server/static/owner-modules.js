@@ -373,26 +373,76 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
     panel.querySelector('[data-selected-receipt]')?.focus();
   }
 
-  async function loadTasks(valid) {
-    const [tasks, team] = await Promise.all([api(taskPath), api('/api/tenant/members')]);
+  const taskViews = {overdue: 'Vencidas', open: 'Pendientes', completed: 'Completadas', archived: 'Archivadas'};
+  const taskPageSize = 30;
+
+  function taskLink(view, offset = 0) {
+    return '#/tareas?estado=' + view + (offset ? '&desde=' + offset : '');
+  }
+
+  async function loadTasks(valid, view = 'open', offset = 0) {
+    const [tasks, team] = await Promise.all([
+      api(taskPath + '?view=' + view + '&limit=' + taskPageSize + '&offset=' + offset), api('/api/tenant/members'),
+    ]);
     if (!valid()) return;
     const employees = team.items.filter(item => item.role === 'employee' && item.active);
     const choices = [['', 'Sin asignar'], ...employees.map(item => [item.userId, item.name || item.email])];
     const panel = $('tareas-body');
-    panel.replaceChildren(element('h3', 'Nueva tarea'));
     function taskForm(task) {
       const title = input('Tarea', {required: true, maxLength: 120, value: task?.title || ''});
-      const assigned = select('Asignar a', choices, task?.employeeId || '');
-      const active = input('Activa', {type: 'checkbox', checked: task?.active ?? true});
+      const options = task?.employeeId && !choices.some(([id]) => id === task.employeeId)
+        ? [...choices, [task.employeeId, (task.employeeName || 'Empleado') + ' (acceso inactivo)']] : choices;
+      const assigned = select('Asignar a', options, task?.employeeId || '');
+      const due = input('Fecha límite (opcional)', {type: 'date', value: task?.dueDate || ''});
       return form(task ? 'Guardar tarea' : 'Crear tarea', operation('tareas', async check => {
-        await write(task ? taskPath + '/' + task.id : taskPath, {
-          title: title.field.value, employeeId: assigned.field.value || null, active: active.field.checked,
+        const saved = await write(task ? taskPath + '/' + task.id : taskPath, {
+          title: title.field.value, employeeId: assigned.field.value || null,
+          active: task?.active ?? true, dueDate: due.field.value || null,
         }, task ? 'PATCH' : 'POST');
-        if (check()) await loadTasks(check);
-      }), [title.label, assigned.label, active.label]);
+        if (!check() || !valid()) return;
+        if (!task && saved.status && saved.status !== view) {
+          location.hash = taskLink(saved.status);
+          return;
+        }
+        await loadTasks(check, view, offset);
+        if (check()) status('tareas-status', task ? 'Tarea actualizada.' : 'Tarea creada.');
+      }), [title.label, assigned.label, due.label]);
     }
-    panel.append(taskForm(null), element('h3', 'Tareas del negocio'));
-    for (const task of tasks.items) panel.append(element('fieldset', null, [element('legend', task.title), taskForm(task)]));
+    const filters = element('nav');
+    filters.className = 'row task-filters';
+    filters.setAttribute('aria-label', 'Estado de las tareas');
+    for (const [key,label] of Object.entries(taskViews)) {
+      const anchor = link(label + ' (' + (tasks.counts?.[key] || 0) + ')', taskLink(key));
+      if (view === key) anchor.setAttribute('aria-current', 'page');
+      filters.append(anchor);
+    }
+    const list = element('ul');
+    list.className = 'records';
+    for (const task of tasks.items) {
+      const row = element('li', null, [element('strong', task.title)]);
+      const deadline = task.dueDate ? task.dueDate.split('-').reverse().join('/') : null;
+      row.append(element('p', [
+        task.employeeName || 'Sin asignar', deadline ? 'Fecha límite ' + deadline : 'Sin fecha límite',
+        task.completedAt ? 'Completada por ' + (task.completedByName || 'el empleado asignado')
+          + ' · ' + formatTimestamp(task.completedAt) : null,
+      ].filter(Boolean).join(' · ')));
+      if (!task.completedAt) {
+        row.append(element('details', null, [element('summary', 'Editar tarea'), taskForm(task)]));
+      }
+      row.append(button(task.active ? 'Archivar tarea' : 'Restaurar tarea', operation('tareas', async check => {
+        await write(taskPath + '/' + task.id, {
+          title: task.title, employeeId: task.employeeId, dueDate: task.dueDate, active: !task.active,
+        }, 'PATCH');
+        if (check() && valid()) await loadTasks(check, view, offset);
+      })));
+      list.append(row);
+    }
+    panel.replaceChildren(filters, element('h3', taskViews[view]),
+      tasks.items.length ? list : element('p', 'No hay tareas en este estado.'));
+    if (offset) panel.append(link('Tareas anteriores', taskLink(view, Math.max(0, offset - taskPageSize))));
+    if (tasks.hasMore) panel.append(link('Más tareas', taskLink(view, offset + taskPageSize)));
+    panel.append(element('details', null, [element('summary', 'Nueva tarea'), taskForm(null)]),
+      button('Actualizar tareas', operation('tareas', check => loadTasks(check, view, offset))));
     status('tareas-status', '');
   }
 
@@ -611,6 +661,11 @@ window.ownerModules = ({api, status, requestError, money, quantity, scaledInput,
         } else if (section === 'compras' && ['por_aprobar', 'pendientes', 'sin_avance'].includes(search.get('filtro'))) {
           const offset = Number(search.get('desde'));
           await loadPurchaseQueue(valid, search.get('filtro'), Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
+        } else if (section === 'tareas') {
+          const view = search.get('estado');
+          const offset = Number(search.get('desde'));
+          await loadTasks(valid, Object.hasOwn(taskViews, view) ? view : 'open',
+            Number.isSafeInteger(offset) && offset > 0 ? offset : 0);
         } else if (section === 'soporte' && search.has('folio')) {
           const folio = search.get('folio');
           if (!uuidPattern.test(folio)) throw unavailable();

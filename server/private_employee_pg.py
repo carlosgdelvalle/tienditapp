@@ -25,8 +25,10 @@ TOKEN_PATTERN = r"^private_[A-Za-z0-9_-]{43}$"
 
 
 @contextmanager
-def transaction(request: Request, tenant: str, actor: str = ""):
+def transaction(request: Request, tenant: str, actor: str = "", *, snapshot: bool = False):
     with request.app.state.pool.connection() as conn:
+        if snapshot:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         set_tenant_context(conn, tenant_id=tenant, user_id=actor)
         with conn.cursor(row_factory=dict_row) as cur:
             yield cur
@@ -131,17 +133,35 @@ def replace_device(cur, invitation, device_id, pem):
 
 
 @router.get("/invitations", dependencies=[Depends(enabled)])
-def list_invitations(request: Request, owner: SessionContext = Depends(require_owner)):
-    with transaction(request, owner.tenant_id, owner.user_id) as cur:
+def list_invitations(request: Request, response: Response, owner: SessionContext = Depends(require_owner),
+                     include_devices: bool = False):
+    response.headers["Cache-Control"] = "no-store"
+    with transaction(request, owner.tenant_id, owner.user_id, snapshot=True) as cur:
         cur.execute(
-            """SELECT id, name, expires_at AS "expiresAt", CASE
+            """SELECT id, name, expires_at AS "expiresAt", accepted_at AS "acceptedAt",
+                    revoked_at AS "revokedAt", replacement_user_id IS NOT NULL AS replacement, CASE
                     WHEN accepted_at IS NOT NULL THEN 'accepted'
                     WHEN revoked_at IS NOT NULL THEN 'revoked'
                     WHEN expires_at <= now() THEN 'expired'
                     ELSE 'pending' END AS status
                FROM owner_auth.employee_enrollments ORDER BY created_at DESC, id DESC LIMIT 50"""
         )
-        return {"items": cur.fetchall()}
+        result = {"items": cur.fetchall()}
+        if include_devices:
+            cur.execute("""SELECT m.user_id AS "userId",
+                    CASE WHEN d.device_id IS NULL THEN 'unlinked' ELSE 'linked' END AS status,
+                    d.created_at AS "linkedAt",
+                    c.device_id IS NOT NULL AND owner_auth.replaceable_employee(%s,m.user_id) AS "canReplace",
+                    (SELECT max(i.expires_at) FROM owner_auth.employee_enrollments i
+                     WHERE i.replacement_user_id=m.user_id AND i.accepted_at IS NULL
+                       AND i.revoked_at IS NULL AND i.expires_at>now()
+                       AND i.replaces_device_id=c.device_id) AS "replacementExpiresAt"
+                FROM public.list_tenant_members(%s) m
+                LEFT JOIN owner_auth.credentials c ON c.user_id=m.user_id
+                LEFT JOIN LATERAL public.get_device(m.user_id,c.device_id::text) d ON true
+                WHERE m.role='employee'""", (owner.tenant_id, owner.tenant_id))
+            result["devices"] = cur.fetchall()
+        return result
 
 
 @router.delete("/invitations/{invite_id}", dependencies=[Depends(enabled)])

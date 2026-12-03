@@ -184,6 +184,7 @@ def _apply_migrations(dsn: str) -> None:
                 "022_fiado_credit_controls.sql",
                 "023_purchase_suppliers_invoices.sql",
                 "024_management_lifecycle.sql",
+                "025_task_completion.sql",
             ):
                 cur.execute((REPO_ROOT / "migrations" / name).read_text(encoding="utf-8"))
     finally:
@@ -2311,3 +2312,172 @@ def test_management_lifecycle_keeps_pending_codi_and_prior_offline_sales(migrate
         assert conn.execute("SELECT count(*),sum(amount_cents) FROM till_movements WHERE sale_id=%s",
                             (late_id,)).fetchone() == (1, 8000)
         assert conn.execute("SELECT count(*) FROM till_movements WHERE sale_id=%s", (folio,)).fetchone() == (0,)
+
+
+def test_employee_task_completion_and_team_status_stay_within_two_businesses(migrated_dsn, pg_cluster, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from datetime import timedelta
+
+    import psycopg
+
+    from server.identity import sha256_hex
+
+    fixtures = []
+    with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+        day = conn.execute("SELECT (now() AT TIME ZONE 'Pacific/Honolulu')::date").fetchone()[0]
+        for name in ("Tareas Norte SIMULADO", "Tareas Sur SIMULADO"):
+            tenant, _, owner = conn.execute(
+                "SELECT * FROM signup_tenant('phone',%s,'',%s,%s,%s,%s,'Pacific/Honolulu')",
+                (str(uuid.uuid4()), name, uuid.uuid4().hex, name, name),
+            ).fetchone()
+            code = secrets.token_urlsafe(32)
+            conn.execute("""INSERT INTO owner_auth.private_enrollments(code_hash,user_id,expires_at)
+                            VALUES (%s,%s,now()+interval '10 minutes')""", (sha256_hex(code), owner))
+            fixtures.append((str(tenant), code))
+        conn.execute("INSERT INTO day_tasks(tenant_id,key,title) VALUES (%s,'legacy-task','Tarea anterior')",
+                     (fixtures[0][0],))
+
+    app = create_production_app(env={**_prod_env(migrated_dsn), "ABARPAY_OWNER_SMS_PROVIDER": "private",
+                                     "ABARPAY_PLATFORM_DB": str(tmp_path / "platform.db")})
+    invites = "/api/employee-enrollment/invitations"
+    devices_path = invites + "?include_devices=true"
+    tasks = "/api/owner/tasks"
+
+    def enroll(client, role, code):
+        key, public = _make_device_key()
+        device = str(uuid.uuid4())
+        endpoint = "/api/auth/owner/private/redeem" if role == "owner" else "/api/employee-enrollment/redeem"
+        response = client.post(endpoint, json={
+            "deviceId": device, "publicKey": public, "enrollmentCode": code,
+            "signature": sign_device(key, f"abarpay-{role}-private:{device}:{sha256_hex(code)}"),
+        })
+        assert response.status_code == 200, response.text
+        return key, device, {"Authorization": "Bearer " + response.json()["accessToken"]}
+
+    def browser_sign_in(client, tenant, code):
+        key, device, auth = enroll(client, "owner", code)
+        qr = parse_qr(client.post("/api/auth/challenge", json={"intent": "browser_login"}).json()["qr"])
+        path = "/api/auth/challenge/" + qr["id"]
+        message = NL.join([qr["id"], qr["nonce"], str(qr["exp"]), qr["intent"], tenant])
+        approved = client.post(path + "/approve", headers=auth, json={
+            "deviceId": device, "deviceSignature": sign_device(key, message), "code": qr["code"], "tenantId": tenant,
+        })
+        assert approved.status_code == 200, approved.text
+        return {"X-CSRF-Token": client.post(path + "/exchange").json()["csrfToken"]}
+
+    with ExitStack() as stack:
+        def client():
+            return stack.enter_context(TestClient(app, base_url="https://testserver"))
+
+        a, b, phone = client(), client(), client()
+        (north, north_code), (south, south_code) = fixtures
+        north_authority = browser_sign_in(a, north, north_code)
+        south_authority = browser_sign_in(b, south, south_code)
+        assert phone.get(devices_path).status_code == 401
+
+        invite_a = a.post(invites, headers=north_authority, json={"name": "Nora"}).json()
+        invite_b = b.post(invites, headers=south_authority, json={"name": "Sofía"}).json()
+        north_before = a.get(devices_path).json()
+        assert north_before["devices"] == []
+        assert [(i["id"], i["status"], i["replacement"]) for i in north_before["items"]] == [
+            (invite_a["id"], "pending", False),
+        ]
+
+        _, _, auth_a = enroll(phone, "employee", invite_a["token"])
+        _, _, auth_b = enroll(phone, "employee", invite_b["token"])
+        nuser = phone.get("/api/me/memberships", headers=auth_a).json()["actorId"]
+        suser = phone.get("/api/me/memberships", headers=auth_b).json()["actorId"]
+        linked_a = a.get(devices_path).json()
+        assert linked_a["items"][0]["status"] == "accepted" and linked_a["items"][0]["acceptedAt"]
+        assert "token" not in linked_a["items"][0]
+        assert linked_a["devices"] == [{"userId": nuser, "status": "linked",
+            "linkedAt": linked_a["devices"][0]["linkedAt"], "canReplace": True, "replacementExpiresAt": None}]
+        assert linked_a["devices"][0]["linkedAt"]
+        assert [row["userId"] for row in b.get(devices_path).json()["devices"]] == [suser]
+
+        def create(owner, csrf, title, person, due, active=True, expected=200):
+            response = owner.post(tasks, headers={**csrf, "Idempotency-Key": str(uuid.uuid4())},
+                                  json={"title": title, "employeeId": person, "dueDate": due, "active": active})
+            assert response.status_code == expected, response.text
+            return response.json()
+
+        yesterday = (day - timedelta(days=1)).isoformat()
+        due_task = create(a, north_authority, "Revisar compras", nuser, yesterday)
+        today_task = create(a, north_authority, "Limpiar aparador", nuser, day.isoformat())
+        archived = create(a, north_authority, "Tarea archivada", nuser, yesterday, active=False)
+        south_task = create(b, south_authority, "Contar cajas", suser, yesterday)
+        create(a, north_authority, "Ajena", suser, yesterday, expected=422)
+        assert (due_task["status"], today_task["status"], archived["status"]) == ("overdue", "open", "archived")
+        legacy = a.get(tasks + "?view=open").json()
+        assert legacy["counts"] == {"overdue": 1, "open": 2, "completed": 0, "archived": 1}
+        assert [row["dueDate"] for row in legacy["items"]] == [day.isoformat(), None]
+        first_page = a.get(tasks + "?view=open&limit=1").json()
+        assert first_page["hasMore"] and first_page["counts"] == legacy["counts"]
+        assert first_page["items"][0]["id"] == today_task["id"]
+
+        staff_tasks = f"/api/employee/{north}/tasks"
+        completion = staff_tasks + "/" + due_task["id"] + "/complete"
+        assert [r["id"] for r in phone.get(staff_tasks, headers=auth_a).json()["items"]] == [
+            due_task["id"], today_task["id"],
+        ]
+        assert phone.post(completion, headers=auth_b).status_code == 403
+        assert phone.post(staff_tasks + "/" + south_task["id"] + "/complete", headers=auth_a).status_code == 404
+        assert phone.post(staff_tasks + "/" + archived["id"] + "/complete", headers=auth_a).status_code == 404
+        assert phone.get(tasks, headers=auth_a).status_code in (401, 403)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            responses = list(workers.map(lambda _: phone.post(completion, headers=auth_a), range(2)))
+        assert [res.status_code for res in responses] == [200, 200]
+        completed = responses[0].json()
+        assert responses[1].json() == completed
+        assert completed["completedAt"] and completed["completedBy"] == nuser
+        assert [r["id"] for r in phone.get(staff_tasks, headers=auth_a).json()["items"]] == [today_task["id"]]
+        recent = phone.get(staff_tasks, params={"include_completed": True}, headers=auth_a).json()["items"]
+        assert [r["id"] for r in recent] == [today_task["id"], due_task["id"]]
+        summary = a.get(tasks + "?view=completed").json()
+        assert summary["items"][0]["completedByName"] == "Nora"
+        assert summary["counts"] == {"overdue": 0, "open": 2, "completed": 1, "archived": 1}
+        assert b.get(tasks + "?view=completed").json()["items"] == []
+        assert a.patch(tasks + "/" + due_task["id"], headers=north_authority, json={
+            "title": "Otro título", "employeeId": nuser, "dueDate": yesterday,
+        }).status_code == 409
+        assert a.patch(tasks + "/" + today_task["id"], headers=north_authority, json={
+            "title": today_task["title"], "employeeId": nuser,
+        }).json()["dueDate"] == day.isoformat()
+
+        replacement_path = invites + "/replacement/" + nuser
+        assert b.post(replacement_path, headers=south_authority).status_code == 404
+        replacement = a.post(replacement_path, headers=north_authority).json()
+        switching = a.get(devices_path).json()
+        assert switching["items"][0]["replacement"] and switching["items"][0]["status"] == "pending"
+        assert switching["devices"][0]["replacementExpiresAt"]
+        assert switching["devices"][0]["linkedAt"] == linked_a["devices"][0]["linkedAt"]
+        _, _, new_auth = enroll(phone, "employee", replacement["token"])
+        after = a.get(devices_path).json()
+        assert after["items"][0]["status"] == "accepted"
+        assert after["devices"][0]["replacementExpiresAt"] is None
+        assert after["devices"][0]["linkedAt"] != linked_a["devices"][0]["linkedAt"]
+        assert phone.get(staff_tasks, headers=auth_a).status_code == 401
+        assert phone.post(completion, headers=new_auth).json() == completed
+
+        colleague = a.post(invites, headers=north_authority, json={"name": "Otro empleado"}).json()
+        _, _, colleague_auth = enroll(phone, "employee", colleague["token"])
+        assert phone.get(staff_tasks, headers=colleague_auth).json()["items"] == []
+        assert phone.post(staff_tasks + "/" + today_task["id"] + "/complete",
+                          headers=colleague_auth).status_code == 404
+
+        expired_invite = b.post(invites, headers=south_authority, json={"name": "Invitación vencida"}).json()
+        revoked_invite = b.post(invites, headers=south_authority, json={"name": "Invitación revocada"}).json()
+        with psycopg.connect(pg_cluster["superuser_dsn"]) as conn:
+            conn.execute("UPDATE owner_auth.employee_enrollments SET expires_at=now() WHERE id=%s",
+                         (expired_invite["id"],))
+        assert b.delete(invites + "/" + revoked_invite["id"], headers=south_authority).status_code == 200
+        assert {i["id"]: i["status"] for i in b.get(devices_path).json()["items"]} == {
+            expired_invite["id"]: "expired", revoked_invite["id"]: "revoked", invite_b["id"]: "accepted",
+        }
+
+        disabled = a.patch("/api/tenant/members/" + nuser, headers=north_authority, json={"active": False})
+        assert disabled.status_code == 200, disabled.text
+        assert phone.post(staff_tasks + "/" + today_task["id"] + "/complete", headers=new_auth).status_code in (401, 403)
+        assert {d["userId"]: d["canReplace"] for d in a.get(devices_path).json()["devices"]}[nuser] is False

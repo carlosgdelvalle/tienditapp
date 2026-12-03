@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from .auth_routes import IdentityContext, require_identity
 from .owner_operations_pg import (
     _transaction,
+    TASK_FIELDS,
     FiadoCharge,
     FiadoEntryCreate,
     StockAdjust,
@@ -143,16 +144,46 @@ def mobile_fiado_override_request(
     return request_fiado_override(request, actor.tenant_id, actor.user_id, customer_id, body, key)
 
 
-@router.get("/{tenant_id}/tasks")
-def employee_tasks(tenant_id: UUID, request: Request, ctx: IdentityContext = Depends(require_identity)):
+def _employee_task_actor(tenant_id: UUID, request: Request,
+                         ctx: IdentityContext = Depends(require_identity)) -> EmployeeContext:
     if not isinstance(ctx.token, MobileIdentity):
         raise HTTPException(403, "Entra desde tu celular vinculado.")
-    service: IdentityService = request.app.state.identity_service
+    service = request.app.state.identity_service
     if service.select_tenant(ctx.user.id, str(tenant_id)).role != "employee":
         raise HTTPException(403, "Abre las tareas de tu turno.")
-    with _transaction(request, str(tenant_id), ctx.user.id, snapshot=True) as cur:
-        cur.execute("""SELECT d.id,d.title FROM day_tasks d JOIN memberships m
-                       ON (d.tenant_id,d.assigned_employee_id)=(m.tenant_id,m.user_id)
-                       WHERE d.assigned_employee_id=%s AND d.active AND m.active
-                       ORDER BY d.created_at DESC LIMIT 100""", (ctx.user.id,))
+    return EmployeeContext(str(tenant_id), ctx.user.id)
+
+
+@router.get("/{tenant_id}/tasks")
+def employee_tasks(request: Request, actor: EmployeeContext = Depends(_employee_task_actor),
+                   include_completed: bool = False):
+    with _transaction(request, actor.tenant_id, actor.user_id, snapshot=True) as cur:
+        cur.execute(f"""WITH assigned AS (
+            SELECT {TASK_FIELDS},d.created_at FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id
+            JOIN memberships m ON (d.tenant_id,d.assigned_employee_id)=(m.tenant_id,m.user_id)
+            WHERE d.assigned_employee_id=%s AND d.active AND m.active AND t.status='active'
+        )
+        (SELECT * FROM assigned WHERE "completedAt" IS NULL
+         ORDER BY "dueDate" NULLS LAST,created_at DESC,id LIMIT 100)
+        UNION ALL
+        (SELECT * FROM assigned WHERE %s AND "completedAt" IS NOT NULL ORDER BY "completedAt" DESC,id LIMIT 10)
+        ORDER BY "completedAt" DESC NULLS FIRST,"dueDate" NULLS LAST,created_at DESC,id""",
+                    (actor.user_id, include_completed))
         return {"items": cur.fetchall()}
+
+
+@router.post("/{tenant_id}/tasks/{task_id}/complete")
+def complete_employee_task(task_id: UUID, request: Request, actor: EmployeeContext = Depends(_employee_task_actor)):
+    with _transaction(request, actor.tenant_id, actor.user_id) as cur:
+        cur.execute("SELECT public.lock_task_employee(%s,%s) AS allowed", (actor.tenant_id, actor.user_id))
+        if not cur.fetchone()["allowed"]:
+            raise HTTPException(403, "Tu acceso a las tareas cambió.")
+        cur.execute("""UPDATE day_tasks SET completed_at=clock_timestamp(),completed_by=%s
+                       WHERE id=%s AND assigned_employee_id=%s AND active AND completed_at IS NULL""",
+                    (actor.user_id, task_id, actor.user_id))
+        cur.execute(f"""SELECT {TASK_FIELDS} FROM day_tasks d JOIN tenants t ON t.id=d.tenant_id
+                        WHERE d.id=%s AND d.completed_by=%s""", (task_id, actor.user_id))
+        task = cur.fetchone()
+        if task is None:
+            raise HTTPException(404, "La tarea ya no está disponible para ti.")
+        return task

@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -120,21 +121,6 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
             matching.first().copy(canSell = matching.any { it.canSell }, canInventory = matching.any { it.canInventory })
         }
     val access = availableStores.find { it.tenantId == selectedId } ?: availableStores.singleOrNull()
-    val taskTenant = access?.tenantId
-    var tasks by remember(taskTenant, connected) { mutableStateOf<List<String>>(emptyList()) }
-    LaunchedEffect(api, taskTenant, accessRevision, connected) {
-        tasks = emptyList()
-        if (connected && taskTenant != null) {
-            try {
-                tasks = api.request("/api/employee/$taskTenant/tasks")
-                    .getJSONArray("items").objects().map { it.getString("title") }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                tasks = emptyList()
-            }
-        }
-    }
     val closeOperation: () -> Unit = { operation = ""; refresh() }
     if (access != null) {
         if (operation == "cash" && (access.canSell || access.syncOnly)) {
@@ -171,12 +157,8 @@ internal fun EmployeeWorkspace(auth: OwnerAuth, baseUrl: String) {
                 modifier = Modifier.fillMaxWidth().testTag("employee-inventory")) { Text("Inventario") }
             if (access.canFiado && auth.inventoryActor(baseUrl) != null) Button(onClick = { operation = "fiado" }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().testTag("employee-fiado")) { Text("Fiado") }
-            if (tasks.isNotEmpty()) {
-                Text("Tareas de hoy", style = MaterialTheme.typography.titleMedium)
-                tasks.forEach { Text(it) }
-            }
-            if (!access.canSell && !access.canInventory && !access.canFiado && !access.syncOnly) {
-                Text("Tu acceso está activo. Pide al dueño que te asigne una tarea.")
+            if (connected && !access.syncOnly) {
+                key(access.tenantId) { EmployeeTasks(api, access.tenantId, accessRevision) }
             }
         }
         if (!connected) {

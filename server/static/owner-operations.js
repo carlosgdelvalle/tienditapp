@@ -11,6 +11,9 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   let fiadoOffset = 0;
   let fiadoFilters = new URLSearchParams();
   let teamMember;
+  let teamItems = [];
+  let teamDevices = new Map();
+  let inviteRevision = 0;
   let adjustmentTrigger;
   let teamTrigger;
 
@@ -549,24 +552,39 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
   function syncTeam() {
     const saved = syncForm('team', 'team-form', 'team-edit-status');
     $('team-editor').hidden = !saved && !teamMember;
-    $('replace-team-device').hidden = !privateInvites || !teamMember?.active;
+    const device = teamDevices.get(teamMember?.userId);
+    $('replace-team-device').hidden = !privateInvites || !device?.canReplace;
+    $('team-device-status').textContent = teamMember ? deviceDetails(device).join(' · ') : '';
     if (saved) $('team-member').textContent = saved.label;
   }
 
   let privateInvites = false;
 
+  function deviceDetails(device) {
+    if (!device) return [];
+    const details = [device.status === 'linked' ? 'Celular vinculado' : 'Sin celular vinculado'];
+    if (device.linkedAt) details.push('Vinculado el ' + formatDate(Date.parse(device.linkedAt) / 1000));
+    if (device.replacementExpiresAt) {
+      details.push('Reemplazo pendiente hasta el ' + formatDate(Date.parse(device.replacementExpiresAt) / 1000));
+    }
+    return details;
+  }
+
   async function loadPrivateInvites() {
     const identity = session();
     if (!identity) return;
+    const revision = ++inviteRevision;
     let data;
-    try { data = await api('/api/employee-enrollment/invitations'); }
+    try { data = await api('/api/employee-enrollment/invitations?include_devices=true'); }
     catch (error) {
-      if (session() !== identity || error.status === 404) return;
+      if (session() !== identity || revision !== inviteRevision || error.status === 404) return;
       requestError('team-invite-status', error, 'No se pudieron cargar las invitaciones.');
       return;
     }
-    if (session() !== identity) return;
+    if (session() !== identity || revision !== inviteRevision) return;
     privateInvites = true;
+    teamDevices = new Map((data.devices || []).map(device => [device.userId, device]));
+    drawTeam();
     syncTeam();
     $('team-invite-phone-label').hidden = true;
     $('team-invite-phone').disabled = true;
@@ -588,36 +606,51 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
         }
         button.disabled = false;
       }) : null;
-      return record(item.name, labels[item.status], revoke);
+      const when = item.acceptedAt || item.revokedAt || item.expiresAt;
+      return record(item.name, [
+        item.replacement ? 'Reemplazo de celular' : 'Invitación de empleado',
+        labels[item.status], when && (item.status === 'pending' ? 'Vence el ' : '') + formatDate(Date.parse(when) / 1000),
+      ].filter(Boolean).join(' · '), revoke);
     }));
+    $('team-invite-empty').hidden = data.items.length > 0;
   }
 
   function loadTeam() {
     syncTeam();
     loadPrivateInvites();
     return loadSection('team', '/api/tenant/members', data => {
-      $('team-items').replaceChildren(...data.items.map(item => {
-        const name = memberName(item);
-        const role = item.role === 'owner' ? 'Dueño' : 'Empleado';
-        const details = [role, item.active ? 'Acceso activo' : 'Acceso suspendido'];
-        if (item.role !== 'owner') {
-          const permissions = [item.canSell && 'Cobrar', item.canFiado && 'Fiar', item.canInventory && 'Ajustar inventario']
-            .filter(Boolean);
-          details.push(permissions.length ? permissions.join(', ') : 'Sin permisos de operación');
-        }
-        const edit = item.role === 'owner' ? null : actionButton('Editar permisos', 'Editar permisos de ' + name, event => {
-          if (pending('team')) { syncTeam(); $('retry-team').focus(); return; }
-          teamMember = item;
-          teamTrigger = event.currentTarget;
-          $('team-member').textContent = name;
-          status('team-edit-status', '');
-          for (const [field, key] of Object.entries(teamFields)) $(field).checked = item[key];
-          syncTeam();
-          $('team-sell').focus();
-        });
-        return record(name, details.join(' · '), edit);
-      }));
+      teamItems = data.items;
+      drawTeam();
     });
+  }
+
+  function drawTeam() {
+    const activeMember = document.activeElement?.dataset.teamEdit;
+    const items = $('team-items');
+    items.replaceChildren(...teamItems.map(item => {
+      const name = memberName(item);
+      const role = item.role === 'owner' ? 'Dueño' : 'Empleado';
+      const details = [role, item.active ? 'Acceso activo' : 'Acceso suspendido'];
+      if (item.role !== 'owner') {
+        const permissions = [item.canSell && 'Cobrar', item.canFiado && 'Fiar', item.canInventory && 'Ajustar inventario']
+          .filter(Boolean);
+        details.push(permissions.length ? permissions.join(', ') : 'Sin permisos de operación');
+        details.push(...deviceDetails(teamDevices.get(item.userId)));
+      }
+      const edit = item.role === 'owner' ? null : actionButton('Editar permisos', 'Editar permisos de ' + name, event => {
+        if (pending('team')) { syncTeam(); $('retry-team').focus(); return; }
+        teamMember = item;
+        teamTrigger = event.currentTarget;
+        $('team-member').textContent = name;
+        status('team-edit-status', '');
+        for (const [field, key] of Object.entries(teamFields)) $(field).checked = item[key];
+        syncTeam();
+        $('team-sell').focus();
+      });
+      if (edit) edit.dataset.teamEdit = item.userId;
+      return record(name, details.join(' · '), edit);
+    }));
+    if (activeMember) items.querySelector('[data-team-edit="' + activeMember + '"]')?.focus();
   }
 
   function saveTeam(input) {
@@ -634,7 +667,7 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     saveTeam({url: '/api/tenant/members/' + teamMember.userId, method: 'PATCH', label: memberName(teamMember), body});
   });
   $('replace-team-device').addEventListener('click', async event => {
-    if (!teamMember || !privateInvites || !teamMember.active) return;
+    if (!teamDevices.get(teamMember?.userId)?.canReplace) return;
     const control = event.currentTarget;
     const identity = session();
     if (!confirm('Sincroniza las ventas del celular anterior antes de entregar este enlace. El acceso anterior se cerrará cuando se vincule el celular nuevo.')) return;
@@ -724,7 +757,11 @@ window.ownerOperations = ({api, status, requestError, money, quantity, scaledInp
     },
     reset() {
       privateInvites = false;
+      inviteRevision += 1;
+      teamItems = [];
+      teamDevices.clear();
       $('team-invite-list').replaceChildren();
+      $('team-invite-empty').hidden = true;
       $('team-invite-phone-label').hidden = false;
       $('team-invite-phone').disabled = false;
       $('team-invite-name-label').hidden = true;
